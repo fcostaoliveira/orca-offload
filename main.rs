@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::{tempdir, NamedTempFile};
-use zip::{write::FileOptions, ZipArchive, ZipWriter};
+use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
 fn string<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str()
@@ -306,7 +306,7 @@ fn safe_relative(name: &str) -> Result<()> {
 fn add_file(z: &mut ZipWriter<File>, name: &str, p: &Path) -> Result<()> {
     z.start_file(
         name,
-        FileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+        SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
     )?;
     io::copy(&mut File::open(p)?, z)?;
     Ok(())
@@ -441,7 +441,7 @@ fn snapshot(item: &Value, base: &str, note: &str, to: &Path) -> Result<Vec<Strin
         ensure!(metadata.is_file(), "expected regular file: {name}");
         z.start_file(
             format!("files/{n}"),
-            FileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
         )?;
         let mut digest = Sha256::new();
         let mut buffer = [0u8; 65536];
@@ -490,7 +490,7 @@ fn snapshot(item: &Value, base: &str, note: &str, to: &Path) -> Result<Vec<Strin
         initial_index == index_digest()? && head == g(root, &["rev-parse", "HEAD"])?,
         "source HEAD or index changed during snapshot"
     );
-    z.start_file("manifest.json", FileOptions::default())?;
+    z.start_file("manifest.json", SimpleFileOptions::default())?;
     serde_json::to_writer(
         &mut z,
         &json!({"head":head,"origin":origin,"base":base,"note":note,"untracked":entries}),
