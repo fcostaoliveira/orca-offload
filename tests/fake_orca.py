@@ -57,16 +57,19 @@ def main():
         repo = settings["repos"][option("--repo")]
         subprocess.run(["git", "-C", repo, "worktree", "add", "-b", name,
                         str(fixture / name)], check=True, stdout=sys.stderr)
-        return {"worktree": {"path": str(fixture / name)}}
+        return {"worktree": {"path": str(fixture / name), "id": "fixture::" + str(fixture / name)}}
     if command == ("worktree", "show"):
-        return {"worktree": {"path": str(fixture / option("--worktree").split(":", 1)[1])}}
+        selector = option("--worktree")
+        workspace = (Path(selector.removeprefix("id:fixture::")) if selector.startswith("id:fixture::")
+                     else fixture / selector.split(":", 1)[1])
+        return {"worktree": {"path": str(workspace), "id": "fixture::" + str(workspace)}}
     if command == ("agent", "launch"):
         assert option("--agent") == "codex"
         assert "verify the binary changes" in option("--prompt")
         append("launches", option("--worktree"))
         if (fixture / "lose-launch-reply").exists():
             sys.exit("Simulated lost launch reply")
-        return {"worktreeId": option("--worktree"), "outcome": {"kind": "terminal", "handle": "term:ci"},
+        return {"worktreeId": settings.get("receiptWorkspace", "fixture::" + option("--worktree").split(":", 1)[1]), "outcome": {"kind": "terminal", "handle": "term:ci"},
                 "prompt": {"delivery": "submit", "outcome": settings.get("promptOutcome", "handed-to-terminal")}}
     sys.exit(f"Unexpected simulated Orca command: {arguments}")
 
