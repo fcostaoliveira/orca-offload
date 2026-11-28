@@ -188,8 +188,20 @@ fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> {
         cmd
     };
     cmd.stdin(input.map(Stdio::from).unwrap_or_else(Stdio::null));
-    let reply = rpc_output(&mut cmd, if args.first() == Some(&"_receive") { 1800 } else { 90 })?;
-    ensure!(reply.status.success(), "remote command failed ({}): {}", reply.status, String::from_utf8_lossy(&reply.stderr));
+    let reply = rpc_output(
+        &mut cmd,
+        if args.first() == Some(&"_receive") {
+            1800
+        } else {
+            90
+        },
+    )?;
+    ensure!(
+        reply.status.success(),
+        "remote command failed ({}): {}",
+        reply.status,
+        String::from_utf8_lossy(&reply.stderr)
+    );
     Ok(reply.stdout)
 }
 fn transfer_origin(root: &Path) -> Result<String> {
@@ -211,7 +223,10 @@ fn valid_commit_id(value: &str) -> bool {
 }
 
 fn shared_history(root: &Path, head: &str, base: &str) -> Result<()> {
-    ensure!(valid_commit_id(base) && valid_commit_id(head), "invalid Git commit ID");
+    ensure!(
+        valid_commit_id(base) && valid_commit_id(head),
+        "invalid Git commit ID"
+    );
     ensure!(
         head == base || g(root, &["merge-base", head, base]).is_ok(),
         "cannot verify shared Git history; fetch the destination branch on the source before retrying"
@@ -225,7 +240,12 @@ fn base(c: &Value, item: &Value) -> Result<String> {
     let head = g(source, &["rev-parse", "HEAD"])?;
     let v: Value = serde_json::from_slice(&remote(
         c,
-        &["_base", string(item, "remote_repo_path")?, string(item, "remote_repo_id")?, &head],
+        &[
+            "_base",
+            string(item, "remote_repo_path")?,
+            string(item, "remote_repo_id")?,
+            &head,
+        ],
         None,
     )?)?;
     ensure!(v["origin"] == origin, "origin mismatch");
@@ -348,9 +368,14 @@ fn validate_source(item: &Value) -> Result<()> {
 }
 
 fn untracked_selection(item: &Value, root: &Path) -> Result<(Vec<String>, Vec<String>)> {
-    let raw = output(&mut git(root, &["ls-files", "--others", "--exclude-standard", "-z"]))?;
-    let mut available: std::collections::BTreeSet<&[u8]> =
-        raw.split(|byte| *byte == 0).filter(|name| !name.is_empty()).collect();
+    let raw = output(&mut git(
+        root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    ))?;
+    let mut available: std::collections::BTreeSet<&[u8]> = raw
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .collect();
     let mut files = Vec::new();
     if let Some(value) = item.get("include_untracked") {
         for entry in value
@@ -359,7 +384,10 @@ fn untracked_selection(item: &Value, root: &Path) -> Result<(Vec<String>, Vec<St
         {
             let name = entry.as_str().context("invalid filename")?;
             safe_relative(name)?;
-            ensure!(available.remove(name.as_bytes()), "absent or ignored: {name}");
+            ensure!(
+                available.remove(name.as_bytes()),
+                "absent or ignored: {name}"
+            );
             let p = root.join(name);
             ensure!(
                 p.is_file() && p.canonicalize()? == p,
@@ -368,7 +396,13 @@ fn untracked_selection(item: &Value, root: &Path) -> Result<(Vec<String>, Vec<St
             files.push(name.to_owned());
         }
     }
-    Ok((files, available.into_iter().map(|name| String::from_utf8_lossy(name).into_owned()).collect()))
+    Ok((
+        files,
+        available
+            .into_iter()
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect(),
+    ))
 }
 
 fn snapshot(item: &Value, base: &str, note: &str, to: &Path) -> Result<Vec<String>> {
@@ -395,15 +429,23 @@ fn snapshot(item: &Value, base: &str, note: &str, to: &Path) -> Result<Vec<Strin
         let p = root.join(name);
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut input = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&p)?;
+        let mut input = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&p)?;
         let metadata = input.metadata()?;
         ensure!(metadata.is_file(), "expected regular file: {name}");
-        z.start_file(format!("files/{n}"), FileOptions::default().compression_method(zip::CompressionMethod::Deflated))?;
+        z.start_file(
+            format!("files/{n}"),
+            FileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+        )?;
         let mut digest = Sha256::new();
         let mut buffer = [0u8; 65536];
         loop {
             let length = input.read(&mut buffer)?;
-            if length == 0 { break; }
+            if length == 0 {
+                break;
+            }
             z.write_all(&buffer[..length])?;
             digest.update(&buffer[..length]);
         }
@@ -412,7 +454,10 @@ fn snapshot(item: &Value, base: &str, note: &str, to: &Path) -> Result<Vec<Strin
     let exclusion = format!("^{base}");
     if head != base && !g(root, &["rev-list", "--max-count=1", &head, &exclusion])?.is_empty() {
         let p = tmp.path().join("bundle");
-        output(&mut git(root, &["bundle", "create", path(&p)?, "HEAD", &exclusion]))?;
+        output(&mut git(
+            root,
+            &["bundle", "create", path(&p)?, "HEAD", &exclusion],
+        ))?;
         add_file(&mut z, "commits.bundle", &p)?;
     }
     // Compare the captured patches with a second observation after bundling.
@@ -421,18 +466,26 @@ fn snapshot(item: &Value, base: &str, note: &str, to: &Path) -> Result<Vec<Strin
     for (name, staged) in [("staged.patch", true), ("unstaged.patch", false)] {
         let observed = tmp.path().join("observed.patch");
         diff(root, staged, &observed)?;
-        ensure!(hash(File::open(observed)?)? == hash(File::open(tmp.path().join(name))?)?,
-                "source changed during snapshot: {name}");
+        ensure!(
+            hash(File::open(observed)?)? == hash(File::open(tmp.path().join(name))?)?,
+            "source changed during snapshot: {name}"
+        );
     }
     for entry in &entries {
         let file = root.join(string(entry, "name")?);
-        ensure!(file.canonicalize()? == file && file.is_file()
-            && json!(file.metadata()?.permissions().mode() & 0o777) == entry["mode"]
-            && hash(File::open(&file)?)? == string(entry, "sha256")?,
-            "selected file changed during snapshot: {}", file.display());
+        ensure!(
+            file.canonicalize()? == file
+                && file.is_file()
+                && json!(file.metadata()?.permissions().mode() & 0o777) == entry["mode"]
+                && hash(File::open(&file)?)? == string(entry, "sha256")?,
+            "selected file changed during snapshot: {}",
+            file.display()
+        );
     }
-    ensure!(initial_index == index_digest()? && head == g(root, &["rev-parse", "HEAD"])?,
-            "source HEAD or index changed during snapshot");
+    ensure!(
+        initial_index == index_digest()? && head == g(root, &["rev-parse", "HEAD"])?,
+        "source HEAD or index changed during snapshot"
+    );
     z.start_file("manifest.json", FileOptions::default())?;
     serde_json::to_writer(
         &mut z,
@@ -457,7 +510,10 @@ fn copy_limited(input: impl Read, target: &mut impl io::Write, limit: u64) -> Re
 fn copy_member(z: &mut ZipArchive<File>, name: &str, target: &mut impl io::Write) -> Result<()> {
     let member = z.by_name(name)?;
     let declared = member.size();
-    ensure!(declared <= MAX_EXPANDED_BYTES, "ZIP member exceeds size limit");
+    ensure!(
+        declared <= MAX_EXPANDED_BYTES,
+        "ZIP member exceeds size limit"
+    );
     let actual = copy_limited(member, target, declared)?;
     ensure!(actual == declared, "ZIP member size mismatch: {name}");
     Ok(())
@@ -470,44 +526,77 @@ fn inspect_archive(z: &mut ZipArchive<File>) -> Result<Value> {
     let mut expanded = 0u64;
     for index in 0..z.len() {
         let entry = z.by_index(index)?;
-        ensure!(actual.insert(entry.name().to_owned()), "duplicate ZIP member");
-        expanded = expanded.checked_add(entry.size()).context("ZIP size overflow")?;
-        ensure!(expanded <= MAX_EXPANDED_BYTES, "expanded snapshot exceeds limit");
+        ensure!(
+            actual.insert(entry.name().to_owned()),
+            "duplicate ZIP member"
+        );
+        expanded = expanded
+            .checked_add(entry.size())
+            .context("ZIP size overflow")?;
+        ensure!(
+            expanded <= MAX_EXPANDED_BYTES,
+            "expanded snapshot exceeds limit"
+        );
     }
 
-    ensure!(z.by_name("manifest.json")?.size() <= MAX_MANIFEST_BYTES, "manifest exceeds limit");
+    ensure!(
+        z.by_name("manifest.json")?.size() <= MAX_MANIFEST_BYTES,
+        "manifest exceeds limit"
+    );
     let mut bytes = Vec::new();
     copy_member(z, "manifest.json", &mut bytes)?;
     let manifest: Value = serde_json::from_slice(&bytes)?;
     for key in ["head", "base"] {
         let value = string(&manifest, key)?;
-        ensure!([40, 64].contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit()), "invalid {key}");
+        ensure!(
+            [40, 64].contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid {key}"
+        );
     }
     let note = string(&manifest, "note")?;
-    ensure!(!note.trim().is_empty() && note.len() <= 64000 && !note.contains('\0'), "invalid checkpoint note");
+    ensure!(
+        !note.trim().is_empty() && note.len() <= 64000 && !note.contains('\0'),
+        "invalid checkpoint note"
+    );
     let mut expected: HashSet<String> = ["manifest.json", "staged.patch", "unstaged.patch"]
-        .into_iter().map(str::to_owned).collect();
-    if manifest["head"] != manifest["base"] { expected.insert("commits.bundle".to_owned()); }
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if manifest["head"] != manifest["base"] {
+        expected.insert("commits.bundle".to_owned());
+    }
 
     let mut paths = HashSet::new();
     for (index, entry) in list(&manifest, "untracked")?.iter().enumerate() {
         let name = string(entry, "name")?;
         safe_relative(name)?;
-        ensure!(!name.contains('\0') && name.split('/').all(|s| !s.is_empty() && s != "."), "invalid archive path");
+        ensure!(
+            !name.contains('\0') && name.split('/').all(|s| !s.is_empty() && s != "."),
+            "invalid archive path"
+        );
         ensure!(paths.insert(name), "duplicate untracked path");
         let mode = entry["mode"].as_u64().context("invalid file mode")?;
         ensure!(mode <= 0o777, "invalid file mode");
         let expected_hash = string(entry, "sha256")?;
-        ensure!(expected_hash.len() == 64 && expected_hash.bytes().all(|b| b.is_ascii_hexdigit()), "invalid file checksum");
+        ensure!(
+            expected_hash.len() == 64 && expected_hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid file checksum"
+        );
         let member = format!("files/{index}");
         let mut checksum = Sha256::new();
         copy_member(z, &member, &mut checksum)?;
-        ensure!(format!("{:x}", checksum.finalize()) == expected_hash, "file checksum mismatch");
+        ensure!(
+            format!("{:x}", checksum.finalize()) == expected_hash,
+            "file checksum mismatch"
+        );
         expected.insert(member);
     }
     for name in &paths {
         for ancestor in Path::new(name).ancestors().skip(1) {
-            ensure!(!paths.contains(path(ancestor)?), "untracked file/directory collision");
+            ensure!(
+                !paths.contains(path(ancestor)?),
+                "untracked file/directory collision"
+            );
         }
     }
     ensure!(actual == expected, "unexpected or missing ZIP members");
@@ -515,7 +604,10 @@ fn inspect_archive(z: &mut ZipArchive<File>) -> Result<Value> {
 }
 
 fn check_outgoing(archive: &Path) -> Result<()> {
-    ensure!(archive.metadata()?.len() <= MAX_UPLOAD_BYTES, "compressed snapshot exceeds upload limit");
+    ensure!(
+        archive.metadata()?.len() <= MAX_UPLOAD_BYTES,
+        "compressed snapshot exceeds upload limit"
+    );
     inspect_archive(&mut ZipArchive::new(File::open(archive)?)?)?;
     Ok(())
 }
@@ -575,7 +667,11 @@ fn restore(root: &Path, dir: &Path, z: &mut ZipArchive<File>, m: &Value) -> Resu
             }
         }
         ensure!(
-            output(&mut git(root, &["--literal-pathspecs", "ls-files", "-z", "--", name]))?.is_empty(),
+            output(&mut git(
+                root,
+                &["--literal-pathspecs", "ls-files", "-z", "--", name]
+            ))?
+            .is_empty(),
             "tracked file collision"
         );
         let mut temp = NamedTempFile::new_in(p.parent().context("missing parent")?)?;
@@ -658,10 +754,21 @@ fn receive(args: &[String]) -> Result<Value> {
             "skip",
         ])?;
         let workspace_id = string(&created["worktree"], "id")?;
-        ensure!(!workspace_id.is_empty(), "missing created workspace identity");
-        let row = orca(&["worktree", "show", "--worktree", &format!("id:{workspace_id}")])?;
+        ensure!(
+            !workspace_id.is_empty(),
+            "missing created workspace identity"
+        );
+        let row = orca(&[
+            "worktree",
+            "show",
+            "--worktree",
+            &format!("id:{workspace_id}"),
+        ])?;
         let workspace = &row["worktree"];
-        ensure!(workspace["id"] == workspace_id, "unexpected created workspace identity");
+        ensure!(
+            workspace["id"] == workspace_id,
+            "unexpected created workspace identity"
+        );
         let root = Path::new(string(workspace, "path")?).canonicalize()?;
         s["worktree_id"] = json!(workspace_id);
         ensure!(
@@ -723,7 +830,10 @@ fn receive(args: &[String]) -> Result<Value> {
     let prompt = &outcome["prompt"];
     let confirmed = outcome["worktreeId"] == workspace_id
         && prompt["delivery"] == "submit"
-        && match (outcome["outcome"]["kind"].as_str(), prompt["outcome"].as_str()) {
+        && match (
+            outcome["outcome"]["kind"].as_str(),
+            prompt["outcome"].as_str(),
+        ) {
             (Some("terminal"), Some("handed-to-terminal")) => true,
             (Some("structured"), Some("journaled")) => prompt["messageId"]
                 .as_str()
@@ -923,7 +1033,10 @@ fn work(batch: &Path) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
         Err(error) => return Err(error.into()),
     }
-    ensure!(!batch.join("abandoned.json").exists(), "batch has been abandoned");
+    ensure!(
+        !batch.join("abandoned.json").exists(),
+        "batch has been abandoned"
+    );
     let c = load(&batch.join("config.json"))?;
     for item in list(&c, "workspaces")? {
         let transfer = valid_id(string(item, "id")?)?;
@@ -954,7 +1067,12 @@ fn work(batch: &Path) -> Result<()> {
             if s["phase"] == "checkpointed" {
                 if !p.is_file() {
                     // Resume a checkpoint produced by an older helper.
-                    snapshot(item, string(&s, "base")?, &fs::read_to_string(dir.join("handoff.md"))?, &p)?;
+                    snapshot(
+                        item,
+                        string(&s, "base")?,
+                        &fs::read_to_string(dir.join("handoff.md"))?,
+                        &p,
+                    )?;
                     check_outgoing(&p)?;
                 }
                 s["bytes"] = json!(p.metadata()?.len());
@@ -1084,25 +1202,42 @@ fn validate_cli(cmd: &str, values: &[String]) -> Result<()> {
         }
         _ => bail!("unknown command: {cmd}"),
     };
-    ensure!(valid, "invalid arguments for {cmd}; run orca-offload --help");
+    ensure!(
+        valid,
+        "invalid arguments for {cmd}; run orca-offload --help"
+    );
     Ok(())
 }
 
 fn check_keys(object: &Value, allowed: &[&str], label: &str) -> Result<()> {
-    for key in object.as_object().with_context(|| format!("{label} must be an object"))?.keys() {
-        ensure!(allowed.contains(&key.as_str()), "unknown {label} field: {key}");
+    for key in object
+        .as_object()
+        .with_context(|| format!("{label} must be an object"))?
+        .keys()
+    {
+        ensure!(
+            allowed.contains(&key.as_str()),
+            "unknown {label} field: {key}"
+        );
     }
     Ok(())
 }
 
 fn config_string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     let text = string(v, key)?;
-    ensure!(!text.trim().is_empty() && !text.contains('\0'), "invalid {key}");
+    ensure!(
+        !text.trim().is_empty() && !text.contains('\0'),
+        "invalid {key}"
+    );
     Ok(text)
 }
 
 fn validate_config(c: &Value) -> Result<()> {
-    check_keys(c, &["ssh_host", "remote_script", "remote_binary", "workspaces"], "config")?;
+    check_keys(
+        c,
+        &["ssh_host", "remote_script", "remote_binary", "workspaces"],
+        "config",
+    )?;
     config_string(c, "ssh_host")?;
     let binary_key = match (c.get("remote_binary"), c.get("remote_script")) {
         (Some(_), None) => "remote_binary",
@@ -1113,7 +1248,17 @@ fn validate_config(c: &Value) -> Result<()> {
     let items = list(c, "workspaces")?;
     ensure!(!items.is_empty(), "empty batch");
     for item in items {
-        check_keys(item, &["source", "terminal", "remote_repo_id", "remote_repo_path", "include_untracked"], "workspace")?;
+        check_keys(
+            item,
+            &[
+                "source",
+                "terminal",
+                "remote_repo_id",
+                "remote_repo_path",
+                "include_untracked",
+            ],
+            "workspace",
+        )?;
         for key in ["source", "terminal", "remote_repo_id", "remote_repo_path"] {
             config_string(item, key)?;
         }
@@ -1122,7 +1267,10 @@ fn validate_config(c: &Value) -> Result<()> {
             for entry in list(item, "include_untracked")? {
                 let name = entry.as_str().context("invalid untracked filename")?;
                 safe_relative(name)?;
-                ensure!(!name.contains('\0') && seen.insert(name), "invalid or repeated untracked filename: {name}");
+                ensure!(
+                    !name.contains('\0') && seen.insert(name),
+                    "invalid or repeated untracked filename: {name}"
+                );
             }
         }
     }
