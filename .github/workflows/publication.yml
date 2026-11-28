@@ -92,6 +92,22 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Check whether the committed lockfile resolves
+        id: lockfile
+        run: |
+          if ! cargo metadata --locked --format-version 1 > /dev/null; then
+            cargo metadata --format-version 1 > /dev/null
+            git diff --exit-code --quiet Cargo.lock && exit 1
+            echo "updated=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Provide the resolved lockfile for review
+        if: steps.lockfile.outputs.updated == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: reviewed-Cargo-lock
+          path: Cargo.lock
+      - name: Require the resolved lockfile to be committed
+        run: git diff --exit-code --quiet Cargo.lock
       - name: Compare locked crates with the RustSec advisory database
         run: |
           cargo install cargo-audit --version 0.22.2 --locked
