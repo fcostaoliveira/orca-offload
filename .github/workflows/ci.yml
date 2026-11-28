@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  integration:
+    name: Handoff · ${{ matrix.os }} · Python ${{ matrix.python }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ['3.9', '3.12', '3.14']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check syntax and exercise handoffs
+        run: |
+          python -m compileall -q offload.py tests
+          python -m unittest discover -s tests -v
+
+  ssh:
+    name: Handoff over real OpenSSH
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Start isolated loopback SSH server
+        run: bash tests/setup_ci_ssh.sh
+      - name: Exercise handoffs over SSH
+        env:
+          OFFLOAD_CI_SSH_HOST: orca-offload-ci
+        run: python -m unittest discover -s tests -v
