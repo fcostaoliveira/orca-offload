@@ -14,7 +14,17 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - run: cargo fmt --check
+      - name: Check Rust formatting
+        id: formatting
+        run: cargo fmt --check
+      - name: Prepare formatter correction
+        if: failure() && steps.formatting.outcome == 'failure' && runner.os == 'Linux'
+        run: cargo fmt
+      - uses: actions/upload-artifact@v4
+        if: failure() && steps.formatting.outcome == 'failure' && runner.os == 'Linux'
+        with:
+          name: formatted-source
+          path: main.rs
       - run: cargo build --locked --release
       - name: Run CLI acceptance suite
         env:
