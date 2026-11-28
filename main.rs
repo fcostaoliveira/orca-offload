@@ -531,7 +531,7 @@ fn inspect_archive(z: &mut ZipArchive<File>) -> Result<Value> {
     for index in 0..z.len() {
         let entry = z.by_index(index)?;
         ensure!(
-            actual.insert(entry.name().to_owned()),
+            actual.insert(entry.name()?.into_owned()),
             "duplicate ZIP member"
         );
         expanded = expanded
@@ -624,7 +624,7 @@ fn restore(root: &Path, dir: &Path, z: &mut ZipArchive<File>, m: &Value) -> Resu
         [40, 64].contains(&head.len()) && head.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid head"
     );
-    if z.file_names().any(|x| x == "commits.bundle") {
+    if m["head"] != m["base"] {
         let p = dir.join("bundle");
         extract(z, "commits.bundle", &p)?;
         g(root, &["fetch", "--no-tags", path(&p)?, "HEAD"])?;
