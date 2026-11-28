@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Test double for the Orca process boundary. Git and the filesystem are real."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,18 +24,34 @@ def append(name, value):
 
 
 def main():
+    active = fixture / "selected-worktree"
+    if command == ("repo", "show"):
+        selector = option("--repo")
+        return {"repo": {"id": selector.split(":", 1)[1], "path": settings["repos"][selector]}}
     if command == ("terminal", "list"):
-        terminal = {"handle": "test-terminal", "executionHostId": "local"}
-        return {"terminals": [terminal], "hostScope": {"hostIds": ["local"]}}
+        workspace = option("--worktree").split(":", 1)[1]
+        active.write_text(workspace)
+        closed = fixture / ("closed-" + hashlib.sha256(workspace.encode()).hexdigest())
+        terminal = {"handle": "test-terminal", "executionHostId": "local",
+                    "worktreePath": workspace, "agentIdentity": settings.get("agentIdentity", "codex"),
+                    "connected": True, "writable": True, "orphaned": False,
+                    "verdict": settings.get("verdict", "live")}
+        rows = [] if closed.exists() else [terminal]
+        return {"terminals": rows, "totalCount": len(rows), "truncated": False,
+                "hostScope": {"hostIds": ["local"], "omittedHostIds": []}}
     if command == ("terminal", "wait"):
-        return {"idle": True}
+        return {"wait": {"handle": option("--terminal"), "condition": "tui-idle",
+                         "satisfied": settings.get("waitSatisfied", True),
+                         "status": "running", "exitCode": None}}
     if command == ("terminal", "send"):
+        append("sent", option("--terminal"))
         note_path = re.search(r"absolute path: (.+?handoff.md)", option("--text"))[1]
         Path(note_path).write_text("Continue the fixture task and verify the binary changes.")
         return {}
     if command == ("terminal", "close"):
         append("closed", option("--terminal"))
-        return {}
+        (fixture / ("closed-" + hashlib.sha256(active.read_bytes()).hexdigest())).touch()
+        return {"close": {"handle": option("--terminal"), "ptyKilled": True}}
     if command == ("worktree", "create"):
         name = option("--name")
         repo = settings["repos"][option("--repo")]
@@ -49,9 +66,11 @@ def main():
         append("launches", option("--worktree"))
         if (fixture / "lose-launch-reply").exists():
             sys.exit("Simulated lost launch reply")
-        return {"outcome": {"kind": "terminal"}}
+        return {"worktreeId": option("--worktree"), "outcome": {"kind": "terminal", "handle": "term:ci"},
+                "prompt": {"delivery": "submit", "outcome": settings.get("promptOutcome", "handed-to-terminal")}}
     sys.exit(f"Unexpected simulated Orca command: {arguments}")
 
 
 if __name__ == "__main__":
-    print(json.dumps(main()))
+    print(json.dumps({"id": "fixture-request", "ok": True, "result": main(),
+                      "_meta": {"runtimeId": "fixture-runtime"}}))
