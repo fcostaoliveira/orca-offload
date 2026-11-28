@@ -2,6 +2,7 @@
 """Exercise a configured, disposable batch against real Orca and Codex runtimes."""
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -11,8 +12,10 @@ OFFLOAD = Path(__file__).resolve().parents[1] / "offload.py"
 
 
 def offload(*args, timeout=120):
+    native = os.environ.get("OFFLOAD_TEST_BINARY")
+    helper = [native] if native else [sys.executable, str(OFFLOAD)]
     return subprocess.check_output(
-        [sys.executable, str(OFFLOAD), *map(str, args)], text=True, timeout=timeout
+        [*helper, *map(str, args)], text=True, timeout=timeout
     )
 
 
