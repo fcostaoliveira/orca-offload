@@ -30,14 +30,18 @@ class OffloadTests(unittest.TestCase):
                         OFFLOAD_FIXTURE=str(self.root), GIT_CONFIG_NOSYSTEM="1",
                         GIT_CONFIG_GLOBAL=os.devnull)
         self.server = self.root / "server entry.py"
+        binary = os.environ.get("OFFLOAD_TEST_BINARY")
+        self.program = [str(Path(binary).resolve())] if binary else [sys.executable, str(SCRIPT)]
         self.server.write_text(
-            "import os, runpy\n"
+            "#!/usr/bin/env python3\nimport os, runpy, sys\n"
             f"os.environ.update(HOME={str(self.server_home)!r}, "
             f"ORCA_BIN={str(self.orca)!r}, OFFLOAD_FIXTURE={str(self.root)!r}, "
             f"GIT_CONFIG_GLOBAL={os.devnull!r}, GIT_CONFIG_NOSYSTEM='1')\n"
-            f"runpy.run_path({str(SCRIPT)!r}, run_name='__main__')\n"
+            + (f"os.execv({self.program[0]!r}, [{self.program[0]!r}] + sys.argv[1:])\n" if binary
+               else f"runpy.run_path({str(SCRIPT)!r}, run_name='__main__')\n")
         )
 
+        self.server.chmod(0o700)
         self.source = self.root / "source"
         self.repo = self.root / "registered repository"
         self.git(self.root, "init", str(self.source))
@@ -81,7 +85,7 @@ class OffloadTests(unittest.TestCase):
         return self.command("git", "-C", str(root), *args).stdout
 
     def cli(self, *args, **kwargs):
-        return self.command(sys.executable, str(SCRIPT), *map(str, args), **kwargs)
+        return self.command(*self.program, *map(str, args), **kwargs)
 
     def write_config(self, *items):
         self.config.write_text(json.dumps({
