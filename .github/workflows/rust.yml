@@ -45,3 +45,37 @@ jobs:
         with:
           name: orca-offload-${{ runner.os }}-${{ runner.arch }}
           path: orca-offload.tar.gz
+
+  installed:
+    name: Installed artifact · ${{ matrix.os }}
+    needs: native
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Download the binary built by this run
+        uses: actions/download-artifact@v4
+        with:
+          name: orca-offload-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/orca-package
+      - name: Verify and install the packaged executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/orca-package"
+          test "$(tar -tzf orca-offload.tar.gz)" = "orca-offload"
+          tar -xzf orca-offload.tar.gz
+          test -f orca-offload && test ! -L orca-offload
+          install_dir="$RUNNER_TEMP/installed home/.local/bin"
+          mkdir -p "$install_dir"
+          install -m 755 orca-offload "$install_dir/orca-offload"
+          "$install_dir/orca-offload" --help
+          echo "OFFLOAD_TEST_BINARY=$install_dir/orca-offload" >> "$GITHUB_ENV"
+      - name: Test handoffs with the installed binary
+        run: python3 -m unittest discover -s tests -v

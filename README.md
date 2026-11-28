@@ -56,8 +56,15 @@ When **Status** reports `launched`, switch your phone to the destination server.
 ## Recovery and scope
 
 - Use `status BATCH_ID` and `retry BATCH_ID` to inspect or retry an earlier batch. Completed workspaces are skipped. After an interrupted restore the receiver preserves the remote edits and requires inspection of the destination worktree. If the result of a launch or workspace creation is unknown, inspect the named destination workspace before retrying or resuming the source agent.
-- The source working files remain available after handoff. The batch stores code and handoff notes under `~/.orca-offload`. Select untracked files explicitly. Ignored files, credentials, process memory, and the original agent conversation are outside transfer scope. Unresolved merges, submodules, sparse checkouts and special index flags are unsupported. Use a small repository for the rehearsal and leave space on both hosts for the checkout, bundle, upload and extracted patches.
+- The source working files remain available after handoff. The batch stores code and handoff notes under `~/.orca-offload`. Select untracked files explicitly. Git bundles contain local commit history, including older versions of tracked files. Review the previewed commit range for sensitive content. Tracked changes, selected files and checkpoint notes can also contain secrets. The helper excludes ignored untracked files and leaves the original agent conversation and process memory on the source. For HTTP(S) origins, use a credential helper and an origin URL without user information, query parameters or fragments. If shared Git history cannot be verified, fetch the destination branch on the source and repeat preview. Unresolved merges, submodules, sparse checkouts and special index flags are unsupported. Use a small repository for the rehearsal and leave space on both hosts for the checkout, bundle, upload and extracted patches.
 - The automated acceptance suite exercises Git and SSH on hosted runners with a simulated Orca CLI. Live Orca version compatibility, mobile reconnection, and checkpoint permissions require the disposable rehearsal on your machines.
+
+## POC operating limits
+
+- The Rust helper accepts a maximum compressed snapshot of 512 MiB, a total expanded member size of 2 GiB, and 4,096 archive members. Both hosts need additional free space for Git objects and the checkout. The source checks the archive before closing its terminal.
+- Use `preview CONFIG` for a dry run. Unknown options and unknown configuration fields fail validation. To correct a configuration after a failed start, use `abandon BATCH_ID` and then start a new batch. Abandon only releases a failed batch if every item is still before any source close request.
+- Independent batches use separate worker locks. SSH and Orca RPCs have deadlines; set `ORCA_OFFLOAD_RPC_TIMEOUT_SECONDS` in the invoking environment to override them for slow hosts. Inspect ambiguous remote results before resuming locally.
+- The [live continuation test](tests/LIVE.md) checks a distinct receipt written by each remote agent in the expected workspace. This verifies actual agent work beyond Git restore and Orca's launch acknowledgement.
 
 ## Test locally
 
