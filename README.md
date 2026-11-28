@@ -4,7 +4,7 @@ Trigger a batch transfer from Orca Mobile to your existing Remote Orca Server. T
 
 ## Native Rust helper
 
-Build with `cargo build --release`, or download the matching Linux or macOS binary archive from a successful Rust workflow run and extract it. Install the executable on both hosts outside the repositories. Point `remote_binary` in the client configuration at the server executable's absolute path. Use the same workspace mappings and SSH alias as the Python example. On mobile, replace `python3 /absolute/offload.py` in the Quick Commands below with `/absolute/orca-offload`. Both endpoints need Git, SSH and the configured Orca CLI. The native helper streams bundles, patches and file contents via temporary files.
+Build with `cargo build --locked --release`, or download the matching Linux or macOS binary archive from a successful Rust workflow run and extract it. Install the executable on both hosts outside the repositories. Point `remote_binary` in the client configuration at the server executable's absolute path. Use the same workspace mappings and SSH alias as the Python example. On mobile, replace `python3 /absolute/offload.py` in the Quick Commands below with `/absolute/orca-offload`. Both endpoints need Git, SSH and the configured Orca CLI. The native helper streams bundles, patches and file contents via temporary files.
 
 Run the same acceptance tests locally with `OFFLOAD_TEST_BINARY="$PWD/target/release/orca-offload" python3 -m unittest discover -s tests -v`.
 
@@ -55,4 +55,4 @@ python3 tests/live_smoke.py /absolute/config.live.json
 python3 tests/live_smoke.py /absolute/config.live.json --execute
 ```
 
-The live smoke script fails unless Orca accepts all remote launches. It uses real sessions and closes the selected source terminals. To verify that Codex received the handoff and mobile reconnection works, open the resulting worktrees on your phone and check that the remote agents acted on their checkpoints. The hosted jobs require no real workspace credentials.
+For the Rust helper, set `OFFLOAD_TEST_BINARY` to the installed binary before running the live smoke script. The live smoke script fails unless Orca accepts all remote launches. It uses real sessions and closes the selected source terminals. To verify that Codex received the handoff and mobile reconnection works, open the resulting worktrees on your phone and check that the remote agents acted on their checkpoints. The hosted jobs require no real workspace credentials.
