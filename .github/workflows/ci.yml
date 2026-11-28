@@ -19,8 +19,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        python: ['3.9', '3.12', '3.14']
+        os: [ubuntu-24.04, macos-15]
+        python: ['3.12', '3.14']
+        include:
+          - os: ubuntu-22.04
+            python: '3.9'
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -36,7 +39,7 @@ jobs:
 
   ssh:
     name: Handoff over real OpenSSH
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
