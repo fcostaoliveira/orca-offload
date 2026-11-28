@@ -36,6 +36,7 @@ fn save(p: &Path, v: &Value) -> Result<()> {
     serde_json::to_writer(&mut tmp, v)?;
     tmp.as_file().sync_all()?;
     tmp.persist(p)?;
+    File::open(p.parent().context("missing parent")?)?.sync_all()?;
     Ok(())
 }
 fn state() -> Result<PathBuf> {
@@ -77,11 +78,20 @@ fn g(root: &Path, args: &[&str]) -> Result<String> {
         .to_owned())
 }
 fn orca(args: &[&str]) -> Result<Value> {
-    Ok(serde_json::from_slice(&output(
-        Command::new(env::var_os("ORCA_BIN").unwrap_or_else(|| "orca".into()))
-            .args(args)
-            .arg("--json"),
-    )?)?)
+    let reply = Command::new(env::var_os("ORCA_BIN").unwrap_or_else(|| "orca".into()))
+        .args(args)
+        .arg("--json")
+        .output()?;
+    let parsed = serde_json::from_slice::<Value>(&reply.stdout);
+    if !reply.status.success() {
+        let stderr = String::from_utf8_lossy(&reply.stderr);
+        let message = parsed.as_ref().ok().and_then(|v| v["error"]["message"].as_str());
+        bail!("Orca {} failed ({}): {}", args[0], reply.status, message.unwrap_or(stderr.trim()));
+    }
+    let mut envelope = parsed.context("invalid Orca CLI JSON response")?;
+    ensure!(envelope["ok"] == true, "Orca CLI returned an unsuccessful response");
+    ensure!(envelope["result"].is_object(), "Orca CLI response has no result object");
+    Ok(envelope["result"].take())
 }
 fn hash(mut r: impl Read) -> Result<String> {
     let mut h = Sha256::new();
@@ -110,6 +120,10 @@ fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> {
             "BatchMode=yes",
             "-o",
             "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
             "--",
             host,
             &line,
@@ -122,7 +136,7 @@ fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> {
 fn base(c: &Value, item: &Value) -> Result<String> {
     let v: Value = serde_json::from_slice(&remote(
         c,
-        &["_base", string(item, "remote_repo_path")?],
+        &["_base", string(item, "remote_repo_path")?, string(item, "remote_repo_id")?],
         None,
     )?)?;
     ensure!(
@@ -139,7 +153,18 @@ fn diff(root: &Path, staged: bool, to: &Path) -> Result<()> {
     let mut cmd = git(
         root,
         &[
+            "-c", "core.quotePath=true",
+            "-c", "core.fileMode=true",
+            "-c", "diff.suppressBlankEmpty=false",
             "diff",
+            "--full-index",
+            "--unified=3",
+            "--inter-hunk-context=0",
+            "--diff-algorithm=myers",
+            "--no-indent-heuristic",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "-O/dev/null",
             "--binary",
             "--no-ext-diff",
             "--no-textconv",
@@ -172,9 +197,8 @@ fn add_file(z: &mut ZipWriter<File>, name: &str, p: &Path) -> Result<()> {
     io::copy(&mut File::open(p)?, z)?;
     Ok(())
 }
-fn snapshot(item: &Value, base: &str, note: &str, to: &Path) -> Result<Vec<String>> {
+fn validate_source(item: &Value) -> Result<()> {
     let root = Path::new(string(item, "source")?);
-    let tmp = tempdir()?;
     ensure!(
         root.canonicalize()?
             == Path::new(&g(root, &["rev-parse", "--show-toplevel"])?).canonicalize()?,
@@ -187,6 +211,47 @@ fn snapshot(item: &Value, base: &str, note: &str, to: &Path) -> Result<Vec<Strin
                 .any(|s| s.starts_with("160000 ")),
         "unsupported submodule or unmerged index"
     );
+    let gitdir = PathBuf::from(g(root, &["rev-parse", "--absolute-git-dir"])?);
+    for marker in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START",
+                   "rebase-merge", "rebase-apply", "sequencer", "index.lock"] {
+        ensure!(!gitdir.join(marker).exists(), "Git operation in progress: {marker}");
+    }
+    let tracked = output(&mut git(root, &["ls-files", "-v", "-z"]))?;
+    ensure!(
+        !tracked.split(|b| *b == 0).filter_map(|entry| entry.first())
+            .any(|tag| tag.is_ascii_lowercase() || *tag == b'S'),
+        "unsupported assume-unchanged or skip-worktree entry"
+    );
+    let cached_names = |ita: &str| output(&mut git(root,
+        &["diff", "--cached", ita, "--no-renames", "--name-only", "-z", "HEAD"]));
+    ensure!(cached_names("--ita-visible-in-index")? == cached_names("--ita-invisible-in-index")?,
+            "unsupported intent-to-add index entry");
+    untracked_selection(item, root)?;
+    Ok(())
+}
+
+fn untracked_selection(item: &Value, root: &Path) -> Result<(Vec<String>, Vec<String>)> {
+    let raw = String::from_utf8(output(&mut git(root,
+        &["ls-files", "--others", "--exclude-standard", "-z"]))?)?;
+    let mut available: std::collections::BTreeSet<&str> = raw.split_terminator('\0').collect();
+    let mut files = Vec::new();
+    if let Some(value) = item.get("include_untracked") {
+        for entry in value.as_array().context("include_untracked must be an array")? {
+            let name = entry.as_str().context("invalid filename")?;
+            safe_relative(name)?;
+            ensure!(available.remove(name), "absent or ignored: {name}");
+            let p = root.join(name);
+            ensure!(p.is_file() && p.canonicalize()? == p, "expected regular file: {name}");
+            files.push(name.to_owned());
+        }
+    }
+    Ok((files, available.into_iter().map(String::from).collect()))
+}
+
+fn snapshot(item: &Value, base: &str, note: &str, to: &Path) -> Result<Vec<String>> {
+    validate_source(item)?;
+    let root = Path::new(string(item, "source")?);
+    let tmp = tempdir()?;
     let head = g(root, &["rev-parse", "HEAD"])?;
     let origin = g(root, &["remote", "get-url", "origin"])?;
     let mut z = ZipWriter::new(File::create(to)?);
@@ -195,25 +260,12 @@ fn snapshot(item: &Value, base: &str, note: &str, to: &Path) -> Result<Vec<Strin
         diff(root, staged, &p)?;
         add_file(&mut z, name, &p)?;
     }
-    let raw = String::from_utf8(output(&mut git(
-        root,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    ))?)?;
-    let mut available: std::collections::BTreeSet<&str> = raw.split_terminator('\0').collect();
+    let (selected, excluded) = untracked_selection(item, root)?;
     let mut entries = Vec::new();
-    if let Some(selected) = item["include_untracked"].as_array() {
-        for (n, name) in selected.iter().enumerate() {
-            let name = name.as_str().context("invalid filename")?;
-            safe_relative(name)?;
-            ensure!(available.remove(name), "absent or ignored: {name}");
-            let p = root.join(name);
-            ensure!(
-                p.is_file() && p.canonicalize()? == p,
-                "expected regular file"
-            );
-            entries.push(json!({"name":name,"mode":p.metadata()?.permissions().mode() & 0o777,"sha256":hash(File::open(&p)?)?}));
-            add_file(&mut z, &format!("files/{n}"), &p)?;
-        }
+    for (n, name) in selected.iter().enumerate() {
+        let p = root.join(name);
+        entries.push(json!({"name":name,"mode":p.metadata()?.permissions().mode() & 0o777,"sha256":hash(File::open(&p)?)?}));
+        add_file(&mut z, &format!("files/{n}"), &p)?;
     }
     if head != base {
         let p = tmp.path().join("bundle");
@@ -233,7 +285,7 @@ fn snapshot(item: &Value, base: &str, note: &str, to: &Path) -> Result<Vec<Strin
         &json!({"head":head,"origin":origin,"base":base,"note":note,"untracked":entries}),
     )?;
     z.finish()?.sync_all()?;
-    Ok(available.into_iter().map(String::from).collect())
+    Ok(excluded)
 }
 fn extract(z: &mut ZipArchive<File>, name: &str, p: &Path) -> Result<()> {
     io::copy(&mut z.by_name(name)?, &mut File::create(p)?)?;
@@ -343,7 +395,7 @@ fn receive(args: &[String]) -> Result<Value> {
             return Ok(s);
         }
         ensure!(
-            s["phase"] == "created",
+            s["phase"] == "prepared",
             "Previous {} result is unknown",
             string(&s, "phase")?
         );
@@ -389,10 +441,23 @@ fn receive(args: &[String]) -> Result<Value> {
             "wrong repository"
         );
         s["path"] = json!(root);
-        s["phase"] = json!("created");
+        s["initial_head"] = json!(g(&root, &["rev-parse", "HEAD"])?);
+        s["git_dir"] = json!(g(&root, &["rev-parse", "--absolute-git-dir"])?);
+        s["phase"] = json!("prepared");
         save(&record, &s)?;
     }
     let root = PathBuf::from(string(&s, "path")?);
+    ensure!(
+        root.canonicalize()? == root
+            && root != repo_path.canonicalize()?
+            && root.join(".git").is_file()
+            && g(&root, &["rev-parse", "--absolute-git-dir"])? == string(&s, "git_dir")?
+            && g(&root, &["rev-parse", "HEAD"])? == string(&s, "initial_head")?
+            && g(&root, &["status", "--porcelain", "--ignored", "--untracked-files=all"])?.is_empty(),
+        "destination changed before restore; inspect the server worktree"
+    );
+    s["phase"] = json!("restoring");
+    save(&record, &s)?;
     restore(&root, &dir, &mut z, &m)?;
     s["phase"] = json!("launching");
     save(&record, &s)?;
@@ -409,71 +474,136 @@ fn receive(args: &[String]) -> Result<Value> {
             string(&m, "note")?
         ),
     ])?;
-    s["phase"] = json!("launched");
+    // Orca may open a surface even when the continuation prompt was never delivered.
+    let prompt = &outcome["prompt"];
+    let confirmed = prompt["delivery"] == "submit"
+        && match prompt["outcome"].as_str() {
+            Some("handed-to-terminal") => true,
+            Some("journaled") => prompt["messageId"].as_str().is_some_and(|id| !id.is_empty()),
+            _ => false,
+        }
+        && outcome["outcome"]["handle"].as_str().is_some_and(|id| !id.is_empty());
     s["launch"] = outcome;
+    s["phase"] = json!(if confirmed { "launched" } else { "delivery-review" });
     save(&record, &s)?;
+    ensure!(
+        confirmed,
+        "Orca opened a session without confirming checkpoint delivery. Inspect {} on the destination; the launch receipt is saved at {}",
+        root.display(),
+        record.display()
+    );
     Ok(s)
 }
-fn checkpoint(item: &Value, dir: &Path) -> Result<()> {
-    let handle = string(item, "terminal")?;
-    let note = dir.join("handoff.md");
-    let intent = dir.join("close-requested.json");
-    let ctx = orca(&[
-        "terminal",
-        "list",
-        "--worktree",
-        &format!("path:{}", string(item, "source")?),
+fn source_terminals(item: &Value) -> Result<Vec<Value>> {
+    let listing = orca(&[
+        "terminal", "list", "--worktree", &format!("path:{}", string(item, "source")?),
     ])?;
-    let scope = &ctx["hostScope"];
+    let scope = &listing["hostScope"];
+    let terminals = list(&listing, "terminals")?;
     ensure!(
         list(scope, "hostIds")?.contains(&json!("local"))
-            && scope["omittedHostIds"]
-                .as_array()
-                .map_or(true, Vec::is_empty),
-        "unverified local execution host"
+            && list(scope, "omittedHostIds")?.iter().all(|id| {
+                id.as_str().and_then(|s| s.strip_prefix("runtime:")).is_some_and(|s| !s.is_empty())
+            })
+            && listing["truncated"] == false
+            && listing["totalCount"].as_u64() == Some(terminals.len() as u64),
+        "incomplete source terminal inventory"
     );
-    let ts = list(&ctx, "terminals")?;
-    if ts.is_empty() && intent.exists() && note.is_file() {
+    Ok(terminals.clone())
+}
+
+fn source_codex(item: &Value, terminals: &[Value]) -> Result<Value> {
+    let handle = string(item, "terminal")?;
+    let source = Path::new(string(item, "source")?);
+    let [terminal] = terminals else {
+        bail!("expected one local Codex terminal in {}", source.display());
+    };
+    ensure!(
+        terminal["handle"] == handle
+            && terminal["executionHostId"] == "local"
+            && terminal["agentIdentity"] == "codex"
+            && terminal["connected"] == true
+            && terminal["writable"] == true
+            && terminal["orphaned"] != true
+            && terminal["verdict"] == "live"
+            && Path::new(string(terminal, "worktreePath")?).canonicalize()? == source.canonicalize()?,
+        "selected terminal is not a verified live, writable Codex session in {}",
+        source.display()
+    );
+    // An observed incarnation change means the pane now holds another process.
+    Ok(json!({"handle": handle, "ptyId": terminal["ptyId"], "incarnationId": terminal["incarnationId"]}))
+}
+
+fn wait_for_source_idle(handle: &str) -> Result<()> {
+    let result = orca(&[
+        "terminal", "wait", "--terminal", handle, "--for", "tui-idle", "--timeout-ms", "300000",
+    ])?;
+    let wait = &result["wait"];
+    ensure!(
+        wait["handle"] == handle && wait["condition"] == "tui-idle"
+            && wait["status"] == "running" && wait["satisfied"] == true
+            && wait["blockedReason"].is_null(),
+        "source Codex is not ready for handoff (reason: {})", wait["blockedReason"]
+    );
+    Ok(())
+}
+
+fn checkpoint(item: &Value, dir: &Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let handle = string(item, "terminal")?;
+    let note = dir.join("handoff.md");
+    let receipt = dir.join("close-confirmed.json");
+    let inventory = source_terminals(item)?;
+    if receipt.exists() {
+        let closed = load(&receipt)?;
+        ensure!(
+            closed["handle"] == handle && closed["ptyKilled"] == true && note.is_file()
+                && inventory.is_empty(),
+            "source has new sessions or its saved close receipt is incomplete; inspect before resuming"
+        );
         return Ok(());
     }
-    ensure!(
-        ts.len() == 1
-            && ts[0]["executionHostId"] == "local"
-            && ["handle", "id", "terminalId"]
-                .iter()
-                .any(|k| ts[0][*k] == handle),
-        "configured local terminal unavailable"
-    );
-    let wait = [
-        "terminal",
-        "wait",
-        "--terminal",
-        handle,
-        "--for",
-        "tui-idle",
-        "--timeout-ms",
-        "300000",
-    ];
-    if !note.exists() {
-        orca(&wait)?;
-        orca(&["terminal","send","--terminal",handle,"--text",&format!("At a safe stopping point stop your jobs. Write the goal, constraints, changes, tests, open issues and next action atomically to this exact absolute path: {}. End your turn.",note.display()),"--enter"])?;
-        let start = Instant::now();
-        while !note.is_file() {
-            ensure!(
-                start.elapsed() < Duration::from_secs(300),
-                "checkpoint timed out"
-            );
-            std::thread::sleep(Duration::from_millis(200));
-        }
+    let identity = source_codex(item, &inventory)?;
+    let intent = dir.join("close-requested.json");
+    if intent.exists() {
+        ensure!(load(&intent)? == identity, "source identity changed after a prior close request");
     }
-    orca(&wait)?;
-    let text = fs::read_to_string(note)?;
+    wait_for_source_idle(handle)?;
+    ensure!(source_codex(item, &source_terminals(item)?)? == identity, "source session changed");
+
+    // A new in-worktree directory binds each attempt to a fresh note and permits
+    // the normal workspace-write sandbox to produce it. Copy the note to durable state.
+    let attempt = tempfile::Builder::new().prefix(".orca-offload-").tempdir_in(string(item, "source")?)?;
+    let request = attempt.path().join("handoff.md");
+    orca(&["terminal", "send", "--terminal", handle, "--text",
+        &format!("At a safe stopping point stop your jobs. Write the goal, constraints, changes, tests, open issues and next action atomically to this exact absolute path: {}. End your turn.", request.display()), "--enter"])?;
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while request.symlink_metadata().is_err() {
+        ensure!(Instant::now() < deadline, "checkpoint timed out; source terminal was left open");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    wait_for_source_idle(handle)?;
+    let metadata = request.symlink_metadata()?;
+    ensure!(metadata.is_file() && metadata.len() <= 64000, "expected a regular checkpoint note under 64 KB");
+    let mut text = String::new();
+    OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&request)?.take(64001).read_to_string(&mut text)?;
+    ensure!(!text.trim().is_empty() && text.len() <= 64000 && !text.contains('\0'), "invalid checkpoint");
+    let mut stable = NamedTempFile::new_in(dir)?;
+    std::io::Write::write_all(&mut stable, text.as_bytes())?;
+    stable.as_file().sync_all()?;
+    stable.persist(&note)?;
+    ensure!(source_codex(item, &source_terminals(item)?)? == identity, "source session changed before close");
+    validate_source(item)?;
+    save(&intent, &identity)?;
+    let result = orca(&["terminal", "close", "--terminal", handle])?;
+    let close = &result["close"];
     ensure!(
-        !text.trim().is_empty() && text.len() <= 64000 && !text.contains('\0'),
-        "invalid checkpoint"
+        close["handle"] == handle && close["ptyKilled"] == true && close["ptyStopVerdict"].is_null(),
+        "source PTY stop is unconfirmed; inspect the source before retrying"
     );
-    save(&intent, &json!({"terminal":handle}))?;
-    orca(&["terminal", "close", "--terminal", handle])?;
+    save(&receipt, close)?;
+    ensure!(source_terminals(item)?.is_empty(), "source still has terminal sessions after close");
     Ok(())
 }
 fn work(batch: &Path) -> Result<()> {
@@ -499,6 +629,7 @@ fn work(batch: &Path) -> Result<()> {
                 save(&record, &s)?;
             }
             if s["phase"] == "checkpointing" {
+                validate_source(item)?;
                 checkpoint(item, &dir)?;
                 s["phase"] = json!("checkpointed");
                 save(&record, &s)?;
@@ -579,8 +710,11 @@ fn preview(c: &Value) -> Result<()> {
     let count = String::from_utf8(remote(c, &["_probe"], Some(File::open(probe)?))?)?;
     ensure!(count.trim() == n.to_string(), "invalid probe reply");
     let speed = n as f64 / start.elapsed().as_secs_f64();
+    println!("Destination: {}", string(c, "ssh_host")?);
     let mut total = 0;
     for item in list(c, "workspaces")? {
+        source_codex(item, &source_terminals(item)?)?;
+        println!("Registered server repository: {}", string(item, "remote_repo_path")?);
         let p = tmp.path().join("preview.zip");
         let excluded = snapshot(item, &base(c, item)?, "", &p)?;
         let size = p.metadata()?.len();
@@ -617,6 +751,13 @@ fn main_command() -> Result<()> {
         "_probe" => println!("{}", io::copy(&mut io::stdin().lock(), &mut io::sink())?),
         "_base" => {
             let p = Path::new(arg()?);
+            let repo_id = args.get(2).context("missing registered repository ID")?;
+            let selected = orca(&["repo", "show", "--repo", &format!("id:{repo_id}")])?;
+            let registered = string(&selected["repo"], "path")?;
+            ensure!(
+                p.canonicalize()? == Path::new(registered).canonicalize()?,
+                "registered repository path mismatch"
+            );
             println!(
                 "{}",
                 json!({"head":g(p,&["rev-parse","HEAD"])?,"origin":g(p,&["remote","get-url","origin"])?})

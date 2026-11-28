@@ -33,7 +33,21 @@ def git(path, *args, data=None):
 
 
 def orca(*args, cwd=None):
-    return json.loads(run(os.environ.get("ORCA_BIN", "orca"), *args, "--json", cwd=cwd))
+    reply = subprocess.run([os.environ.get("ORCA_BIN", "orca"), *args, "--json"],
+                           cwd=cwd, capture_output=True, timeout=360)
+    try:
+        envelope = json.loads(reply.stdout)
+    except ValueError:
+        envelope = {}
+    if not isinstance(envelope, dict):
+        raise ValueError("Invalid Orca CLI response")
+    if reply.returncode or envelope.get("ok") is not True:
+        message = (envelope.get("error") or {}).get("message")
+        raise RuntimeError(message or reply.stderr.decode(errors="replace").strip()
+                           or "Orca CLI returned an unsuccessful response")
+    if not isinstance(envelope.get("result"), dict):
+        raise ValueError("Orca CLI response has no result object")
+    return envelope["result"]
 
 
 def write_json(path, value):

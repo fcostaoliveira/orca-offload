@@ -1,0 +1,13 @@
+{
+  "ssh_host": "my-orca-server",
+  "remote_binary": "/home/me/.local/bin/orca-offload",
+  "workspaces": [
+    {
+      "source": "/home/me/worktrees/offload-rehearsal",
+      "terminal": "replace-with-local-codex-terminal-handle",
+      "remote_repo_id": "replace-with-server-repo-id",
+      "remote_repo_path": "/home/me/repos/offload-rehearsal",
+      "include_untracked": ["handoff-marker.txt"]
+    }
+  ]
+}

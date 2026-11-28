@@ -1,58 +1,71 @@
-# Orca Offload POC
+# Orca Offload
 
-Trigger a batch transfer from Orca Mobile to your existing Remote Orca Server. The prototype uses an Orca Mobile Quick Command and an SSH connection under your existing account. It creates server-owned Orca worktrees and launches fresh Codex sessions with task checkpoints.
+Move work from your PC to your existing Orca Server using a Quick Command in Orca Mobile. The Rust helper checkpoints the selected Codex sessions, transfers Git state over SSH, and starts a fresh Codex session in each restored worktree. You supply the batch through a configuration file. Each worktree needs one local Codex terminal.
 
-## Native Rust helper
+## Install on both computers
 
-Build with `cargo build --locked --release`, or download the matching Linux or macOS binary archive from a successful Rust workflow run and extract it. Install the executable on both hosts outside the repositories. Point `remote_binary` in the client configuration at the server executable's absolute path. Use the same workspace mappings and SSH alias as the Python example. On mobile, replace `python3 /absolute/offload.py` in the Quick Commands below with `/absolute/orca-offload`. Both endpoints need Git, SSH and the configured Orca CLI. The native helper streams bundles, patches and file contents via temporary files.
+Use the same helper version on the source and server. Download the archive matching each machine from a successful **Rust** run. Choose `orca-offload-Linux-X64` for Linux x86-64 or `orca-offload-macOS-ARM64` for Apple silicon. [GitHub Actions builds](https://github.com/fcostaoliveira/orca-offload/actions/workflows/rust.yml)
 
-Run the same acceptance tests locally with `OFFLOAD_TEST_BINARY="$PWD/target/release/orca-offload" python3 -m unittest discover -s tests -v`.
+Unpack the downloaded ZIP into a temporary directory. From that directory run:
 
-## Python reference setup
+```sh
+tar -xzf orca-offload.tar.gz
+mkdir -p "$HOME/.local/bin"
+install -m 755 orca-offload "$HOME/.local/bin/orca-offload"
+"$HOME/.local/bin/orca-offload" --help
+```
 
-1. Use Linux or macOS with Python 3.9+, Git 2.31+, and a current Orca CLI on both machines. Verify `orca status --json` on the PC and from a noninteractive SSH shell on the server. Set `ORCA_BIN` or add the correct Orca binary to that shell's PATH if needed. Orca and Codex must already work on the server. Pair your phone with both machines.
-2. Copy `offload.py` onto both machines, outside the repositories. Configure an SSH alias for the server and verify noninteractive access with `ssh -o BatchMode=yes my-orca-server true`. The destination Orca and the SSH account should use the same OS user and Orca profile.
-3. Copy `config.example.json` to `config.json` on the PC and replace the examples. This POC uses an explicit batch list. Include each active local workspace you want to move. Use the PC's `orca terminal list --worktree path:/absolute/worktree --json` for its single Codex terminal handle, and the server's `orca repo list --json` for the registered repository ID. Use absolute paths. Source and destination must report identical Git origin URLs. Prefer disposable tasks and a small repo for the first run.
-4. Validate on the PC with `python3 /absolute/offload.py preview /absolute/config.json`. The probe uploads 2 MiB of random data to your server. The preview reports compressed payload size and estimated upload time. The estimate includes probe connection overhead and excludes checkpoint, restore, and launch time. Select each untracked file explicitly. Review tracked changes too before transmitting.
+Alternatively, build on each machine with `cargo build --locked --release` and install `target/release/orca-offload` at the same location. Git 2.31+, SSH, and a working Orca CLI are required on both machines. Authenticate Codex on the server and pair Orca Mobile with each host.
 
-## Mobile Quick Commands
+## Configure one disposable workspace
 
-On the **source PC** session in Orca Mobile, save these as Terminal Commands that run in a new tab. Open the Quick Command from a control workspace outside the batch, since the prototype requires one terminal per source workspace.
+1. Open a small Git worktree on the PC with one Codex terminal. In that worktree, create `handoff-marker.txt` containing a unique phrase. Ask the source agent to include this next action in its handoff note: “Read handoff-marker.txt and report its contents.” Stage an edit to a tracked file, then make a second edit to the same file without staging. Keep other processes from changing the worktree during transfer.
+2. Register a clone with the same Git origin URL on the destination Orca Server. Configure an SSH alias for your own account on that host. From a separate terminal on the **source PC**, check access:
+
+   ```sh
+   orca status --json
+   orca terminal list --worktree "path:/absolute/source/worktree" --json
+   ssh -o BatchMode=yes my-orca-server 'orca status --json && orca repo list --json'
+   ssh -o BatchMode=yes my-orca-server '"$HOME/.local/bin/orca-offload" --help'
+   ```
+
+3. Copy the native example below to the source PC and replace the sample values. Set `remote_binary` to the **absolute destination path**, `source` to the absolute source worktree path, and `terminal` to the current local Codex terminal handle. Use the destination repository ID and path from its Orca listing. The selected untracked marker must exist and be visible in `git status`.
+
+   ```sh
+   mkdir -p "$HOME/.config/orca-offload"
+   cp config.native.example.json "$HOME/.config/orca-offload/config.json"
+   ```
+
+   [Native example configuration](config.native.example.json)
+
+## Run from your phone
+
+Connect Orca Mobile to the source PC. Open a separate control workspace outside the batch. In its session tab strip, add these **Quick Commands → Terminal Command** entries. Enable running the command in the new terminal tab. [Orca Mobile documentation](https://orca.dev/docs/mobile)
 
 | Name | Command |
 | --- | --- |
-| Preview offload | `python3 /absolute/offload.py preview /absolute/config.json` |
-| Offload all selected | `python3 /absolute/offload.py start /absolute/config.json` |
-| Offload status | `python3 /absolute/offload.py status` |
-| Retry offload | `python3 /absolute/offload.py retry` |
+| Preview offload | `"$HOME/.local/bin/orca-offload" preview "$HOME/.config/orca-offload/config.json"` |
+| Offload selected | `"$HOME/.local/bin/orca-offload" start "$HOME/.config/orca-offload/config.json"` |
+| Offload status | `"$HOME/.local/bin/orca-offload" status` |
+| Retry latest batch | `"$HOME/.local/bin/orca-offload" retry` |
 
-Start queues a detached process on the PC. Each item waits for an idle Codex terminal, asks it to write a continuation note, closes that terminal after the note is ready, snapshots the Git worktree, and passes the snapshot to the server. Approve the checkpoint write on the PC if your Codex sandbox requires it. Avoid editing the source while the handoff runs.
+**Preview** measures throughput with a 2 MiB probe and estimates upload time from the compressed snapshot size. Checkpoint, restore, and agent startup take additional time. **Start** queues a detached batch, asks the agent for a checkpoint, and closes the selected source terminal during handoff. Respond to any checkpoint approval the source Codex session requests. The phone can disconnect while the source PC continues.
 
-Switch Orca Mobile to the destination server and open the `offload-…` worktree shown in status. Status “launched” records a successful Orca launch response. Confirm in the destination session that Codex acted on the prompt.
+When **Status** reports `launched`, switch your phone to the destination server. Open the reported workspace and verify the new agent reads back the marker phrase. Use `git diff --cached` and `git diff` there to check both edits. This confirms that the destination agent received the task, beyond Orca acknowledging its launch. After a successful rehearsal, add a second workspace entry and repeat the batch.
 
-## Retry and scope
+## Recovery and scope
 
-- A retry uses the saved snapshot after the source stops. Completed items are skipped. The server also records the transfer ID, so a lost SSH response after a recorded launch does not cause a second launch.
-- If the server lost its result while creating the worktree or launching the agent, the helper stops that item with an ambiguous status. Inspect the server before any manual recovery. The POC deliberately leaves the prior result for inspection rather than attempting another launch.
-- If checkpointing fails before the source terminal closes, inspect that session and retry once it is idle. Later failures can leave the source agent closed with its files intact. Check server status before manually resuming local work.
-- POC scope is one explicitly selected Codex terminal per worktree, no unresolved merges or submodules, and small snapshots kept in memory. Ignored files, provider credentials, conversation history and running jobs are outside snapshot scope. The helper does not build or run repository setup hooks. Source and destination snapshots contain your code and handoff notes until you remove the corresponding directories under `~/.orca-offload` on each machine.
-- The first-live-run compatibility check is the installed Orca CLI's JSON payloads for `terminal list` and `worktree show`, and its launch settings for Codex. Use your usual sandbox and agent approval preferences.
+- Use `status BATCH_ID` and `retry BATCH_ID` to inspect or retry an earlier batch. Completed workspaces are skipped. After an interrupted restore the receiver preserves the remote edits and requires inspection of the destination worktree. If the result of a launch or workspace creation is unknown, inspect the named destination workspace before retrying or resuming the source agent.
+- The source working files remain available after handoff. The batch stores code and handoff notes under `~/.orca-offload`. Select untracked files explicitly. Ignored files, credentials, process memory, and the original agent conversation are outside transfer scope. Unresolved merges, submodules, sparse checkouts and special index flags are unsupported. Use a small repository for the rehearsal and leave space on both hosts for the checkout, bundle, upload and extracted patches.
+- The automated acceptance suite exercises Git and SSH on hosted runners with a simulated Orca CLI. Live Orca version compatibility, mobile reconnection, and checkpoint permissions require the disposable rehearsal on your machines.
 
-## CI and live verification
-
-Run the automated suite with:
+## Test locally
 
 ```sh
+cargo build --locked --release
+export OFFLOAD_TEST_BINARY="$PWD/target/release/orca-offload"
 python3 -m unittest discover -s tests -v
+python3 tests/live_smoke.py "$HOME/.config/orca-offload/config.json"
 ```
 
-GitHub Actions runs on pushes and pull requests. The matrix covers Linux and macOS on Python 3.9, 3.12 and 3.14. A separate Linux job runs the same suite through an isolated loopback OpenSSH server with ephemeral keys and host-key verification. The tests exercise real Git repositories, staged and unstaged binary changes, local commits, an incremental bundle, selected and ignored files, batch retry, corrupt input and an ambiguous launch. Orca and Codex are simulated at the CLI boundary.
-
-For a live run, prepare two disposable source worktrees with Codex sessions and a separate config pointing to the existing server. Run the smoke script from the source PC or a trusted runner with access to that Orca runtime and SSH profile:
-
-```sh
-python3 tests/live_smoke.py /absolute/config.live.json
-python3 tests/live_smoke.py /absolute/config.live.json --execute
-```
-
-For the Rust helper, set `OFFLOAD_TEST_BINARY` to the installed binary before running the live smoke script. The live smoke script fails unless Orca accepts all remote launches. It uses real sessions and closes the selected source terminals. To verify that Codex received the handoff and mobile reconnection works, open the resulting worktrees on your phone and check that the remote agents acted on their checkpoints. The hosted jobs require no real workspace credentials.
+Add `--execute` to the live smoke command to perform the transfer and verify that every remote launch is acknowledged. The Python reference helper remains available as `offload.py` with [its own example configuration](config.example.json).
