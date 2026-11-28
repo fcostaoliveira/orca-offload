@@ -1,4 +1,5 @@
 """Native Git restoration across differing config and pathspec-like filenames."""
+import errno
 import os
 from pathlib import Path
 import unittest
@@ -25,8 +26,13 @@ class GitRestoreTests(unittest.TestCase):
 
     def test_unselected_non_utf8_name_does_not_block_preview(self):
         filename = os.fsencode(self.source) + b"/unselected-\xff"
-        with open(filename, "wb") as file:
-            file.write(b"leave on source")
+        try:
+            with open(filename, "wb") as file:
+                file.write(b"leave on source")
+        except OSError as error:
+            if error.errno == errno.EILSEQ:
+                self.skipTest("filesystem rejects non-UTF-8 filenames")
+            raise
         self.assertIn(b"Untracked files excluded", self.cli("preview", self.config).stdout)
 
     def test_destination_whitespace_policy_preserves_staged_and_worktree_bytes(self):
