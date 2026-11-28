@@ -46,7 +46,7 @@ fn diff(root:&Path,staged:bool,to:&Path)->Result<()>{
     if staged {cmd.args(["--cached","HEAD"]);} cmd.stdout(File::create(to)?); output(&mut cmd)?; Ok(())
 }
 fn safe_relative(name:&str)->Result<()>{
-    let p=Path::new(name); ensure!(!name.is_empty() && p.components().all(|x| matches!(x,Component::Normal(s) if !s.eq_ignore_ascii_case(".git".as_ref()))),"invalid file path"); Ok(())
+    let p=Path::new(name); ensure!(!name.is_empty() && p.components().all(|x| matches!(x,Component::Normal(s) if !s.eq_ignore_ascii_case(".git"))),"invalid file path"); Ok(())
 }
 fn add_file(z:&mut ZipWriter<File>,name:&str,p:&Path)->Result<()>{
     z.start_file(name,FileOptions::default().compression_method(zip::CompressionMethod::Deflated))?;
