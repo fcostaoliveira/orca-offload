@@ -2,7 +2,13 @@
 
 Trigger a batch transfer from Orca Mobile to your existing Remote Orca Server. The prototype uses an Orca Mobile Quick Command and an SSH connection under your existing account. It creates server-owned Orca worktrees and launches fresh Codex sessions with task checkpoints.
 
-## Setup
+## Native Rust helper
+
+Build with `cargo build --release`, or download the matching Linux or macOS binary archive from a successful Rust workflow run and extract it. Install the executable on both hosts outside the repositories. Point `remote_binary` in the client configuration at the server executable's absolute path. Use the same workspace mappings and SSH alias as the Python example. On mobile, replace `python3 /absolute/offload.py` in the Quick Commands below with `/absolute/orca-offload`. Both endpoints need Git, SSH and the configured Orca CLI. The native helper streams bundles, patches and file contents via temporary files.
+
+Run the same acceptance tests locally with `OFFLOAD_TEST_BINARY="$PWD/target/release/orca-offload" python3 -m unittest discover -s tests -v`.
+
+## Python reference setup
 
 1. Use Linux or macOS with Python 3.9+, Git 2.31+, and a current Orca CLI on both machines. Verify `orca status --json` on the PC and from a noninteractive SSH shell on the server. Set `ORCA_BIN` or add the correct Orca binary to that shell's PATH if needed. Orca and Codex must already work on the server. Pair your phone with both machines.
 2. Copy `offload.py` onto both machines, outside the repositories. Configure an SSH alias for the server and verify noninteractive access with `ssh -o BatchMode=yes my-orca-server true`. The destination Orca and the SSH account should use the same OS user and Orca profile.
