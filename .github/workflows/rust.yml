@@ -1,0 +1,46 @@
+name: Rust
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo build --release
+      - name: Run CLI acceptance suite
+        env:
+          OFFLOAD_TEST_BINARY: ${{ github.workspace }}/target/release/orca-offload
+        run: python3 -m unittest discover -s tests -v
+      - name: Configure loopback SSH
+        if: runner.os == 'Linux'
+        run: bash tests/setup_ci_ssh.sh
+      - name: Run native handoffs over SSH
+        if: runner.os == 'Linux'
+        env:
+          OFFLOAD_TEST_BINARY: ${{ github.workspace }}/target/release/orca-offload
+          OFFLOAD_CI_SSH_HOST: orca-offload-ci
+        run: python3 -m unittest discover -s tests -v
+      - name: Package binary
+        run: tar -czf orca-offload.tar.gz -C target/release orca-offload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: orca-offload-${{ runner.os }}-${{ runner.arch }}
+          path: orca-offload.tar.gz
+      - name: Produce reproducible source files
+        if: runner.os == 'Linux'
+        run: cargo fmt
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: rust-source
+          path: |
+            main.rs
+            Cargo.lock
