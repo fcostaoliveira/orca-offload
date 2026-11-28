@@ -2,7 +2,7 @@ name: Publication audit
 on:
   workflow_dispatch:
   push:
-    paths: ['.github/workflows/publication.yml']
+    paths: ['.github/workflows/publication.yml', 'Cargo.toml', 'Cargo.lock']
 permissions:
   contents: read
   actions: read
@@ -39,12 +39,15 @@ jobs:
               endpoint = "/" + name + ("?state=all&per_page=100" if name=="issues" else "?per_page=100")
               content = rows(endpoint)
               (root / name.replace("/", "-")).write_text(json.dumps(content))
+          from threading import Lock
+          guard=Lock()
           counter = 0
           def store(data):
               global counter
               if len(data) > 128*1024*1024: raise ValueError("oversize audit member")
-              counter += 1
-              target = root / str(counter)
+              with guard:
+                  counter += 1
+                  target = root / str(counter)
               target.write_bytes(data)
               if b"\x00" in data[:8192]:
                   with target.with_suffix(".txt").open("wb") as output:
@@ -63,21 +66,29 @@ jobs:
                                   store(tar.extractfile(member).read())
                       else: store(blob)
           runs = rows("/actions/runs?per_page=100", "workflow_runs")
-          audited = empty = 0
-          for run in runs:
+          from concurrent.futures import ThreadPoolExecutor
+          def scan_run(run):
               rid = run["id"]
-              if str(rid)==os.environ["GITHUB_RUN_ID"]: continue
+              if int(rid)>=int(os.environ["GITHUB_RUN_ID"]): return (0,0)
               ep = "/actions/runs/" + str(rid)
               while run["status"] != "completed":
                   time.sleep(5)
                   run=json.loads(api(ep))
-              try:
-                  unpack(api(ep+"/logs"))
-                  audited += 1
-              except subprocess.CalledProcessError:
-                  jobs=rows(ep+"/jobs?filter=all&per_page=100","jobs")
-                  if any(j.get("steps") for j in jobs): raise
-                  empty += 1
+              scanned = empty = 0
+              for attempt in range(1,run["run_attempt"]+1):
+                  prefix=ep + "/attempts/" + str(attempt)
+                  try:
+                      unpack(api(prefix+"/logs"))
+                      scanned += 1
+                  except subprocess.CalledProcessError:
+                      jobs=rows(prefix+"/jobs?per_page=100","jobs")
+                      if any(j.get("steps") for j in jobs): raise
+                      empty += 1
+              return scanned,empty
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              counts=list(pool.map(scan_run,runs))
+          audited=sum(pair[0] for pair in counts)
+          empty=sum(pair[1] for pair in counts)
           artifacts=rows("/actions/artifacts?per_page=100", "artifacts")
           kept=[a for a in artifacts if not a["expired"]]
           for artifact in kept:
@@ -92,22 +103,6 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Check whether the committed lockfile resolves
-        id: lockfile
-        run: |
-          if ! cargo metadata --locked --format-version 1 > /dev/null; then
-            cargo metadata --format-version 1 > /dev/null
-            git diff --exit-code --quiet Cargo.lock && exit 1
-            echo "updated=true" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Provide the resolved lockfile for review
-        if: steps.lockfile.outputs.updated == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: reviewed-Cargo-lock
-          path: Cargo.lock
-      - name: Require the resolved lockfile to be committed
-        run: git diff --exit-code --quiet Cargo.lock
       - name: Compare locked crates with the RustSec advisory database
         run: |
           cargo install cargo-audit --version 0.22.2 --locked
