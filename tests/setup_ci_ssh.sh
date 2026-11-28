@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-fixture_dir=$(mktemp -d)
+mkdir -p ~/.ssh
+chmod 700 ~/.ssh
+fixture_dir=$(mktemp -d "$HOME/.ssh/orca-offload.XXXXXX")
 port=22222
 ssh-keygen -q -t ed25519 -N '' -f "$fixture_dir/client"
 ssh-keygen -q -t ed25519 -N '' -f "$fixture_dir/host"
 cp "$fixture_dir/client.pub" "$fixture_dir/authorized_keys"
 chmod 600 "$fixture_dir/authorized_keys"
-mkdir -p ~/.ssh
-chmod 700 ~/.ssh
 printf '[127.0.0.1]:%s %s\n' "$port" "$(cut -d ' ' -f 1,2 "$fixture_dir/host.pub")" > "$fixture_dir/known_hosts"
 
 cat >> ~/.ssh/config <<EOF
@@ -41,5 +41,8 @@ EOF
 
 sudo install -d -m 0755 /run/sshd
 sudo /usr/sbin/sshd -t -f "$fixture_dir/sshd_config"
-sudo /usr/sbin/sshd -f "$fixture_dir/sshd_config"
-ssh -o BatchMode=yes orca-offload-ci true
+sudo /usr/sbin/sshd -E "$fixture_dir/sshd.log" -f "$fixture_dir/sshd_config"
+if ! ssh -o BatchMode=yes orca-offload-ci true; then
+  sudo cat "$fixture_dir/sshd.log"
+  exit 1
+fi
