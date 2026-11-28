@@ -85,12 +85,26 @@ fn orca(args: &[&str]) -> Result<Value> {
     let parsed = serde_json::from_slice::<Value>(&reply.stdout);
     if !reply.status.success() {
         let stderr = String::from_utf8_lossy(&reply.stderr);
-        let message = parsed.as_ref().ok().and_then(|v| v["error"]["message"].as_str());
-        bail!("Orca {} failed ({}): {}", args[0], reply.status, message.unwrap_or(stderr.trim()));
+        let message = parsed
+            .as_ref()
+            .ok()
+            .and_then(|v| v["error"]["message"].as_str());
+        bail!(
+            "Orca {} failed ({}): {}",
+            args[0],
+            reply.status,
+            message.unwrap_or(stderr.trim())
+        );
     }
     let mut envelope = parsed.context("invalid Orca CLI JSON response")?;
-    ensure!(envelope["ok"] == true, "Orca CLI returned an unsuccessful response");
-    ensure!(envelope["result"].is_object(), "Orca CLI response has no result object");
+    ensure!(
+        envelope["ok"] == true,
+        "Orca CLI returned an unsuccessful response"
+    );
+    ensure!(
+        envelope["result"].is_object(),
+        "Orca CLI response has no result object"
+    );
     Ok(envelope["result"].take())
 }
 fn hash(mut r: impl Read) -> Result<String> {
@@ -136,7 +150,11 @@ fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> {
 fn base(c: &Value, item: &Value) -> Result<String> {
     let v: Value = serde_json::from_slice(&remote(
         c,
-        &["_base", string(item, "remote_repo_path")?, string(item, "remote_repo_id")?],
+        &[
+            "_base",
+            string(item, "remote_repo_path")?,
+            string(item, "remote_repo_id")?,
+        ],
         None,
     )?)?;
     ensure!(
@@ -153,9 +171,12 @@ fn diff(root: &Path, staged: bool, to: &Path) -> Result<()> {
     let mut cmd = git(
         root,
         &[
-            "-c", "core.quotePath=true",
-            "-c", "core.fileMode=true",
-            "-c", "diff.suppressBlankEmpty=false",
+            "-c",
+            "core.quotePath=true",
+            "-c",
+            "core.fileMode=true",
+            "-c",
+            "diff.suppressBlankEmpty=false",
             "diff",
             "--full-index",
             "--unified=3",
@@ -212,36 +233,71 @@ fn validate_source(item: &Value) -> Result<()> {
         "unsupported submodule or unmerged index"
     );
     let gitdir = PathBuf::from(g(root, &["rev-parse", "--absolute-git-dir"])?);
-    for marker in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START",
-                   "rebase-merge", "rebase-apply", "sequencer", "index.lock"] {
-        ensure!(!gitdir.join(marker).exists(), "Git operation in progress: {marker}");
+    for marker in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_START",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+        "index.lock",
+    ] {
+        ensure!(
+            !gitdir.join(marker).exists(),
+            "Git operation in progress: {marker}"
+        );
     }
     let tracked = output(&mut git(root, &["ls-files", "-v", "-z"]))?;
     ensure!(
-        !tracked.split(|b| *b == 0).filter_map(|entry| entry.first())
+        !tracked
+            .split(|b| *b == 0)
+            .filter_map(|entry| entry.first())
             .any(|tag| tag.is_ascii_lowercase() || *tag == b'S'),
         "unsupported assume-unchanged or skip-worktree entry"
     );
-    let cached_names = |ita: &str| output(&mut git(root,
-        &["diff", "--cached", ita, "--no-renames", "--name-only", "-z", "HEAD"]));
-    ensure!(cached_names("--ita-visible-in-index")? == cached_names("--ita-invisible-in-index")?,
-            "unsupported intent-to-add index entry");
+    let cached_names = |ita: &str| {
+        output(&mut git(
+            root,
+            &[
+                "diff",
+                "--cached",
+                ita,
+                "--no-renames",
+                "--name-only",
+                "-z",
+                "HEAD",
+            ],
+        ))
+    };
+    ensure!(
+        cached_names("--ita-visible-in-index")? == cached_names("--ita-invisible-in-index")?,
+        "unsupported intent-to-add index entry"
+    );
     untracked_selection(item, root)?;
     Ok(())
 }
 
 fn untracked_selection(item: &Value, root: &Path) -> Result<(Vec<String>, Vec<String>)> {
-    let raw = String::from_utf8(output(&mut git(root,
-        &["ls-files", "--others", "--exclude-standard", "-z"]))?)?;
+    let raw = String::from_utf8(output(&mut git(
+        root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    ))?)?;
     let mut available: std::collections::BTreeSet<&str> = raw.split_terminator('\0').collect();
     let mut files = Vec::new();
     if let Some(value) = item.get("include_untracked") {
-        for entry in value.as_array().context("include_untracked must be an array")? {
+        for entry in value
+            .as_array()
+            .context("include_untracked must be an array")?
+        {
             let name = entry.as_str().context("invalid filename")?;
             safe_relative(name)?;
             ensure!(available.remove(name), "absent or ignored: {name}");
             let p = root.join(name);
-            ensure!(p.is_file() && p.canonicalize()? == p, "expected regular file: {name}");
+            ensure!(
+                p.is_file() && p.canonicalize()? == p,
+                "expected regular file: {name}"
+            );
             files.push(name.to_owned());
         }
     }
@@ -453,7 +509,16 @@ fn receive(args: &[String]) -> Result<Value> {
             && root.join(".git").is_file()
             && g(&root, &["rev-parse", "--absolute-git-dir"])? == string(&s, "git_dir")?
             && g(&root, &["rev-parse", "HEAD"])? == string(&s, "initial_head")?
-            && g(&root, &["status", "--porcelain", "--ignored", "--untracked-files=all"])?.is_empty(),
+            && g(
+                &root,
+                &[
+                    "status",
+                    "--porcelain",
+                    "--ignored",
+                    "--untracked-files=all"
+                ]
+            )?
+            .is_empty(),
         "destination changed before restore; inspect the server worktree"
     );
     s["phase"] = json!("restoring");
@@ -479,12 +544,20 @@ fn receive(args: &[String]) -> Result<Value> {
     let confirmed = prompt["delivery"] == "submit"
         && match prompt["outcome"].as_str() {
             Some("handed-to-terminal") => true,
-            Some("journaled") => prompt["messageId"].as_str().is_some_and(|id| !id.is_empty()),
+            Some("journaled") => prompt["messageId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()),
             _ => false,
         }
-        && outcome["outcome"]["handle"].as_str().is_some_and(|id| !id.is_empty());
+        && outcome["outcome"]["handle"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty());
     s["launch"] = outcome;
-    s["phase"] = json!(if confirmed { "launched" } else { "delivery-review" });
+    s["phase"] = json!(if confirmed {
+        "launched"
+    } else {
+        "delivery-review"
+    });
     save(&record, &s)?;
     ensure!(
         confirmed,
@@ -496,14 +569,19 @@ fn receive(args: &[String]) -> Result<Value> {
 }
 fn source_terminals(item: &Value) -> Result<Vec<Value>> {
     let listing = orca(&[
-        "terminal", "list", "--worktree", &format!("path:{}", string(item, "source")?),
+        "terminal",
+        "list",
+        "--worktree",
+        &format!("path:{}", string(item, "source")?),
     ])?;
     let scope = &listing["hostScope"];
     let terminals = list(&listing, "terminals")?;
     ensure!(
         list(scope, "hostIds")?.contains(&json!("local"))
             && list(scope, "omittedHostIds")?.iter().all(|id| {
-                id.as_str().and_then(|s| s.strip_prefix("runtime:")).is_some_and(|s| !s.is_empty())
+                id.as_str()
+                    .and_then(|s| s.strip_prefix("runtime:"))
+                    .is_some_and(|s| !s.is_empty())
             })
             && listing["truncated"] == false
             && listing["totalCount"].as_u64() == Some(terminals.len() as u64),
@@ -526,24 +604,37 @@ fn source_codex(item: &Value, terminals: &[Value]) -> Result<Value> {
             && terminal["writable"] == true
             && terminal["orphaned"] != true
             && terminal["verdict"] == "live"
-            && Path::new(string(terminal, "worktreePath")?).canonicalize()? == source.canonicalize()?,
+            && Path::new(string(terminal, "worktreePath")?).canonicalize()?
+                == source.canonicalize()?,
         "selected terminal is not a verified live, writable Codex session in {}",
         source.display()
     );
     // An observed incarnation change means the pane now holds another process.
-    Ok(json!({"handle": handle, "ptyId": terminal["ptyId"], "incarnationId": terminal["incarnationId"]}))
+    Ok(
+        json!({"handle": handle, "ptyId": terminal["ptyId"], "incarnationId": terminal["incarnationId"]}),
+    )
 }
 
 fn wait_for_source_idle(handle: &str) -> Result<()> {
     let result = orca(&[
-        "terminal", "wait", "--terminal", handle, "--for", "tui-idle", "--timeout-ms", "300000",
+        "terminal",
+        "wait",
+        "--terminal",
+        handle,
+        "--for",
+        "tui-idle",
+        "--timeout-ms",
+        "300000",
     ])?;
     let wait = &result["wait"];
     ensure!(
-        wait["handle"] == handle && wait["condition"] == "tui-idle"
-            && wait["status"] == "running" && wait["satisfied"] == true
+        wait["handle"] == handle
+            && wait["condition"] == "tui-idle"
+            && wait["status"] == "running"
+            && wait["satisfied"] == true
             && wait["blockedReason"].is_null(),
-        "source Codex is not ready for handoff (reason: {})", wait["blockedReason"]
+        "source Codex is not ready for handoff (reason: {})",
+        wait["blockedReason"]
     );
     Ok(())
 }
@@ -566,44 +657,73 @@ fn checkpoint(item: &Value, dir: &Path) -> Result<()> {
     let identity = source_codex(item, &inventory)?;
     let intent = dir.join("close-requested.json");
     if intent.exists() {
-        ensure!(load(&intent)? == identity, "source identity changed after a prior close request");
+        ensure!(
+            load(&intent)? == identity,
+            "source identity changed after a prior close request"
+        );
     }
     wait_for_source_idle(handle)?;
-    ensure!(source_codex(item, &source_terminals(item)?)? == identity, "source session changed");
+    ensure!(
+        source_codex(item, &source_terminals(item)?)? == identity,
+        "source session changed"
+    );
 
     // A new in-worktree directory binds each attempt to a fresh note and permits
     // the normal workspace-write sandbox to produce it. Copy the note to durable state.
-    let attempt = tempfile::Builder::new().prefix(".orca-offload-").tempdir_in(string(item, "source")?)?;
+    let attempt = tempfile::Builder::new()
+        .prefix(".orca-offload-")
+        .tempdir_in(string(item, "source")?)?;
     let request = attempt.path().join("handoff.md");
     orca(&["terminal", "send", "--terminal", handle, "--text",
         &format!("At a safe stopping point stop your jobs. Write the goal, constraints, changes, tests, open issues and next action atomically to this exact absolute path: {}. End your turn.", request.display()), "--enter"])?;
     let deadline = Instant::now() + Duration::from_secs(300);
     while request.symlink_metadata().is_err() {
-        ensure!(Instant::now() < deadline, "checkpoint timed out; source terminal was left open");
+        ensure!(
+            Instant::now() < deadline,
+            "checkpoint timed out; source terminal was left open"
+        );
         std::thread::sleep(Duration::from_millis(200));
     }
     wait_for_source_idle(handle)?;
     let metadata = request.symlink_metadata()?;
-    ensure!(metadata.is_file() && metadata.len() <= 64000, "expected a regular checkpoint note under 64 KB");
+    ensure!(
+        metadata.is_file() && metadata.len() <= 64000,
+        "expected a regular checkpoint note under 64 KB"
+    );
     let mut text = String::new();
-    OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&request)?.take(64001).read_to_string(&mut text)?;
-    ensure!(!text.trim().is_empty() && text.len() <= 64000 && !text.contains('\0'), "invalid checkpoint");
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&request)?
+        .take(64001)
+        .read_to_string(&mut text)?;
+    ensure!(
+        !text.trim().is_empty() && text.len() <= 64000 && !text.contains('\0'),
+        "invalid checkpoint"
+    );
     let mut stable = NamedTempFile::new_in(dir)?;
     std::io::Write::write_all(&mut stable, text.as_bytes())?;
     stable.as_file().sync_all()?;
     stable.persist(&note)?;
-    ensure!(source_codex(item, &source_terminals(item)?)? == identity, "source session changed before close");
+    ensure!(
+        source_codex(item, &source_terminals(item)?)? == identity,
+        "source session changed before close"
+    );
     validate_source(item)?;
     save(&intent, &identity)?;
     let result = orca(&["terminal", "close", "--terminal", handle])?;
     let close = &result["close"];
     ensure!(
-        close["handle"] == handle && close["ptyKilled"] == true && close["ptyStopVerdict"].is_null(),
+        close["handle"] == handle
+            && close["ptyKilled"] == true
+            && close["ptyStopVerdict"].is_null(),
         "source PTY stop is unconfirmed; inspect the source before retrying"
     );
     save(&receipt, close)?;
-    ensure!(source_terminals(item)?.is_empty(), "source still has terminal sessions after close");
+    ensure!(
+        source_terminals(item)?.is_empty(),
+        "source still has terminal sessions after close"
+    );
     Ok(())
 }
 fn work(batch: &Path) -> Result<()> {
@@ -714,7 +834,10 @@ fn preview(c: &Value) -> Result<()> {
     let mut total = 0;
     for item in list(c, "workspaces")? {
         source_codex(item, &source_terminals(item)?)?;
-        println!("Registered server repository: {}", string(item, "remote_repo_path")?);
+        println!(
+            "Registered server repository: {}",
+            string(item, "remote_repo_path")?
+        );
         let p = tmp.path().join("preview.zip");
         let excluded = snapshot(item, &base(c, item)?, "", &p)?;
         let size = p.metadata()?.len();
