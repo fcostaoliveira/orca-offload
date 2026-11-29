@@ -5,11 +5,11 @@ permissions:
 jobs:
   native:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -18,14 +18,17 @@ jobs:
         id: formatting
         run: cargo fmt --check
       - name: Prepare formatter correction
-        if: failure() && steps.formatting.outcome == 'failure' && runner.os == 'Linux'
+        if: failure() && steps.formatting.outcome == 'failure' && matrix.os == 'ubuntu-24.04'
         run: cargo fmt
       - uses: actions/upload-artifact@v4
-        if: failure() && steps.formatting.outcome == 'failure' && runner.os == 'Linux'
+        if: failure() && steps.formatting.outcome == 'failure' && matrix.os == 'ubuntu-24.04'
         with:
           name: formatted-source
           path: main.rs
       - run: cargo build --locked --release
+        env:
+          ORCA_OFFLOAD_BUILD_REVISION: ${{ github.sha }}
+      - run: cargo test --locked
       - name: Run CLI acceptance suite
         env:
           OFFLOAD_TEST_BINARY: ${{ github.workspace }}/target/release/orca-offload
@@ -40,21 +43,36 @@ jobs:
           OFFLOAD_CI_SSH_HOST: orca-offload-ci
         run: python3 -m unittest discover -s tests -v
       - name: Package binary
-        run: tar -czf orca-offload.tar.gz -C target/release orca-offload
+        run: |
+          tar -czf orca-offload.tar.gz -C target/release orca-offload
+          python3 - <<'PYTHON'
+          import json, os
+          from pathlib import Path
+          from scripts.install_helpers import ARCHIVE, digest
+          manifest = {
+              "revision": os.environ["GITHUB_SHA"],
+              "target": f'{os.environ["RUNNER_OS"]}-{os.environ["RUNNER_ARCH"]}',
+              "archive_sha256": digest(Path(ARCHIVE)),
+              "binary_sha256": digest(Path("target/release/orca-offload")),
+          }
+          Path("manifest.json").write_text(json.dumps(manifest) + "\n")
+          PYTHON
       - uses: actions/upload-artifact@v4
         with:
           name: orca-offload-${{ runner.os }}-${{ runner.arch }}
-          path: orca-offload.tar.gz
+          path: |
+            orca-offload.tar.gz
+            manifest.json
 
   installed:
     name: Installed artifact · ${{ matrix.os }}
     needs: native
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -68,13 +86,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP/orca-package"
-          test "$(tar -tzf orca-offload.tar.gz)" = "orca-offload"
-          tar -xzf orca-offload.tar.gz
-          test -f orca-offload && test ! -L orca-offload
+          python3 - <<'PYTHON'
+          import os
+          from pathlib import Path
+          from scripts.install_helpers import unpack
+          unpack(Path(os.environ["RUNNER_TEMP"]) / "orca-package", os.environ["GITHUB_SHA"],
+                 f'{os.environ["RUNNER_OS"]}-{os.environ["RUNNER_ARCH"]}')
+          PYTHON
           install_dir="$RUNNER_TEMP/installed home/.local/bin"
           mkdir -p "$install_dir"
-          install -m 755 orca-offload "$install_dir/orca-offload"
+          install -m 755 "$RUNNER_TEMP/orca-package/verified-helper" "$install_dir/orca-offload"
+          test "$("$install_dir/orca-offload" --revision)" = "$GITHUB_SHA"
           "$install_dir/orca-offload" --help
           echo "OFFLOAD_TEST_BINARY=$install_dir/orca-offload" >> "$GITHUB_ENV"
       - name: Test handoffs with the installed binary
