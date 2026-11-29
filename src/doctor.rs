@@ -1,6 +1,6 @@
 //! Read-only setup diagnostics for the source and destination.
 use crate::rpc_output;
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::process::{Command, Output, Stdio};
 
@@ -272,10 +272,8 @@ fn runtime_check(
     }
 }
 
-pub fn report(target: &str) -> Result<Value> {
-    let ssh = ssh_check(target)?;
-    let connected = ssh["status"] == "pass";
-    let mut checks = vec![ssh];
+pub fn local_checks() -> Vec<Value> {
+    let mut checks = Vec::new();
     let mut git = Command::new("git");
     checks.push(runtime_check(
         "source_git",
@@ -292,6 +290,31 @@ pub fn report(target: &str) -> Result<Value> {
         "Source Orca runtime responded.",
         "Start Orca on the source and verify orca status --json.",
     ));
+    checks
+}
+
+pub fn destination_report() -> Value {
+    let mut checks = local_checks();
+    for check in &mut checks {
+        if let Some(name) = check["check"].as_str() {
+            check["check"] = json!(name.replace("source_", "destination_"));
+        }
+    }
+    checks.push(runtime_check(
+        "destination_codex",
+        Command::new("codex").args(["login", "status"]),
+        |_| true,
+        "Destination Codex reports an authenticated login.",
+        "Install Codex and sign in under the account running the paired Orca receiver.",
+    ));
+    json!({"revision": crate::setup::revision(), "checks":checks})
+}
+
+pub fn report(target: &str) -> Result<Value> {
+    let ssh = ssh_check(target)?;
+    let connected = ssh["status"] == "pass";
+    let mut checks = vec![ssh];
+    checks.extend(local_checks());
     let mut remote_home = None;
     if connected {
         if let Ok(reply) = probe(&mut remote_command(target, r#"printf '%s' "$HOME""#)) {
@@ -347,9 +370,15 @@ pub fn report(target: &str) -> Result<Value> {
 pub fn cli(args: &[String]) -> Result<()> {
     ensure!(
         matches!(args, [_] | [_, _]) && (args.len() == 1 || args[1] == "--json"),
-        "usage: doctor SSH_TARGET [--json]"
+        "usage: doctor SSH_TARGET [--json] | doctor --paired [--json]"
     );
-    let report = report(&args[0])?;
+    let report = if args[0] == "--paired" {
+        let selected = crate::pairing::saved()?
+            .context("Select a destination with orca-offload pair first")?;
+        crate::pairing::report(&selected)?
+    } else {
+        report(&args[0])?
+    };
     if args.get(1).is_some() {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else if let Some(checks) = report["checks"].as_array() {

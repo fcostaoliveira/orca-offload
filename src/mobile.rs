@@ -291,12 +291,17 @@ pub(crate) fn add_destination(row: &mut Value, config: &Value) -> Result<()> {
     if row["phase"] != "launched" {
         return Ok(());
     }
-    let ssh = string(config, "ssh_host")?;
+    let ssh = crate::destination(config)?;
     let Some(workspace) = row["workspace"].as_str() else {
         return Ok(());
     };
     let mut dest = json!({"ssh_target":ssh, "workspace": workspace,
         "open_in_mobile": format!("On the phone, open the paired destination for {ssh} and choose {workspace}.")});
+    if config.get("orca_environment").is_some() {
+        dest.as_object_mut().unwrap().remove("ssh_target");
+        dest["orca_environment"] = json!(ssh);
+        dest["transport"] = json!("orca");
+    }
     let p = state()?.join("mobile-hosts.json");
     if let Some(id) = row["worktree_id"].as_str().filter(|s| !s.is_empty()) {
         // A phone assigns its own host-<timestamp> ID on pairing. SSH aliases cannot substitute for it.

@@ -21,6 +21,8 @@ mod doctor;
 mod hosts;
 #[path = "src/mobile.rs"]
 mod mobile;
+#[path = "src/pairing.rs"]
+mod pairing;
 #[path = "src/picker.rs"]
 mod picker;
 #[path = "src/rehearsal.rs"]
@@ -169,6 +171,9 @@ fn hash(mut r: impl Read) -> Result<String> {
     Ok(format!("{:x}", h.finalize()))
 }
 fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> {
+    if c.get("orca_environment").is_some() {
+        return pairing::remote(c, args, input);
+    }
     let host = string(c, "ssh_host")?;
     let bin = c["remote_binary"]
         .as_str()
@@ -1152,7 +1157,13 @@ fn spawn(batch: &Path) -> Result<()> {
 fn preview(c: &Value) -> Result<()> {
     let tmp = tempdir()?;
     let probe = tmp.path().join("probe");
-    let n = 2 * 1024 * 1024;
+    // Paired CLI requests pay a per-chunk process/RPC cost. Four chunks are
+    // enough for a conservative estimate without making Preview a long upload.
+    let n = if c.get("orca_environment").is_some() {
+        128 * 1024
+    } else {
+        2 * 1024 * 1024
+    };
     io::copy(
         &mut File::open("/dev/urandom")?.take(n),
         &mut File::create(&probe)?,
@@ -1161,7 +1172,7 @@ fn preview(c: &Value) -> Result<()> {
     let count = String::from_utf8(remote(c, &["_probe"], Some(File::open(probe)?))?)?;
     ensure!(count.trim() == n.to_string(), "invalid probe reply");
     let speed = n as f64 / start.elapsed().as_secs_f64();
-    println!("Destination: {}", string(c, "ssh_host")?);
+    println!("Destination: {}", destination(c)?);
     let mut total = 0;
     for item in list(c, "workspaces")? {
         source_codex(item, &source_terminals(item)?)?;
@@ -1200,12 +1211,16 @@ fn preview(c: &Value) -> Result<()> {
 }
 fn validate_cli(cmd: &str, values: &[String]) -> Result<()> {
     let valid = match cmd {
-        "mobile-host" | "mobile-actions" | "hosts" | "doctor" | "create-test-workspace" => true,
+        "mobile-host"
+        | "mobile-actions"
+        | "hosts"
+        | "doctor"
+        | "create-test-workspace"
+        | "pair" => true,
         "pick" => values.len() == 3,
         "install-helpers" => values.len() == 1 || (values.len() == 3 && values[1] == "--revision"),
-        "setup" | "start-selected" | "_repos" | "--revision" | "--help" | "-h" | "_probe" => {
-            values.is_empty()
-        }
+        "setup" | "start-selected" | "_repos" | "--revision" | "--help" | "-h" | "_probe"
+        | "_paired-doctor" => values.is_empty(),
         "preview" | "start" | "_worker" => values.len() == 1 && !values[0].starts_with('-'),
         "_base" => values.len() == 3,
         "_receive" => values.len() == 4,
@@ -1256,19 +1271,45 @@ fn config_string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     Ok(text)
 }
 
+fn destination(c: &Value) -> Result<&str> {
+    string(
+        c,
+        if c.get("orca_environment").is_some() {
+            "orca_environment"
+        } else {
+            "ssh_host"
+        },
+    )
+}
+
 fn validate_config(c: &Value) -> Result<()> {
     check_keys(
         c,
-        &["ssh_host", "remote_script", "remote_binary", "workspaces"],
+        &[
+            "ssh_host",
+            "remote_script",
+            "remote_binary",
+            "orca_environment",
+            "orca_receiver",
+            "workspaces",
+        ],
         "config",
     )?;
-    config_string(c, "ssh_host")?;
-    let binary_key = match (c.get("remote_binary"), c.get("remote_script")) {
-        (Some(_), None) => "remote_binary",
-        (None, Some(_)) => "remote_script",
-        _ => bail!("supply exactly one remote_binary or remote_script"),
-    };
-    config_string(c, binary_key)?;
+    if c.get("orca_environment").is_some() {
+        pairing::validate(c)?;
+    } else {
+        ensure!(
+            c.get("orca_receiver").is_none(),
+            "orca_receiver needs orca_environment"
+        );
+        config_string(c, "ssh_host")?;
+        let binary_key = match (c.get("remote_binary"), c.get("remote_script")) {
+            (Some(_), None) => "remote_binary",
+            (None, Some(_)) => "remote_script",
+            _ => bail!("supply exactly one remote_binary or remote_script"),
+        };
+        config_string(c, binary_key)?;
+    }
     let items = list(c, "workspaces")?;
     ensure!(!items.is_empty(), "empty batch");
     for item in items {
@@ -1361,9 +1402,11 @@ fn main_command() -> Result<()> {
     let batches = state.join("batches");
     match cmd {
         "--help" | "-h" => println!(
-            "orca-offload setup | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | status [ID] [--json] | retry [ID] | abandon ID"
+            "orca-offload pair ENVIRONMENT ABS_RECEIVER_DIRECTORY | pair --clear | setup | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | doctor --paired [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | status [ID] [--json] | retry [ID] | abandon ID"
         ),
         "--revision" => println!("{}", setup::revision()),
+        "pair" => pairing::pair(&args[1..])?,
+        "_paired-doctor" => println!("{}", doctor::destination_report()),
         "mobile-actions" => mobile::run(&args[1..])?,
         "mobile-host" => mobile::bind(&args[1..])?,
         "hosts" => hosts::dispatch(&args[1..])?,

@@ -9,7 +9,7 @@ use std::{
 };
 
 const MISSING: &str = "My host is missing";
-const PHONE_HELP: &str = "A host paired only with your phone is absent from this Mac's list. Add its SSH alias or user@host on this Mac. A pairing code or Relay address cannot be used for SSH.";
+const PHONE_HELP: &str = "A host paired only with your phone is absent from this computer's list. For pairing without SSH, add it to this source's Remote Orca Servers, load the destination receiver, then run orca-offload pair ENVIRONMENT_ID ABS_RECEIVER_DIRECTORY. For SSH, enter its alias or user@host below; pairing codes and Relay addresses are not SSH targets.";
 
 fn clean(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
@@ -171,6 +171,9 @@ fn show(inventory: &Value) -> Result<()> {
             eprintln!(
                 "   Matching SSH alias: {alias}. Select to confirm it belongs to this Orca host."
             );
+        }
+        if h["kind"] == "environment" {
+            eprintln!("   To use this Orca pairing without SSH, cancel this picker and run `orca-offload pair ENVIRONMENT_ID ABS_RECEIVER_DIRECTORY` (see PAIRING.md).");
         }
         if check["status"] != "pass" {
             eprintln!("   {}", clean(string(check, "next_step")?));
