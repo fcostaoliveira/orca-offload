@@ -112,18 +112,23 @@ fn commands_rpc(meta: &Value, method: &str, params: Value) -> Result<Vec<Value>>
         .context("Orca has no local Unix socket")?;
     let endpoint = Path::new(string(transport, "endpoint")?);
     ensure!(endpoint.is_absolute(), "invalid Orca runtime socket path");
-    let mut socket = UnixStream::connect(endpoint)?;
+    let mut socket = UnixStream::connect(endpoint).context("connect to the Orca runtime socket")?;
     verify_peer(&socket)?;
     let deadline = Duration::from_secs(5);
-    socket.set_write_timeout(Some(deadline))?;
+    socket
+        .set_write_timeout(Some(deadline))
+        .context("set Orca socket write timeout")?;
     let request_id = id();
     let mut request =
         json!({"id":request_id, "authToken":string(meta,"authToken")?, "method":method});
     if !params.is_null() {
         request["params"] = params;
     }
-    serde_json::to_writer(&mut socket, &request)?;
-    socket.write_all(b"\n")?;
+    let mut frame = serde_json::to_vec(&request)?;
+    frame.push(b'\n');
+    socket
+        .write_all(&frame)
+        .context("send Orca Quick Command request")?;
     let mut reader = BufReader::new(socket);
     let start = Instant::now();
     let mut buf = Vec::new();
@@ -133,8 +138,27 @@ fn commands_rpc(meta: &Value, method: &str, params: Value) -> Result<Vec<Value>>
             .checked_sub(start.elapsed())
             .context("Orca Quick Command timeout")?;
         ensure!(!remaining.is_zero(), "Orca Quick Command timeout");
-        reader.get_ref().set_read_timeout(Some(remaining))?;
-        let bytes = reader.fill_buf()?;
+        // Poll against the original deadline. Only this reader consumes the
+        // socket, and buffered frames can be processed without polling again.
+        if reader.buffer().is_empty() {
+            use std::os::fd::AsRawFd;
+            let mut fd = libc::pollfd {
+                fd: reader.get_ref().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let millis = remaining.as_nanos().div_ceil(1_000_000) as i32;
+            let ready = unsafe { libc::poll(&mut fd, 1, millis) };
+            if ready < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err).context("wait for Orca Quick Command reply");
+            }
+            ensure!(ready > 0, "Orca Quick Command timeout");
+        }
+        let bytes = reader.fill_buf().context("read Orca Quick Command reply")?;
         ensure!(!bytes.is_empty(), "Orca closed the connection");
         let newline = bytes.iter().position(|b| *b == b'\n');
         let count = newline.map_or(bytes.len(), |n| n + 1);
