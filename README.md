@@ -1,23 +1,54 @@
 # Orca Offload
 
-Move work from your PC to your existing Orca Server using a Quick Command in Orca Mobile. The Rust helper checkpoints the selected Codex sessions, transfers Git state over SSH, and starts a fresh Codex session in each restored worktree. You supply the batch through a configuration file. Each worktree needs one local Codex terminal.
+Move selected local Codex workspaces from a source Mac or Linux PC to an Orca Server over SSH. You can select, preview, start, and monitor a transfer from Orca Mobile.
 
-## Install on both computers
+## Start from your phone
 
-Use the same helper version on the source and server. Download the archive matching each machine from a successful **Rust** run. Choose `orca-offload-Linux-X64` for Linux x86-64 or `orca-offload-macOS-ARM64` for Apple silicon. [GitHub Actions builds](https://github.com/fcostaoliveira/orca-offload/actions/workflows/rust.yml)
+Open a separate **control workspace** on the source computer in Orca Mobile. Run these commands in its terminal. Keep the control workspace open throughout the rehearsal.
 
-Unpack the downloaded ZIP into a temporary directory. From that directory run:
+1. Install a source helper from a successful Rust build for this revision, or build the checked-out revision with the commands below. Install the Mobile actions once:
+
+   ```sh
+   "$HOME/.local/bin/orca-offload" mobile-actions --install
+   ```
+
+   If your Orca version cannot install Quick Commands programmatically, run `mobile-actions` without flags for the three entries to copy into **Quick Commands → Terminal Command**.
+
+2. For a disposable rehearsal in the current repository, run:
+
+   ```sh
+   "$HOME/.local/bin/orca-offload" create-test-workspace
+   ```
+
+   Open the reported test workspace and Codex terminal. Answer any workspace trust prompt there, then return to the control workspace. You can inspect the same terminal with `create-test-workspace --inspect WORKTREE_ID`. Register a clone with the same Git origin on the server so the picker can match it.
+
+3. Tap **Preview**. The picker lists the source computer’s registered Orca hosts and checks their SSH routes. For a host paired only with your phone, choose **My host is missing** and enter its display name and SSH alias or `user@host`. If prompted to confirm a suggested SSH alias, check the account and destination before accepting. The doctor checks host-key trust, SSH login, Git 2.31+, Orca runtime availability, and Codex login on the destination. Each failed check gives a next step.
+
+4. Select the sessions to move and the destination repository for any ambiguous matches. Files outside Git tracking are unchecked by default. Review the included changes, compressed snapshot size, destination, and estimated upload time. A successful preview saves the selection. A cancelled or failed Preview clears the pending Mobile selection.
+
+5. Tap **Offload selected** to queue that selection once. Answer any checkpoint approval in the source session. Tap **Status** for the destination host and workspace once the transfer succeeds. For end-to-end proof, have the destination agent read back a unique marker you included in the rehearsal.
+
+## Install helpers
+
+From a checkout with Python 3 and an authenticated GitHub CLI on the source, install both helpers with one command. Use an SSH alias with a verified host key and noninteractive login. The installer selects each machine’s operating system and CPU, downloads both artifacts from one successful Rust push run, and verifies archive and binary SHA-256 checksums before replacing the executables.
 
 ```sh
-tar -xzf orca-offload.tar.gz
-mkdir -p "$HOME/.local/bin"
-install -m 755 orca-offload "$HOME/.local/bin/orca-offload"
-"$HOME/.local/bin/orca-offload" --help
+python3 scripts/install_helpers.py my-orca-server --revision FULL_COMMIT_SHA
 ```
 
-Alternatively, build on each machine with `cargo build --locked --release` and install `target/release/orca-offload` at the same location. Git 2.31+, SSH, and a working Orca CLI are required on both machines. Authenticate Codex on the server and pair Orca Mobile with each host.
+Omit the revision to use the newest successful push build on main. With a CI-built source helper, Preview can install missing or mismatched helpers automatically at its own revision. Run `orca-offload --revision` to see the identity of a build. Development builds require the same source on both machines. To install from a checkout on either machine:
 
-## Configure one disposable workspace
+```sh
+cargo build --locked --release
+mkdir -p "$HOME/.local/bin"
+install -m 755 target/release/orca-offload "$HOME/.local/bin/orca-offload"
+```
+
+For a direct workspace link in Status, bind the SSH target to the destination’s host ID from that phone’s Orca session route with `orca-offload mobile-host SSH_ALIAS PHONE_HOST_ID`. Each phone assigns its own host ID. Without a binding, Status shows the destination and workspace to open manually.
+
+For troubleshooting, run `orca-offload hosts --json` for the source inventory, `orca-offload hosts pick` to test or correct a mapping, or `orca-offload doctor SSH_ALIAS` to see the prerequisites individually. Pair Orca Mobile with both computers to access their workspaces. [Rust builds](https://github.com/fcostaoliveira/orca-offload/actions/workflows/rust.yml) · [Orca Mobile](https://orca.dev/docs/mobile)
+
+## Manual configuration for one disposable workspace
 
 1. Open a small Git worktree on the PC with one Codex terminal. In that worktree, create `handoff-marker.txt` containing a unique phrase. Ask the source agent to include this next action in its handoff note: “Read handoff-marker.txt and report its contents.” Stage an edit to a tracked file, then make a second edit to the same file without staging. Keep other processes from changing the worktree during transfer.
 2. Register a clone with the same Git origin URL on the destination Orca Server. Configure an SSH alias for your own account on that host. From a separate terminal on the **source PC**, check access:
@@ -38,7 +69,7 @@ Alternatively, build on each machine with `cargo build --locked --release` and i
 
    [Native example configuration](config.native.example.json)
 
-## Run from your phone
+## Run a manually configured batch from your phone
 
 Connect Orca Mobile to the source PC. Open a separate control workspace outside the batch. In its session tab strip, add these **Quick Commands → Terminal Command** entries. Enable running the command in the new terminal tab. [Orca Mobile documentation](https://orca.dev/docs/mobile)
 
