@@ -125,7 +125,11 @@ pub(super) fn select(host: &str, binary: &str, config_path: &Path) -> Result<Val
         "specify the absolute destination helper path"
     );
     let mut config = json!({"ssh_host":host,"remote_binary":binary, "workspaces":[]});
-    let repos: Vec<Value> = serde_json::from_slice(&remote(&config, &["_repos"], None).context(
+    select_config(&mut config, config_path)
+}
+
+pub(super) fn select_config(config: &mut Value, config_path: &Path) -> Result<Value> {
+    let repos: Vec<Value> = serde_json::from_slice(&remote(config, &["_repos"], None).context(
         "check the destination helper path and install the matching revision on both hosts",
     )?)?;
     let current = orca(&["worktree", "current"])
@@ -206,7 +210,7 @@ pub(super) fn select(host: &str, binary: &str, config_path: &Path) -> Result<Val
         selected.push(item);
     }
     config["workspaces"] = json!(selected);
-    validate_config(&config)?;
+    validate_config(config)?;
     let dest = std::path::absolute(config_path)?;
     // The generated config could otherwise create or change a file after its own preview.
     let parent = dest.parent().context("expected a config filename")?;
@@ -228,5 +232,5 @@ pub(super) fn select(host: &str, binary: &str, config_path: &Path) -> Result<Val
     fs::create_dir_all(parent)?;
     save(&dest, &config)?;
     println!("Preview passed. Saved configuration to {dest:?}.");
-    Ok(config)
+    Ok(config.clone())
 }

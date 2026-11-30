@@ -1,6 +1,8 @@
 # Orca Offload
 
-Move selected local Codex workspaces from a source Mac or Linux PC to an Orca Server over SSH. You can select, preview, start, and monitor a transfer from Orca Mobile.
+Move selected local Codex workspaces from a source Mac or Linux PC to an Orca Server over SSH or a saved Orca pairing. You can select, preview, start, and monitor a transfer from Orca Mobile.
+
+**Want to avoid SSH?** Follow [Offload through Orca pairing](PAIRING.md). The initial paired transport uses an approved development receiver plugin on the destination because Orca currently exposes worker requests only for development plugins. Pair the destination with the source computer, then run `orca-offload pair ENVIRONMENT_ID /absolute/receiver/directory`. The same Mobile Preview and Offload selected actions use that connection. The SSH instructions below remain supported.
 
 ## Start from your phone
 

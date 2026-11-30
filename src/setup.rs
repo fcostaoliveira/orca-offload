@@ -25,6 +25,10 @@ pub fn revision() -> String {
         include_str!("picker.rs"),
         include_str!("rehearsal.rs"),
         include_str!("mobile.rs"),
+        include_str!("pairing.rs"),
+        include_str!("../receiver/bridge.mjs"),
+        include_str!("../receiver/runner.mjs"),
+        include_str!("../receiver/worker.ts"),
         include_str!("../scripts/install_helpers.py"),
     ] {
         digest.update((source.len() as u64).to_le_bytes());
@@ -107,6 +111,23 @@ pub fn run() -> Result<()> {
     if approval.try_exists()? {
         fs::remove_file(&approval)?;
     }
+    if let Some(mut destination) = pairing::saved()? {
+        println!(
+            "Using paired Orca destination {}. Use pair --clear to return to SSH selection.",
+            destination["orca_environment"]
+        );
+        let report = pairing::report(&destination)?;
+        ensure!(
+            report["ready"] == true,
+            "Paired prerequisites failed: {report}"
+        );
+        let config = config_path()?;
+        fs::create_dir_all(config.parent().context("missing configuration directory")?)?;
+        let selected = picker::select_config(&mut destination, &config)?;
+        save(&approval, &selected)?;
+        println!("Preview complete. Use Offload selected to queue this selection.");
+        return Ok(());
+    }
     let host = hosts::pick()?;
     let home = checked_home(&host)?;
     let binary = Path::new(&home).join(".local/bin/orca-offload");
@@ -127,9 +148,17 @@ pub fn start() -> Result<()> {
         config == selected,
         "Configuration changed since Preview. {PREREVIEW}"
     );
-    let host = string(&selected, "ssh_host")?;
-    checked_home(host)?;
-    verify_helper(host, string(&selected, "remote_binary")?)?;
+    if selected.get("orca_environment").is_some() {
+        let report = pairing::report(&selected)?;
+        ensure!(
+            report["ready"] == true,
+            "Paired prerequisites failed: {report}"
+        );
+    } else {
+        let host = string(&selected, "ssh_host")?;
+        checked_home(host)?;
+        verify_helper(host, string(&selected, "remote_binary")?)?;
+    }
     // Queue the immutable value that was compared, even if a separate process
     // replaces config.json while we run the checks.
     queue_or_preview(selected, false)?;

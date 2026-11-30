@@ -1,0 +1,134 @@
+# Offload through Orca pairing (experimental)
+
+This transport uses the source's saved Orca Server connection instead of SSH.
+No SSH login, SSH key exchange, SSH port, custom listener, or copied phone token
+is involved. The existing Git snapshot, preview, checkpoint, restore, and launch
+receipt checks apply to both transports.
+
+## Current Orca API limitation
+
+The CLI currently exposes worker requests as `orca plugin dev request`, and
+**refuses installed plugins** for this command. Consequently, this first version
+requires an approved **development receiver plugin** on the destination. This is
+not yet a catalog-installed pairing transport. A public installed-plugin request
+API would remove that deployment restriction.
+
+The source must have its own pairing grant to the destination. Having both hosts
+paired with a phone does not give either computer the other's access. Pair using
+Orca's Remote Orca Servers flow; do not copy the phone's token or put an access
+link in an Offload config. The source CLI's `--environment` chooses the connection.
+Its availability determines connectivity: this code does not establish a new
+Relay route or guarantee that a phone-only Relay route works between computers.
+Use `orca repo list --environment DESTINATION_ID --json` to verify that route.
+
+## Setup without SSH
+
+1. Check out the **same revision** of this repository on each host and build the
+   helper locally on each. For this feature, use the pairing branch/reviewed commit,
+   not the older `c9623cb` rehearsal revision:
+
+   ```sh
+   cargo build --locked --release
+   mkdir -p "$HOME/.local/bin"
+   install -m 755 target/release/orca-offload "$HOME/.local/bin/orca-offload"
+   "$HOME/.local/bin/orca-offload" --revision
+   ```
+
+   Run these from a terminal on each host, including a terminal opened through
+   Orca Mobile. Rust is needed only to build. Keep the destination checkout in
+   place because Orca loads the receiver from it.
+
+2. In the **destination's Orca terminal**, validate and load the receiver:
+
+   ```sh
+   orca plugin validate /absolute/orca-offload/receiver --json
+   orca plugin dev load /absolute/orca-offload/receiver --json
+   ```
+
+   Orca shows the requested trusted-worker access and an approval fingerprint.
+   Review it and run the exact approval command Orca prints. This grants the
+   receiver code access as the destination OS account; it is not a restricted
+   filesystem sandbox. No plugins need to be loaded on the source.
+
+3. Pair the destination with the **source's Orca**, using Settings → Remote Orca
+   Servers → Add Server. On the source, find its saved ID:
+
+   ```sh
+   orca host list --json
+   orca repo list --environment DESTINATION_ID --json
+   "$HOME/.local/bin/orca-offload" pair DESTINATION_ID /absolute/orca-offload/receiver
+   ```
+
+   `pair` accepts an unambiguous saved name or ID, pins the stable ID, checks the
+   receiver and both helpers' revisions, Git, Orca runtime readiness, and the
+   destination Codex login, then saves the destination preference. It does not
+   itself exchange pairing codes. It invalidates any previous Mobile selection.
+   A failure never attempts SSH and never changes the saved preference.
+   Run `orca-offload doctor --paired` to repeat these checks later.
+
+4. Register a clone of the source project's Git origin on the destination. On
+   the source, install Mobile actions and create a disposable workspace:
+
+   ```sh
+   "$HOME/.local/bin/orca-offload" mobile-actions --install
+   "$HOME/.local/bin/orca-offload" create-test-workspace SOURCE_REPO_ID
+   ```
+
+   Inspect the reported Codex terminal and answer its trust prompt yourself.
+   Keep a separate control workspace open. From it, **Preview** / `setup` uses
+   the saved paired destination. Preview uploads a disposable throughput probe
+   but does not transfer your workspace or close its agent. Only **Offload
+   selected** starts the selected handoff.
+
+`pair --clear` removes Offload's preference and invalidates the previous Preview,
+returning `setup` to SSH selection. It does not revoke the Orca pairing grant or
+unload the receiver. To revoke receiver access, unload it with
+`orca plugin dev unload /absolute/orca-offload/receiver` on the destination; revoke
+the source's Orca grant separately using Orca's pairing controls.
+
+For explicit batch configuration, use [config.paired.example.json](config.paired.example.json)
+with `preview CONFIG` and `start CONFIG`. Paired and SSH fields cannot be mixed.
+
+## Transfer and recovery
+
+The receiver offers only fixed Offload helper operations, never a caller-chosen
+executable or shell command. Payloads are uploaded in 32 KiB chunks, bounded to
+512 MiB, then checked against their SHA-256 digest before execution. Duplicate
+identical chunks are accepted; conflicts and out-of-order chunks are rejected.
+This CLI transport favors compatibility over throughput: every chunk makes a
+separate Orca request. The Preview probe includes that overhead.
+Paired Preview uses a 128 KiB probe (SSH keeps its 2 MiB probe); its estimate is
+approximate and includes helper startup and RPC overhead.
+
+Each helper invocation has a job ID. A detached runner writes a durable result
+under `~/.orca-offload/paired/jobs/ID`, independently of the plugin worker.
+Replaying the same job ID cannot launch a second job. If acknowledgement is lost,
+Offload reports the ID and uncertainty instead of silently resubmitting. Inspect
+the destination job receipt and, for a handoff, `~/.orca-offload/incoming/TRANSFER_ID`
+before using batch retry. A runner or machine crash can leave an unresolved job;
+it is not automatically restarted. The existing receiver refuses to repeat an
+uncertain workspace creation/agent launch.
+
+Successful jobs release their uploaded blobs and retain receipts. Failed or
+interrupted uploads stay for inspection. Upload reservations are limited to
+1 GiB and jobs to 1,024. After checking that no transfer/runner is active, remove
+obsolete job and upload directories manually to reclaim capacity. Removing a
+receipt also removes its job-ID replay protection; do not do so while requests
+may still be in flight. Both endpoints must remain running for a transfer;
+the phone does not carry file data and can disconnect after queuing it.
+
+## Validation
+
+```sh
+cargo test --locked
+cargo build --locked
+OFFLOAD_TEST_BINARY="$PWD/target/debug/orca-offload" python3 -m unittest discover -s tests -v
+orca plugin validate receiver --json
+orca plugin test receiver --json
+```
+
+The acceptance suite uses actual receiver processes, Rust helpers and Git, with
+a simulated Orca CLI transport. It covers file integrity, staged and unstaged
+edits, no SSH fallback, request loss, worker exit, replay, invalid config, and
+receiver input bounds. A two-host live pairing/Relay rehearsal remains necessary;
+passing these tests is not proof of a particular network route or Mobile version.

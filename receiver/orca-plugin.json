@@ -1,0 +1,13 @@
+{
+  "manifestVersion": 2,
+  "id": "offload-receiver",
+  "name": "Orca Offload Receiver",
+  "version": "0.2.0",
+  "description": "Receive Offload snapshots through an explicitly paired Orca server, without SSH.",
+  "engines": { "orca": ">=1.4.279" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "worker.ts",
+  "contributes": {},
+  "capabilities": []
+}
