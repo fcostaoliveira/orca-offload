@@ -1,6 +1,6 @@
 {
   "orca_environment": "DESTINATION_ENVIRONMENT_ID",
-  "orca_receiver": "/Users/you/orca-offload/receiver",
+  "orca_receiver": "/Users/you/.local/share/orca-offload/receiver",
   "workspaces": [
     {
       "source": "/home/you/orca/workspaces/project/disposable-test",
