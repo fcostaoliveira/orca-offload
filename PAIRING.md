@@ -23,32 +23,24 @@ Use `orca repo list --environment DESTINATION_ID --json` to verify that route.
 
 ## Setup without SSH
 
-1. Check out the **same revision** of this repository on each host and build the
-   helper locally on each. For this feature, use the pairing branch/reviewed commit,
-   not the older `c9623cb` rehearsal revision:
+1. In an **Orca terminal on each computer**, run:
 
    ```sh
-   cargo build --locked --release
-   mkdir -p "$HOME/.local/bin"
-   install -m 755 target/release/orca-offload "$HOME/.local/bin/orca-offload"
-   "$HOME/.local/bin/orca-offload" --revision
+   curl -fsSL https://github.com/fcostaoliveira/orca-offload/releases/latest/download/install.sh | sh
    ```
 
-   Run these from a terminal on each host, including a terminal opened through
-   Orca Mobile. Rust is needed only to build. Keep the destination checkout in
-   place because Orca loads the receiver from it.
+   This downloads verified, prebuilt release assets. No compiler, checkout or
+   GitHub login is needed. It prints the installed revision and receiver path;
+   both computers should report the same revision. To pin an older release,
+   download its `install.sh` asset instead of `latest`; each published script
+   defaults to its own release version.
 
-2. In the **destination's Orca terminal**, validate and load the receiver:
-
-   ```sh
-   orca plugin validate /absolute/orca-offload/receiver --json
-   orca plugin dev load /absolute/orca-offload/receiver --json
-   ```
-
-   Orca shows the requested trusted-worker access and an approval fingerprint.
-   Review it and run the exact approval command Orca prints. This grants the
-   receiver code access as the destination OS account; it is not a restricted
-   filesystem sandbox. No plugins need to be loaded on the source.
+2. When the installer asks to enable the receiver, review its access and answer
+   **yes**. This grants the receiver code access as that OS account; it is not a
+   restricted filesystem sandbox. The installer also adds the Mobile actions.
+   It does not answer Codex trust prompts or start a transfer. If you decline,
+   the files stay installed but the receiver is not enabled; rerun to enable it.
+   Keep `~/.local/share/orca-offload/releases` in place: it holds the receiver code.
 
 3. Pair the destination with the **source's Orca**, using Settings → Remote Orca
    Servers → Add Server. On the source, find its saved ID:
@@ -56,7 +48,7 @@ Use `orca repo list --environment DESTINATION_ID --json` to verify that route.
    ```sh
    orca host list --json
    orca repo list --environment DESTINATION_ID --json
-   "$HOME/.local/bin/orca-offload" pair DESTINATION_ID /absolute/orca-offload/receiver
+   "$HOME/.local/bin/orca-offload" pair DESTINATION_ID /Users/YOU/.local/share/orca-offload/receiver
    ```
 
    `pair` accepts an unambiguous saved name or ID, pins the stable ID, checks the
@@ -65,12 +57,12 @@ Use `orca repo list --environment DESTINATION_ID --json` to verify that route.
    itself exchange pairing codes. It invalidates any previous Mobile selection.
    A failure never attempts SSH and never changes the saved preference.
    Run `orca-offload doctor --paired` to repeat these checks later.
+   Use the **destination's** receiver path printed by its installer above.
 
 4. Register a clone of the source project's Git origin on the destination. On
    the source, install Mobile actions and create a disposable workspace:
 
    ```sh
-   "$HOME/.local/bin/orca-offload" mobile-actions --install
    "$HOME/.local/bin/orca-offload" create-test-workspace SOURCE_REPO_ID
    ```
 
@@ -83,7 +75,7 @@ Use `orca repo list --environment DESTINATION_ID --json` to verify that route.
 `pair --clear` removes Offload's preference and invalidates the previous Preview,
 returning `setup` to SSH selection. It does not revoke the Orca pairing grant or
 unload the receiver. To revoke receiver access, unload it with
-`orca plugin dev unload /absolute/orca-offload/receiver` on the destination; revoke
+`orca plugin dev unload "$HOME/.local/share/orca-offload/receiver"` on the destination; revoke
 the source's Orca grant separately using Orca's pairing controls.
 
 For explicit batch configuration, use [config.paired.example.json](config.paired.example.json)
@@ -118,6 +110,13 @@ may still be in flight. Both endpoints must remain running for a transfer;
 the phone does not carry file data and can disconnect after queuing it.
 
 ## Validation
+
+To build from source instead of using release binaries, check out the same commit
+on both hosts, run `cargo build --locked --release`, and install
+`target/release/orca-offload` into `~/.local/bin`. Load that checkout's `receiver`
+directory using `orca plugin dev load` and approve the access Orca reports.
+Use its absolute destination path with `pair`. Development build revisions must
+match; do not mix these with a published release binary.
 
 ```sh
 cargo test --locked

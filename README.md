@@ -2,6 +2,18 @@
 
 Move selected local Codex workspaces from a source Mac or Linux PC to an Orca Server over SSH or a saved Orca pairing. You can select, preview, start, and monitor a transfer from Orca Mobile.
 
+## Install in one line
+
+Run this in an Orca terminal on **each computer**:
+
+```sh
+curl -fsSL https://github.com/fcostaoliveira/orca-offload/releases/latest/download/install.sh | sh
+```
+
+The installer downloads the published binary for your operating system/CPU, checks SHA-256 and the build revision, installs the pairing receiver, asks you to approve enabling it, and adds the Mobile Quick Commands. No Rust, Git checkout, Python, or GitHub login is required. Existing sessions stay open; installation never starts a transfer. Use `sh -s -- --no-setup` instead of `sh` to install files without configuring Orca. Release assets include Linux/macOS builds for both Intel/AMD and ARM64, checksums and the exact source revision. Each published installer pins its own release version.
+
+Pair the source with the destination once in **Settings → Remote Orca Servers**, then select it for Offload as described below. Phone pairing alone does not grant access between computers.
+
 **Want to avoid SSH?** Follow [Offload through Orca pairing](PAIRING.md). The initial paired transport uses an approved development receiver plugin on the destination because Orca currently exposes worker requests only for development plugins. Pair the destination with the source computer, then run `orca-offload pair ENVIRONMENT_ID /absolute/receiver/directory`. The same Mobile Preview and Offload selected actions use that connection. The SSH instructions below remain supported.
 
 ## Start from your phone
