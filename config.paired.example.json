@@ -1,0 +1,13 @@
+{
+  "orca_environment": "DESTINATION_ENVIRONMENT_ID",
+  "orca_receiver": "/Users/you/orca-offload/receiver",
+  "workspaces": [
+    {
+      "source": "/home/you/orca/workspaces/project/disposable-test",
+      "terminal": "SOURCE_CODEX_TERMINAL_HANDLE",
+      "remote_repo_id": "DESTINATION_REPO_ID",
+      "remote_repo_path": "/Users/you/project",
+      "include_untracked": []
+    }
+  ]
+}

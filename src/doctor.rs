@@ -1,0 +1,401 @@
+//! Read-only setup diagnostics for the source and destination.
+use crate::rpc_output;
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::{json, Value};
+use std::process::{Command, Output, Stdio};
+
+pub(crate) fn valid_target(target: &str) -> bool {
+    fn valid_part(value: &str) -> bool {
+        !value.is_empty() && !value.starts_with('-')
+    }
+    if target == "local-test" || !valid_part(target) || target.len() > 320 {
+        return false;
+    }
+    let (user, host) = target
+        .split_once('@')
+        .map_or((None, target), |(u, h)| (Some(u), h));
+    if let Some(user) = user {
+        if !valid_part(user)
+            || !user
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        {
+            return false;
+        }
+    }
+    if host.contains(':') {
+        return host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok()
+            && host.matches('[').count() <= 1
+            && host.matches(']').count() <= 1
+            && host.starts_with('[') == host.ends_with(']');
+    }
+    valid_part(host)
+        && host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+
+fn remote_command(target: &str, probe: &str) -> Command {
+    let mut cmd = Command::new("ssh");
+    cmd.env("LC_ALL", "C").args([
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "UpdateHostKeys=no",
+        "-o",
+        "ControlPath=none",
+        "-o",
+        "LogLevel=DEBUG1",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "--",
+        target,
+        probe,
+    ]);
+    cmd
+}
+
+fn probe(cmd: &mut Command) -> Result<Output> {
+    rpc_output(cmd.stdin(Stdio::null()), 15)
+}
+
+fn result(check: &str, code: &str, detail: &str, next: &str) -> Value {
+    json!({"check":check,"status":if code == "ok" {"pass"} else {"fail"},"code":code,"detail":detail,"next_step":next})
+}
+
+fn ssh_failure(target: &str, stderr: &[u8]) -> Value {
+    let diagnostic = String::from_utf8_lossy(stderr);
+    let msg = diagnostic.to_ascii_lowercase();
+    let fingerprint = diagnostic.lines().find_map(|line| {
+        let key = line.strip_prefix("debug1: Server host key: ")?;
+        key.split_whitespace().nth(1).filter(|fp| {
+            fp.starts_with("SHA256:")
+                && fp.len() <= 64
+                && fp[7..]
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"+/=".contains(&c))
+        })
+    });
+    let attempted_account = diagnostic.lines().find_map(|line| {
+        let (_, tail) = line
+            .strip_prefix("debug1: Authenticating to ")?
+            .rsplit_once(" as ")?;
+        let user = tail.trim_matches('\'');
+        if !user.is_empty()
+            && user.len() <= 255
+            && user
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        {
+            Some(user)
+        } else {
+            None
+        }
+    });
+
+    let (code, detail, next) = if msg.contains("revoked host key")
+        || msg.contains("remote host identification has changed")
+        || msg.contains("host key for") && msg.contains("has changed")
+    {
+        ("changed_host_key", "The saved host key differs from the key presented.", "Stop and verify the new fingerprint with the server administrator before updating the saved key.".into())
+    } else if msg.contains("host key verification failed")
+        || msg.contains("no matching host key is known")
+    {
+        ("unknown_host_key", "SSH could not verify this destination's host key.", format!("On the Mac run ssh -o StrictHostKeyChecking=ask -- {target}. Compare the fingerprint with the server's fingerprint before accepting, then retry."))
+    } else if msg.contains("permission denied") || msg.contains("authentication failed") {
+        ("authentication", "The SSH account or key was rejected.", format!("Run ssh -G -- {target} on the Mac to check the effective user and identityfile. Authorize that key for the destination account, then retry."))
+    } else if msg.contains("could not resolve") || msg.contains("name or service not known") {
+        (
+            "resolve",
+            "The source could not resolve the SSH destination.",
+            "Check the SSH alias in ~/.ssh/config or enter the server's reachable DNS name.".into(),
+        )
+    } else if ["timed out", "refused", "no route", "unreachable"]
+        .iter()
+        .any(|s| msg.contains(s))
+    {
+        (
+            "unreachable",
+            "The SSH endpoint is unreachable from the source.",
+            "Check the source network or VPN, SSH port and server's SSH service, then retry."
+                .into(),
+        )
+    } else {
+        ("ssh_failure", "The SSH connection or account check failed.", format!("Run ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- {target} 'id -un' on the Mac to inspect the connection."))
+    };
+    let mut detail = detail.to_owned();
+    if matches!(code, "unknown_host_key" | "changed_host_key") {
+        if let Some(fp) = fingerprint {
+            detail.push_str(&format!(" Presented fingerprint: {fp}."));
+        }
+    }
+    if code == "authentication" {
+        if let Some(user) = attempted_account.or_else(|| target.split_once('@').map(|p| p.0)) {
+            detail.push_str(&format!(" Attempted account: {user}."));
+        }
+    }
+    result("ssh", code, &detail, &next)
+}
+
+pub fn ssh_check(target: &str) -> Result<Value> {
+    if !valid_target(target) {
+        return Ok(result(
+            "ssh",
+            "invalid_target",
+            "Invalid SSH destination.",
+            "Enter an SSH alias or user@host. Set a custom port in ~/.ssh/config.",
+        ));
+    }
+    let response = match probe(&mut remote_command(target, "id -un")) {
+        Ok(reply) => reply,
+        Err(err) => {
+            return Ok(result(
+                "ssh",
+                "ssh_failure",
+                &format!("SSH check could not finish: {err}"),
+                "Check that OpenSSH is installed and the destination is reachable, then retry.",
+            ))
+        }
+    };
+    if !response.status.success() {
+        return Ok(ssh_failure(target, &response.stderr));
+    }
+    let account = String::from_utf8_lossy(&response.stdout);
+    let account = account.trim();
+    if account.is_empty() || account.len() > 255 || account.chars().any(char::is_control) {
+        return Ok(result(
+            "ssh",
+            "ssh_failure",
+            "SSH did not return a valid account name.",
+            "Check the destination login shell and run id -un over SSH.",
+        ));
+    }
+    Ok(result(
+        "ssh",
+        "ok",
+        &format!("Authenticated to {target} as {account} with a verified host key."),
+        "",
+    ))
+}
+
+fn supported_git(stdout: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stdout);
+    let Some(version) = text
+        .trim()
+        .strip_prefix("git version ")
+        .and_then(|v| v.split_whitespace().next())
+    else {
+        return false;
+    };
+    let mut parts = version.split('.');
+    let major = parts.next().and_then(|v| v.parse::<u32>().ok());
+    let minor = parts.next().and_then(|v| v.parse::<u32>().ok());
+    matches!((major,minor),(Some(m),Some(n)) if (m,n) >= (2,31))
+}
+
+fn orca_running(stdout: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(stdout).is_ok_and(|v| {
+        v["ok"] == true
+            && v["result"]["runtime"]["state"] == "ready"
+            && v["result"]["runtime"]["reachable"] != false
+    })
+}
+
+fn runtime_check(
+    name: &str,
+    cmd: &mut Command,
+    predicate: fn(&[u8]) -> bool,
+    message: &str,
+    next: &str,
+) -> Value {
+    match probe(cmd) {
+        Ok(r) if r.status.success() && predicate(&r.stdout) => result(name, "ok", message, ""),
+        Ok(r) if r.status.code() == Some(255) => result(
+            name,
+            "connection_lost",
+            "The SSH session ended during this check.",
+            "Recheck the SSH connection and retry.",
+        ),
+        Ok(r) if r.status.code() == Some(127) => result(
+            name,
+            "command_missing",
+            "The required executable was not found in the account's PATH.",
+            next,
+        ),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            result(
+                name,
+                "command_missing",
+                "The required executable was not found on the source.",
+                next,
+            )
+        }
+        Err(_) => result(
+            name,
+            "probe_failed",
+            "The check failed to start or finish within its deadline.",
+            next,
+        ),
+        Ok(_) if name.ends_with("_git") => result(
+            name,
+            "git_version",
+            "Git did not report a supported version (2.31 or later).",
+            next,
+        ),
+        Ok(_) if name.ends_with("_orca") => result(
+            name,
+            "runtime_unavailable",
+            "Orca did not report a reachable, ready runtime.",
+            next,
+        ),
+        Ok(_) => result(
+            name,
+            "codex_login_required",
+            "Codex did not confirm a login for the selected SSH account.",
+            next,
+        ),
+    }
+}
+
+pub fn local_checks() -> Vec<Value> {
+    let mut checks = Vec::new();
+    let mut git = Command::new("git");
+    checks.push(runtime_check(
+        "source_git",
+        git.arg("--version"),
+        supported_git,
+        "Source Git is at least 2.31.",
+        "Install Git 2.31 or later on the source and check git --version.",
+    ));
+    let mut orca = Command::new(std::env::var_os("ORCA_BIN").unwrap_or_else(|| "orca".into()));
+    checks.push(runtime_check(
+        "source_orca",
+        orca.args(["status", "--json"]),
+        orca_running,
+        "Source Orca runtime responded.",
+        "Start Orca on the source and verify orca status --json.",
+    ));
+    checks
+}
+
+pub fn destination_report() -> Value {
+    let mut checks = local_checks();
+    for check in &mut checks {
+        if let Some(name) = check["check"].as_str() {
+            check["check"] = json!(name.replace("source_", "destination_"));
+        }
+    }
+    checks.push(runtime_check(
+        "destination_codex",
+        Command::new("codex").args(["login", "status"]),
+        |_| true,
+        "Destination Codex reports an authenticated login.",
+        "Install Codex and sign in under the account running the paired Orca receiver.",
+    ));
+    json!({"revision": crate::setup::revision(), "checks":checks})
+}
+
+pub fn report(target: &str) -> Result<Value> {
+    let ssh = ssh_check(target)?;
+    let connected = ssh["status"] == "pass";
+    let mut checks = vec![ssh];
+    checks.extend(local_checks());
+    let mut remote_home = None;
+    if connected {
+        if let Ok(reply) = probe(&mut remote_command(target, r#"printf '%s' "$HOME""#)) {
+            if reply.status.success() {
+                if let Ok(value) = String::from_utf8(reply.stdout) {
+                    if std::path::Path::new(&value).is_absolute()
+                        && !value.chars().any(char::is_control)
+                    {
+                        remote_home = Some(value);
+                    }
+                }
+            }
+        }
+        checks.push(if remote_home.is_some() {
+            result(
+                "destination_home",
+                "ok",
+                "Destination home directory resolved.",
+                "",
+            )
+        } else {
+            result(
+                "destination_home",
+                "home_unavailable",
+                "Destination home directory could not be determined.",
+                "Set an absolute HOME for this SSH account and retry.",
+            )
+        });
+        checks.push(runtime_check(
+            "destination_git",
+            &mut remote_command(target, "git --version"),
+            supported_git,
+            "Destination Git is at least 2.31.",
+            "Install Git 2.31 or later on the destination and expose it to noninteractive SSH.",
+        ));
+        checks.push(runtime_check("destination_orca",&mut remote_command(target,"orca status --json"),orca_running,"Destination Orca runtime responded.","Start the destination Orca runtime and verify orca status --json over SSH as the selected account."));
+        checks.push(runtime_check("destination_codex",&mut remote_command(target,"codex login status"),|_|true,"Destination Codex reports an authenticated login.","Install Codex and run codex login as the selected destination account. Verify codex login status over SSH."));
+    } else {
+        for name in [
+            "destination_home",
+            "destination_git",
+            "destination_orca",
+            "destination_codex",
+        ] {
+            checks.push(json!({"check":name,"status":"skipped","code":"ssh_required","detail":"Needs a verified SSH connection.","next_step":"Resolve the SSH check and retry."}));
+        }
+    }
+    Ok(
+        json!({"ready":checks.iter().all(|c|c["status"]=="pass"),"checks":checks,"remote_home":remote_home}),
+    )
+}
+
+pub fn cli(args: &[String]) -> Result<()> {
+    ensure!(
+        matches!(args, [_] | [_, _]) && (args.len() == 1 || args[1] == "--json"),
+        "usage: doctor SSH_TARGET [--json] | doctor --paired [--json]"
+    );
+    let report = if args[0] == "--paired" {
+        let selected = crate::pairing::saved()?
+            .context("Select a destination with orca-offload pair first")?;
+        crate::pairing::report(&selected)?
+    } else {
+        report(&args[0])?
+    };
+    if args.get(1).is_some() {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if let Some(checks) = report["checks"].as_array() {
+        for check in checks {
+            println!(
+                "{} [{}] {}",
+                check["check"].as_str().unwrap_or(""),
+                check["status"].as_str().unwrap_or(""),
+                check["detail"].as_str().unwrap_or("")
+            );
+            if let Some(next) = check["next_step"].as_str().filter(|s| !s.is_empty()) {
+                println!("  {next}");
+            }
+        }
+    }
+    if report["ready"] != true {
+        bail!("connection check incomplete");
+    }
+    Ok(())
+}

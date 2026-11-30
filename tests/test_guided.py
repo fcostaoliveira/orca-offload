@@ -1,0 +1,74 @@
+"""Exercise the phone's Preview -> Offload selected -> Status flow with real Git."""
+import json
+import os
+from pathlib import Path
+import unittest
+
+import test_offload
+import test_picker
+
+
+@unittest.skipUnless(os.environ.get("OFFLOAD_TEST_BINARY"), "requires the native helper")
+class GuidedFlow(unittest.TestCase):
+    command = test_offload.OffloadTests.command
+    git = test_offload.OffloadTests.git
+    cli = test_offload.OffloadTests.cli
+    wait = test_offload.OffloadTests.wait
+    write_config = test_offload.OffloadTests.write_config
+
+    def setUp(self):
+        test_picker.PickerTests.setUp(self)
+        (self.root / "orca.json").write_text(json.dumps(self.settings))
+        self.orca.write_text(self.orca.read_text().replace("def main():", '''def main():
+    if arguments[0] == "status":
+        return {"runtime": {"state":"ready","reachable":True}}
+    if command == ("host", "list"):
+        return {"hosts":[]}
+'''))
+        remote = self.server_home / ".local/bin/orca-offload"
+        remote.parent.mkdir(parents=True)
+        remote.symlink_to(self.server)
+        self.env["PATH"] = str(self.root) + os.pathsep + self.env["PATH"]
+        self.env["DEST_HOME"] = str(self.server_home)
+        ssh = self.root / "ssh"
+        ssh.write_text("""#!/bin/sh
+for last do :; done
+case "$last" in
+    'id -un') echo builder ;;
+    'codex login status') exit 0 ;;
+    'orca status --json') exec "$ORCA_BIN" status --json ;;
+    *) HOME="$DEST_HOME" exec sh -c "$last" ;;
+esac
+""")
+        ssh.chmod(0o755)
+        self.saved = self.client_home / ".config/orca-offload/config.json"
+
+    def preview(self):
+        r = self.cli("setup", payload=b"m\nLinux builder\nbuilder@ci\n1\n\n")
+        self.assertIn(b"Preview complete", r.stdout)
+        self.assertFalse((self.root / "closed").exists())
+
+    def test_phone_only_host_through_launch_and_status(self):
+        self.preview()
+        self.assertEqual(json.loads(self.saved.read_text())["workspaces"][0]["include_untracked"], [])
+        batch_id = self.cli("start-selected").stdout.decode().split()[-1]
+        batch = self.client_home / ".orca-offload/batches" / batch_id
+        self.wait(batch, lambda rows: any(row["phase"] == "launched" for row in rows))
+        status = json.loads(self.cli("status", "--json").stdout)
+        self.assertEqual(status["workspaces"][0]["phase"], "launched")
+        self.assertTrue(status["workspaces"][0]["worktree_id"])
+        self.cli("start-selected", success=False)
+        self.assertEqual(len(list(batch.parent.iterdir())), 1)
+
+    def test_missing_modified_and_cancelled_previews_cannot_queue(self):
+        self.cli("start-selected", success=False)
+        self.preview()
+        selected = self.saved.read_text()
+        data = json.loads(selected)
+        data["ssh_host"] = "different-destination"
+        self.saved.write_text(json.dumps(data))
+        self.assertIn(b"changed since Preview", self.cli("start-selected", success=False).stderr)
+        self.saved.write_text(selected)
+        self.cli("setup", payload=b"q\n", success=False)
+        self.cli("start-selected", success=False)
+        self.assertFalse((self.client_home / ".orca-offload/batches").exists())

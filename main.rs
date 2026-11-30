@@ -15,6 +15,21 @@ use std::{
 use tempfile::{tempdir, NamedTempFile};
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
+#[path = "src/doctor.rs"]
+mod doctor;
+#[path = "src/hosts.rs"]
+mod hosts;
+#[path = "src/mobile.rs"]
+mod mobile;
+#[path = "src/pairing.rs"]
+mod pairing;
+#[path = "src/picker.rs"]
+mod picker;
+#[path = "src/rehearsal.rs"]
+mod rehearsal;
+#[path = "src/setup.rs"]
+mod setup;
+
 fn string<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str()
         .with_context(|| format!("missing string: {k}"))
@@ -156,6 +171,9 @@ fn hash(mut r: impl Read) -> Result<String> {
     Ok(format!("{:x}", h.finalize()))
 }
 fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> {
+    if c.get("orca_environment").is_some() {
+        return pairing::remote(c, args, input);
+    }
     let host = string(c, "ssh_host")?;
     let bin = c["remote_binary"]
         .as_str()
@@ -1097,6 +1115,7 @@ fn work(batch: &Path) -> Result<()> {
             )?)?;
             ensure!(r["phase"] == "launched", "missing launch acknowledgement");
             s["workspace"] = r["workspace"].clone();
+            s["worktree_id"] = r["worktree_id"].clone();
             s["path"] = r["path"].clone();
             s["phase"] = json!("launched");
             s["upload_restore_launch_seconds"] = json!(started.elapsed().as_secs_f64());
@@ -1138,7 +1157,13 @@ fn spawn(batch: &Path) -> Result<()> {
 fn preview(c: &Value) -> Result<()> {
     let tmp = tempdir()?;
     let probe = tmp.path().join("probe");
-    let n = 2 * 1024 * 1024;
+    // Paired CLI requests pay a per-chunk process/RPC cost. Four chunks are
+    // enough for a conservative estimate without making Preview a long upload.
+    let n = if c.get("orca_environment").is_some() {
+        128 * 1024
+    } else {
+        2 * 1024 * 1024
+    };
     io::copy(
         &mut File::open("/dev/urandom")?.take(n),
         &mut File::create(&probe)?,
@@ -1147,7 +1172,7 @@ fn preview(c: &Value) -> Result<()> {
     let count = String::from_utf8(remote(c, &["_probe"], Some(File::open(probe)?))?)?;
     ensure!(count.trim() == n.to_string(), "invalid probe reply");
     let speed = n as f64 / start.elapsed().as_secs_f64();
-    println!("Destination: {}", string(c, "ssh_host")?);
+    println!("Destination: {}", destination(c)?);
     let mut total = 0;
     for item in list(c, "workspaces")? {
         source_codex(item, &source_terminals(item)?)?;
@@ -1159,6 +1184,7 @@ fn preview(c: &Value) -> Result<()> {
         let known = base(c, item)?;
         let head = g(Path::new(string(item, "source")?), &["rev-parse", "HEAD"])?;
         let excluded = snapshot(item, &known, "Preview only", &p)?;
+        picker::changes(item)?;
         check_outgoing(&p)?;
         if known == head {
             println!("Git history: destination already contains {head}");
@@ -1185,7 +1211,16 @@ fn preview(c: &Value) -> Result<()> {
 }
 fn validate_cli(cmd: &str, values: &[String]) -> Result<()> {
     let valid = match cmd {
-        "--help" | "-h" | "_probe" => values.is_empty(),
+        "mobile-host"
+        | "mobile-actions"
+        | "hosts"
+        | "doctor"
+        | "create-test-workspace"
+        | "pair" => true,
+        "pick" => values.len() == 3,
+        "install-helpers" => values.len() == 1 || (values.len() == 3 && values[1] == "--revision"),
+        "setup" | "start-selected" | "_repos" | "--revision" | "--help" | "-h" | "_probe"
+        | "_paired-doctor" => values.is_empty(),
         "preview" | "start" | "_worker" => values.len() == 1 && !values[0].starts_with('-'),
         "_base" => values.len() == 3,
         "_receive" => values.len() == 4,
@@ -1236,19 +1271,45 @@ fn config_string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     Ok(text)
 }
 
+fn destination(c: &Value) -> Result<&str> {
+    string(
+        c,
+        if c.get("orca_environment").is_some() {
+            "orca_environment"
+        } else {
+            "ssh_host"
+        },
+    )
+}
+
 fn validate_config(c: &Value) -> Result<()> {
     check_keys(
         c,
-        &["ssh_host", "remote_script", "remote_binary", "workspaces"],
+        &[
+            "ssh_host",
+            "remote_script",
+            "remote_binary",
+            "orca_environment",
+            "orca_receiver",
+            "workspaces",
+        ],
         "config",
     )?;
-    config_string(c, "ssh_host")?;
-    let binary_key = match (c.get("remote_binary"), c.get("remote_script")) {
-        (Some(_), None) => "remote_binary",
-        (None, Some(_)) => "remote_script",
-        _ => bail!("supply exactly one remote_binary or remote_script"),
-    };
-    config_string(c, binary_key)?;
+    if c.get("orca_environment").is_some() {
+        pairing::validate(c)?;
+    } else {
+        ensure!(
+            c.get("orca_receiver").is_none(),
+            "orca_receiver needs orca_environment"
+        );
+        config_string(c, "ssh_host")?;
+        let binary_key = match (c.get("remote_binary"), c.get("remote_script")) {
+            (Some(_), None) => "remote_binary",
+            (None, Some(_)) => "remote_script",
+            _ => bail!("supply exactly one remote_binary or remote_script"),
+        };
+        config_string(c, binary_key)?;
+    }
     let items = list(c, "workspaces")?;
     ensure!(!items.is_empty(), "empty batch");
     for item in items {
@@ -1281,6 +1342,54 @@ fn validate_config(c: &Value) -> Result<()> {
     Ok(())
 }
 
+fn queue_or_preview(mut c: Value, dry_run: bool) -> Result<()> {
+    let state = state()?;
+    let batches = state.join("batches");
+    validate_config(&c)?;
+    let mut paths = std::collections::HashSet::new();
+    let items = c["workspaces"]
+        .as_array_mut()
+        .context("missing workspaces")?;
+    ensure!(!items.is_empty(), "empty batch");
+    for item in items {
+        let src = Path::new(string(item, "source")?).canonicalize()?;
+        ensure!(paths.insert(src.clone()), "duplicate workspace");
+        item["source"] = json!(src);
+        item["id"] = json!(id());
+    }
+    if dry_run {
+        return preview(&c);
+    }
+    fs::create_dir_all(&batches)?;
+    let _lock = lock(&state.join("batches.lock"))?;
+    for entry in fs::read_dir(&batches)? {
+        let dir = entry?.path();
+        let config = dir.join("config.json");
+        if !config.is_file() || dir.join("abandoned.json").is_file() {
+            continue;
+        }
+        for old in list(&load(&config)?, "workspaces")? {
+            if paths.contains(Path::new(string(old, "source")?)) {
+                let r = dir.join(valid_id(string(old, "id")?)?).join("state.json");
+                ensure!(
+                    r.exists() && load(&r)?["phase"] == "launched",
+                    "existing batch owns this workspace: {}",
+                    dir.display()
+                );
+            }
+        }
+    }
+    let name = id();
+    let batch = batches.join(&name);
+    fs::create_dir(&batch)?;
+    save(&batch.join("config.json"), &c)?;
+    File::open(&batches)?.sync_all()?;
+    save(&state.join("latest.json"), &json!(name))?;
+    spawn(&batch)?;
+    println!("Queued batch {name}");
+    Ok(())
+}
+
 fn main_command() -> Result<()> {
     unsafe {
         libc::umask(0o077);
@@ -1293,8 +1402,21 @@ fn main_command() -> Result<()> {
     let batches = state.join("batches");
     match cmd {
         "--help" | "-h" => println!(
-            "orca-offload preview CONFIG | start CONFIG | status [ID] [--json] | retry [ID] | abandon ID"
+            "orca-offload pair ENVIRONMENT ABS_RECEIVER_DIRECTORY | pair --clear | setup | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | doctor --paired [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | status [ID] [--json] | retry [ID] | abandon ID"
         ),
+        "--revision" => println!("{}", setup::revision()),
+        "pair" => pairing::pair(&args[1..])?,
+        "_paired-doctor" => println!("{}", doctor::destination_report()),
+        "mobile-actions" => mobile::run(&args[1..])?,
+        "mobile-host" => mobile::bind(&args[1..])?,
+        "hosts" => hosts::dispatch(&args[1..])?,
+        "doctor" => doctor::cli(&args[1..])?,
+        "install-helpers" => setup::install(&args[1..])?,
+        "setup" => setup::run()?,
+        "start-selected" => setup::start()?,
+        "pick" => picker::run(&args[1..])?,
+        "_repos" => picker::print_repos()?,
+        "create-test-workspace" => println!("{}", serde_json::to_string_pretty(&rehearsal::run(&args[1..])?)?),
         "_probe" => println!("{}", io::copy(&mut io::stdin().lock(), &mut io::sink())?),
         "_base" => {
             let p = Path::new(arg()?);
@@ -1316,49 +1438,8 @@ fn main_command() -> Result<()> {
         "_receive" => println!("{}", receive(&args[1..])?),
         "_worker" => work(Path::new(arg()?))?,
         "preview" | "start" => {
-            let mut c = load(Path::new(arg()?))?;
-            validate_config(&c)?;
-            let mut paths = std::collections::HashSet::new();
-            let items = c["workspaces"]
-                .as_array_mut()
-                .context("missing workspaces")?;
-            ensure!(!items.is_empty(), "empty batch");
-            for item in items {
-                let src = Path::new(string(item, "source")?).canonicalize()?;
-                ensure!(paths.insert(src.clone()), "duplicate workspace");
-                item["source"] = json!(src);
-                item["id"] = json!(id());
-            }
-            if cmd == "preview" {
-                return preview(&c);
-            }
-            fs::create_dir_all(&batches)?;
-            let _lock = lock(&state.join("batches.lock"))?;
-            for entry in fs::read_dir(&batches)? {
-                let dir = entry?.path();
-                let config = dir.join("config.json");
-                if !config.is_file() || dir.join("abandoned.json").is_file() {
-                    continue;
-                }
-                for old in list(&load(&config)?, "workspaces")? {
-                    if paths.contains(Path::new(string(old, "source")?)) {
-                        let r = dir.join(valid_id(string(old, "id")?)?).join("state.json");
-                        ensure!(
-                            r.exists() && load(&r)?["phase"] == "launched",
-                            "existing batch owns this workspace: {}",
-                            dir.display()
-                        );
-                    }
-                }
-            }
-            let name = id();
-            let batch = batches.join(&name);
-            fs::create_dir(&batch)?;
-            save(&batch.join("config.json"), &c)?;
-            File::open(&batches)?.sync_all()?;
-            save(&state.join("latest.json"), &json!(name))?;
-            spawn(&batch)?;
-            println!("Queued batch {name}");
+            let c = load(Path::new(arg()?))?;
+            queue_or_preview(c, cmd == "preview")?;
         }
         "abandon" => {
             let batch_id = valid_id(arg()?)?;
@@ -1405,6 +1486,7 @@ fn main_command() -> Result<()> {
                     json!({"phase":"queued"})
                 };
                 r["source"] = item["source"].clone();
+                mobile::add_destination(&mut r, &c)?;
                 rows.push(r);
             }
             let v = json!({"batch_id":name,"abandoned":abandoned,"workspaces":rows});

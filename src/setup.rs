@@ -1,0 +1,167 @@
+//! Guided selection and the one-use Mobile transfer approval.
+use super::*;
+
+const PREREVIEW: &str =
+    "Run Preview (orca-offload setup) and finish selecting the workspaces first.";
+
+fn config_path() -> Result<PathBuf> {
+    Ok(PathBuf::from(env::var("HOME")?).join(".config/orca-offload/config.json"))
+}
+
+// Release builds identify the exact revision used by the installer. Developer
+// builds on different architectures can compare the compiled helper sources.
+pub fn revision() -> String {
+    if let Some(rev) = option_env!("ORCA_OFFLOAD_BUILD_REVISION") {
+        return rev.into();
+    }
+    let mut digest = Sha256::new();
+    for source in [
+        include_str!("../Cargo.lock"),
+        include_str!("../Cargo.toml"),
+        include_str!("../main.rs"),
+        include_str!("setup.rs"),
+        include_str!("hosts.rs"),
+        include_str!("doctor.rs"),
+        include_str!("picker.rs"),
+        include_str!("rehearsal.rs"),
+        include_str!("mobile.rs"),
+        include_str!("pairing.rs"),
+        include_str!("../receiver/bridge.mjs"),
+        include_str!("../receiver/runner.mjs"),
+        include_str!("../receiver/worker.ts"),
+        include_str!("../scripts/install_helpers.py"),
+    ] {
+        digest.update((source.len() as u64).to_le_bytes());
+        digest.update(source.as_bytes());
+    }
+    format!("dev-{:x}", digest.finalize())
+}
+
+pub fn install(args: &[String]) -> Result<()> {
+    let mut command = Command::new("python3");
+    command
+        .arg("-c")
+        .arg(include_str!("../scripts/install_helpers.py"))
+        .args(args);
+    if args.len() == 1 {
+        if let Some(rev) = option_env!("ORCA_OFFLOAD_BUILD_REVISION") {
+            command.args(["--revision", rev]);
+        }
+    }
+    ensure!(
+        command
+            .status()
+            .context("Install Python 3 on the source machine to run the helper installer")?
+            .success(),
+        "Helper installation failed. Resolve the installer diagnostic and retry."
+    );
+    Ok(())
+}
+
+fn verify_helper(host: &str, binary: &str) -> Result<()> {
+    let config = json!({"ssh_host":host, "remote_binary":binary});
+    let rev = revision();
+    let matches = || {
+        remote(&config, &["--revision"], None)
+            .is_ok_and(|v| std::str::from_utf8(&v).is_ok_and(|s| s.trim() == rev))
+    };
+    if matches() {
+        return Ok(());
+    }
+    ensure!(!rev.starts_with("dev-"),
+        "Destination helper at {binary:?} is missing or differs from this development build. Build and install the same source tree on both machines, or run orca-offload install-helpers {host} to install a published pair and reopen Preview.");
+    println!("Installing helpers for revision {rev} on source and destination…");
+    install(&[host.into(), "--revision".into(), rev.clone()])?;
+    ensure!(
+        matches(),
+        "Installed destination helper did not report the expected revision"
+    );
+    Ok(())
+}
+
+fn checked_home(host: &str) -> Result<String> {
+    let report = doctor::report(host)?;
+    if report["ready"] != true {
+        for check in list(&report, "checks")? {
+            if let Some(next) = check["next_step"].as_str().filter(|s| !s.is_empty()) {
+                println!("{}: {}. {}", check["check"], check["detail"], next);
+            }
+        }
+        bail!("Connection check incomplete. Resolve the reported prerequisites and retry Preview.");
+    }
+    let home = string(&report, "remote_home")?;
+    ensure!(
+        Path::new(home).is_absolute(),
+        "Destination account has no absolute home directory"
+    );
+    Ok(home.into())
+}
+
+fn selection_lock() -> Result<(File, PathBuf)> {
+    let dir = state()?;
+    fs::create_dir_all(&dir)?;
+    Ok((
+        lock(&dir.join("selection.lock"))?,
+        dir.join("selected.json"),
+    ))
+}
+
+pub fn run() -> Result<()> {
+    let (_lock, approval) = selection_lock()?;
+    if approval.try_exists()? {
+        fs::remove_file(&approval)?;
+    }
+    if let Some(mut destination) = pairing::saved()? {
+        println!(
+            "Using paired Orca destination {}. Use pair --clear to return to SSH selection.",
+            destination["orca_environment"]
+        );
+        let report = pairing::report(&destination)?;
+        ensure!(
+            report["ready"] == true,
+            "Paired prerequisites failed: {report}"
+        );
+        let config = config_path()?;
+        fs::create_dir_all(config.parent().context("missing configuration directory")?)?;
+        let selected = picker::select_config(&mut destination, &config)?;
+        save(&approval, &selected)?;
+        println!("Preview complete. Use Offload selected to queue this selection.");
+        return Ok(());
+    }
+    let host = hosts::pick()?;
+    let home = checked_home(&host)?;
+    let binary = Path::new(&home).join(".local/bin/orca-offload");
+    verify_helper(&host, path(&binary)?)?;
+    let config = config_path()?;
+    fs::create_dir_all(config.parent().context("missing configuration directory")?)?;
+    let selected = picker::select(&host, path(&binary)?, &config)?;
+    save(&approval, &selected)?;
+    println!("Preview complete. Use Offload selected to queue this selection.");
+    Ok(())
+}
+
+pub fn start() -> Result<()> {
+    let (_lock, approval) = selection_lock()?;
+    let selected = load(&approval).context(PREREVIEW)?;
+    let config = load(&config_path()?).context(PREREVIEW)?;
+    ensure!(
+        config == selected,
+        "Configuration changed since Preview. {PREREVIEW}"
+    );
+    if selected.get("orca_environment").is_some() {
+        let report = pairing::report(&selected)?;
+        ensure!(
+            report["ready"] == true,
+            "Paired prerequisites failed: {report}"
+        );
+    } else {
+        let host = string(&selected, "ssh_host")?;
+        checked_home(host)?;
+        verify_helper(host, string(&selected, "remote_binary")?)?;
+    }
+    // Queue the immutable value that was compared, even if a separate process
+    // replaces config.json while we run the checks.
+    queue_or_preview(selected, false)?;
+    fs::remove_file(approval)?;
+    Ok(())
+}
