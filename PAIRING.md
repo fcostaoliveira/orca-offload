@@ -23,6 +23,11 @@ Use `orca repo list --environment DESTINATION_ID --json` to verify that route.
 
 ## Setup without SSH
 
+First establish a reachable network path between the computers. See
+[Minimal Tailscale setup](TAILSCALE.md) for a setup that preserves existing DNS
+and internet routing, including Twingate coexistence checks. A host visible on
+your phone through Orca Relay is not proof of this desktop-to-desktop route.
+
 1. In an **Orca terminal on each computer**, run:
 
    ```sh

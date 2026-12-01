@@ -14,6 +14,8 @@ The installer downloads the published binary for your operating system/CPU, chec
 
 Pair the source with the destination once in **Settings → Remote Orca Servers**, then select it for Offload as described below. Phone pairing alone does not grant access between computers.
 
+For access between networks, see [Minimal Tailscale setup](TAILSCALE.md). It covers keeping existing DNS and internet routing, checking the Orca port, and handling Twingate conflicts. Tailscale client settings alone do not restrict access to Orca or a single peer.
+
 **Want to avoid SSH?** Follow [Offload through Orca pairing](PAIRING.md). The initial paired transport uses an approved development receiver plugin on the destination because Orca currently exposes worker requests only for development plugins. Pair the destination with the source computer, then run `orca-offload pair ENVIRONMENT_ID /absolute/receiver/directory`. The same Mobile Preview and Offload selected actions use that connection. The SSH instructions below remain supported.
 
 ## Start from your phone
@@ -36,7 +38,7 @@ Open a separate **control workspace** on the source computer in Orca Mobile. Run
 
    Open the reported test workspace and Codex terminal. Answer any workspace trust prompt there, then return to the control workspace. You can inspect the same terminal with `create-test-workspace --inspect WORKTREE_ID`. Register a clone with the same Git origin on the server so the picker can match it.
 
-3. Tap **Preview**. The picker lists the source computer’s registered Orca hosts and checks their SSH routes. For a host paired only with your phone, choose **My host is missing** and enter its display name and SSH alias or `user@host`. If prompted to confirm a suggested SSH alias, check the account and destination before accepting. The doctor checks host-key trust, SSH login, Git 2.31+, Orca runtime availability, and Codex login on the destination. Each failed check gives a next step.
+3. Tap **Preview**. With an Offload destination saved by `orca-offload pair`, it uses Orca pairing. Otherwise, v0.2.0 opens the SSH picker—even if the host is already in Orca's Remote Orca Servers. For the pairing route, cancel that picker and complete [Setup without SSH](PAIRING.md#setup-without-ssh) first. For SSH, select a registered host or choose **My host is missing** and enter its display name and SSH alias or `user@host`. Confirm any suggested alias belongs to that host. The SSH doctor checks host-key trust, SSH login, Git 2.31+, Orca runtime availability, and Codex login; failed checks give a next step.
 
 4. Select the sessions to move and the destination repository for any ambiguous matches. Files outside Git tracking are unchecked by default. Review the included changes, compressed snapshot size, destination, and estimated upload time. A successful preview saves the selection. A cancelled or failed Preview clears the pending Mobile selection.
 
