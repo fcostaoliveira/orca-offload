@@ -1703,8 +1703,25 @@ fn main_command() -> Result<()> {
     }
     Ok(())
 }
+/// The user declined at a prompt. Nothing was saved or transferred, so this is
+/// reported plainly and exits successfully rather than as a failure.
+#[derive(Debug)]
+pub(crate) struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cancelled. Nothing was selected or transferred.")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
 fn main() {
     if let Err(e) = main_command() {
+        if e.downcast_ref::<Cancelled>().is_some() {
+            eprintln!("{e}");
+            return;
+        }
         eprintln!("{e:#}");
         std::process::exit(1);
     }

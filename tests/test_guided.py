@@ -69,6 +69,7 @@ esac
         self.saved.write_text(json.dumps(data))
         self.assertIn(b"changed since Preview", self.cli("start-selected", success=False).stderr)
         self.saved.write_text(selected)
-        self.cli("setup", payload=b"q\n", success=False)
+        cancelled = self.cli("setup", payload=b"q\n")
+        self.assertIn(b"Cancelled. Nothing was selected or transferred.", cancelled.stderr)
         self.cli("start-selected", success=False)
         self.assertFalse((self.client_home / ".orca-offload/batches").exists())

@@ -39,7 +39,8 @@ def main():
         if settings.get("omitVerdict"):
             del terminal["verdict"]
         terminal.update(settings.get("terminalOverrides", {}))
-        rows = [] if closed.exists() else [terminal]
+        idle = workspace in settings.get("idleWorktrees", [])
+        rows = [] if closed.exists() or idle else [terminal]
         return {"terminals": rows, "totalCount": len(rows), "truncated": False,
                 "hostScope": {"hostIds": ["local"], "omittedHostIds": []}}
     if command == ("terminal", "wait"):
