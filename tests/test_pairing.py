@@ -103,6 +103,22 @@ class PairingTests(unittest.TestCase):
         self.assertFalse((state / "paired-destination.json").exists())
         self.assertFalse((state / "selected.json").exists())
 
+    def test_pair_doctor_clears_remote_routing_before_calling_destination_cli(self):
+        original = self.orca.read_text()
+        self.orca.write_text(original.replace('if arguments[0] == "status":', '''if arguments[0] == "status":
+        if os.environ.get("ORCA_ENVIRONMENT"):
+            sys.exit("Unknown environment: " + os.environ["ORCA_ENVIRONMENT"])
+        if os.environ.get("ORCA_PAIRING_CODE") or os.environ.get("ORCA_REMOTE_PAIRING"):
+            sys.exit("Unexpected remote routing")'''))
+        # Contaminate only the receiver's environment, not the source CLI route.
+        text = self.orca.read_text()
+        self.orca.write_text(text.replace('result = subprocess.run(["node",', '''env.update(ORCA_ENVIRONMENT="another-host", ORCA_PAIRING_CODE="secret",
+                   ORCA_REMOTE_PAIRING="secret")
+        result = subprocess.run(["node",'''))
+        self.cli("pair", "Mac mini", RECEIVER)
+        saved = json.loads((self.client_home / ".orca-offload/paired-destination.json").read_text())
+        self.assertEqual(saved, self.paired())
+
     def test_paired_restore_preserves_index_and_launches_once(self):
         batch = self.start()
         records = self.wait(batch, lambda rows: any(row.get("error") or row["phase"] == "launched" for row in rows))

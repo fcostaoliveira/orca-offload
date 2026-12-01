@@ -69,7 +69,9 @@ export function cleanEnvironment(env = process.env) {
   for (const name of Object.keys(result)) {
     if (/^ORCA_(ENVIRONMENT|PAIRING_CODE|REMOTE_PAIRING|AGENT_SESSION.*|TERMINAL_HANDLE)$/.test(name)) delete result[name]
   }
-  result.ORCA_ENVIRONMENT = 'local'
+  // With no remote selectors the CLI uses this machine's runtime. The literal
+  // ORCA_ENVIRONMENT=local is a saved-server lookup on supported Orca builds,
+  // unlike the explicit --environment local flag, and fails before connecting.
   result.ORCA_BIN = env.ORCA_CLI_COMMAND || env.ORCA_BIN || 'orca'
   delete result.ELECTRON_RUN_AS_NODE
   return result
