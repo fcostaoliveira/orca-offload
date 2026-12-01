@@ -68,7 +68,7 @@ esac
         for opt in ("BatchMode=yes", "StrictHostKeyChecking=yes", "UpdateHostKeys=no",
                     "ForwardAgent=no", "ClearAllForwardings=yes", "--"):
             self.assertIn(opt, args)
-        self.assertEqual(checks["destination_codex"]["status"], "pass")
+        self.assertNotIn("destination_codex", checks)  # Agent is checked after workspace selection.
 
     def test_ssh_diagnoses_trust_auth_and_network(self):
         for diagnostic, code, expected in [
@@ -85,23 +85,31 @@ esac
                 ssh = checks["ssh"]
                 self.assertEqual(ssh["code"], code)
                 self.assertIn(expected, ssh["detail"] + ssh["next_step"])
-                self.assertEqual(checks["destination_codex"]["status"], "skipped")
+                self.assertEqual(checks["destination_orca"]["status"], "skipped")
         self.assertNotIn("codex login status", (self.root / "ssh-args").read_text())
 
     def test_report_all_runtime_failures_together(self):
         _, checks = self.doctor(REMOTE_GIT="git version 2.30.9", SOURCE_GIT="oops",
                                 REMOTE_ORCA='{"ok":true,"result":{"runtime":{"state":"stale_bootstrap","reachable":false}}}', CODEX_STATUS="1")
-        for key in ("source_git", "destination_git", "destination_orca", "destination_codex"):
+        for key in ("source_git", "destination_git", "destination_orca"):
             self.assertEqual(checks[key]["status"], "fail")
             self.assertTrue(checks[key]["next_step"])
         self.assertEqual(checks["source_orca"]["status"], "pass")
         self.assertEqual(checks["destination_git"]["code"], "git_version")
         self.assertEqual(checks["destination_orca"]["code"], "runtime_unavailable")
-        self.assertEqual(checks["destination_codex"]["code"], "codex_login_required")
+        self.assertNotIn("destination_codex", checks)
 
-    def test_missing_codex_is_distinct_from_login_failure(self):
-        _, checks = self.doctor(CODEX_STATUS="127")
-        self.assertEqual(checks["destination_codex"]["code"], "command_missing")
+    def test_agent_login_is_checked_only_for_selected_agent(self):
+        self.doctor(success=True, CODEX_STATUS="127")
+        for agent in ("codex", "claude"):
+            for status, expected in ((0, "ok"), (1, "agent_login_required"), (127, "command_missing")):
+                self.fixture(agent, f"echo sensitive-fixture >&2; exit {status}")
+                reply = subprocess.run([BINARY, "_agent-doctor", agent], env=self.env,
+                                       capture_output=True, text=True, check=True)
+                check = json.loads(reply.stdout)
+                self.assertEqual(check["agent"], agent)
+                self.assertEqual(check["code"], expected)
+                self.assertNotIn("sensitive-fixture", reply.stdout + reply.stderr)
 
     def test_unavailable_home_blocks_setup(self):
         report, checks = self.doctor(REMOTE_HOME="relative/path")

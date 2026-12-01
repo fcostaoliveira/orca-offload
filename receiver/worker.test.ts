@@ -6,10 +6,10 @@ import * as main from './worker'
 import { cleanEnvironment } from './bridge.mjs'
 
 test('receiver commands cannot inherit a different active server or caller session', () => {
-  const env = cleanEnvironment({ ORCA_ENVIRONMENT: 'another-host', ORCA_PAIRING_CODE: 'secret',
+  const env = cleanEnvironment({ ORCA_ENVIRONMENT: 'another-host', ORCA_PAIRING_CODE: 'secret', ORCA_REMOTE_PAIRING: 'secret',
     ORCA_AGENT_SESSION_ID: 'caller', ORCA_AGENT_SESSION_SPAWN_TOKEN: 'token',
     ORCA_TERMINAL_HANDLE: 'control', ORCA_CLI_COMMAND: '/bin/orca-test', ELECTRON_RUN_AS_NODE: '1' })
-  assert.deepEqual(env, { ORCA_ENVIRONMENT: 'local', ORCA_CLI_COMMAND: '/bin/orca-test', ORCA_BIN: '/bin/orca-test' })
+  assert.deepEqual(env, { ORCA_CLI_COMMAND: '/bin/orca-test', ORCA_BIN: '/bin/orca-test' })
 })
 
 test('compiled worker starts its packaged runner and returns a durable result', async () => {

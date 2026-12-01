@@ -87,10 +87,46 @@ class PickerTests(unittest.TestCase):
         self.assertFalse((self.root / "closed").exists())
 
     def test_empty_or_invalid_selection_leaves_no_config(self):
+        # Invalid answers are asked again; end of input then cancels cleanly.
         for answers in ["", "\n", "2\n", "1,1\n", "1\n99\n"]:
             with self.subTest(answers=answers):
-                self.pick(answers, success=False)
+                result = self.pick(answers)
+                self.assertIn("Cancelled. Nothing was selected or transferred.",
+                              result.stderr.decode())
                 self.assertFalse(self.output.exists())
+
+    def test_q_cancels_at_every_prompt_without_error(self):
+        second = self.root / "second clone"
+        self.git(self.root, "clone", str(self.source), str(second))
+        self.settings["repos"]["id:second"] = str(second)
+        for answers in ["q\n", "Q\n", "quit\n", "1\nq\n", "1\n1\nq\n"]:
+            with self.subTest(answers=answers):
+                result = self.pick(answers)
+                self.assertEqual(result.stderr.decode().strip().splitlines()[-1],
+                                 "Cancelled. Nothing was selected or transferred.")
+                self.assertFalse(self.output.exists())
+
+    def test_invalid_answer_is_explained_and_asked_again(self):
+        result = self.pick("x\n7\n1\n\n")
+        errors = result.stderr.decode()
+        self.assertIn('"x" is not a number', errors)
+        self.assertIn("7 is not listed", errors)
+        item, = json.loads(self.output.read_text())["workspaces"]
+        self.assertEqual(item["source"], str(self.source))
+
+    def test_workspaces_without_agent_terminal_are_summarized(self):
+        idle = []
+        for n in range(3):
+            workspace = self.root / f"idle {n}"
+            workspace.mkdir()
+            idle.append(str(workspace))
+        self.settings["worktrees"] += idle
+        self.settings["idleWorktrees"] = idle
+        result = self.pick("1\n\n")
+        errors = result.stderr.decode()
+        self.assertIn("Not listed: 3 workspaces without a live Claude or Codex terminal.", errors)
+        self.assertNotIn("idle 0", errors + result.stdout.decode())
+        self.assertNotIn("Skipping", errors)
 
     def test_control_is_never_offered_even_through_symlink(self):
         self.settings["worktrees"] = [str(self.root / "control-link")]
@@ -105,11 +141,26 @@ class PickerTests(unittest.TestCase):
             self.pick("1\n\n", success=False)
             self.assertFalse((self.source / "picked.json").exists())
 
-    def test_non_codex_session_is_ineligible(self):
-        self.settings["agentIdentity"] = "claude"
+    def test_unsupported_agent_session_is_ineligible(self):
+        self.settings["agentIdentity"] = "unknown-agent"
         result = self.pick("", success=False)
-        self.assertIn("verified live, writable Codex", result.stderr.decode())
+        self.assertIn("unsupported agent", result.stderr.decode())
         self.assertFalse(self.output.exists())
+
+    def test_claude_is_selected_and_pinned_without_legacy_verdict(self):
+        self.settings.update(agentIdentity="claude", omitVerdict=True)
+        self.pick("1\n\n")
+        item, = json.loads(self.output.read_text())["workspaces"]
+        self.assertEqual(item["agent"], "claude")
+        self.assertFalse((self.root / "sent").exists())
+        self.assertFalse((self.root / "closed").exists())
+
+    def test_explicit_non_live_or_unwritable_session_stays_ineligible(self):
+        for overrides in ({"verdict": "dead"}, {"connected": False}, {"writable": False}, {"orphaned": True}):
+            with self.subTest(overrides=overrides):
+                self.settings["terminalOverrides"] = overrides
+                self.pick("", success=False)
+                self.assertFalse(self.output.exists())
 
     def test_same_named_sessions_can_be_selected_independently(self):
         second = self.root / "another workspace"

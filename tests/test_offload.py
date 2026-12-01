@@ -29,6 +29,13 @@ class OffloadTests(unittest.TestCase):
         self.env = dict(os.environ, HOME=str(self.client_home), ORCA_BIN=str(self.orca),
                         OFFLOAD_FIXTURE=str(self.root), GIT_CONFIG_NOSYSTEM="1",
                         GIT_CONFIG_GLOBAL=os.devnull)
+        # Authentication is exercised at the subprocess boundary without using
+        # the developer's credentials or requiring real agent installations.
+        self.env["PATH"] = str(self.root) + os.pathsep + self.env["PATH"]
+        for agent in ("codex", "claude"):
+            executable = self.root / agent
+            executable.write_text("#!/bin/sh\nexit 0\n")
+            executable.chmod(0o700)
         self.server = self.root / "server entry.py"
         binary = os.environ.get("OFFLOAD_TEST_BINARY")
         self.program = [str(Path(binary).resolve())] if binary else [sys.executable, str(SCRIPT)]
@@ -36,6 +43,7 @@ class OffloadTests(unittest.TestCase):
             "#!/usr/bin/env python3\nimport os, runpy, sys\n"
             f"os.environ.update(HOME={str(self.server_home)!r}, "
             f"ORCA_BIN={str(self.orca)!r}, OFFLOAD_FIXTURE={str(self.root)!r}, "
+            f"PATH={self.env['PATH']!r}, "
             f"GIT_CONFIG_GLOBAL={os.devnull!r}, GIT_CONFIG_NOSYSTEM='1')\n"
             + (f"os.execv({self.program[0]!r}, [{self.program[0]!r}] + sys.argv[1:])\n" if binary
                else f"runpy.run_path({str(SCRIPT)!r}, run_name='__main__')\n")

@@ -337,12 +337,10 @@ fn validate_source(item: &Value) -> Result<()> {
         "expected worktree root"
     );
     ensure!(
-        g(root, &["ls-files", "--unmerged"])?.is_empty()
-            && !g(root, &["ls-files", "--stage"])?
-                .lines()
-                .any(|s| s.starts_with("160000 ")),
-        "unsupported submodule or unmerged index"
+        g(root, &["ls-files", "--unmerged"])?.is_empty(),
+        "unsupported unmerged index"
     );
+    clean_submodules(root)?;
     let gitdir = PathBuf::from(g(root, &["rev-parse", "--absolute-git-dir"])?);
     for marker in [
         "MERGE_HEAD",
@@ -387,6 +385,87 @@ fn validate_source(item: &Value) -> Result<()> {
     );
     untracked_selection(item, root)?;
     Ok(())
+}
+
+/// Paths of submodules recorded in the index.
+fn gitlinks(root: &Path) -> Result<Vec<String>> {
+    let raw = output(&mut git(root, &["ls-files", "--stage", "-z"]))?;
+    let mut paths = Vec::new();
+    for entry in raw.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        if entry.starts_with(b"160000 ") {
+            let name = entry
+                .splitn(2, |b| *b == b'\t')
+                .nth(1)
+                .context("invalid index entry")?;
+            paths.push(String::from_utf8(name.to_vec()).context("non-UTF-8 submodule path")?);
+        }
+    }
+    Ok(paths)
+}
+
+/// Submodules transfer only as their recorded commit: the gitlink must match in
+/// HEAD, index and worktree, and an initialized submodule must have no tracked or
+/// untracked changes. `--ignore-submodules=none` overrides `submodule.*.ignore`
+/// so configuration cannot hide submodule work that the patches would drop.
+fn clean_submodules(root: &Path) -> Result<()> {
+    if gitlinks(root)?.is_empty() {
+        return Ok(());
+    }
+    let status = output(&mut git(
+        root,
+        &[
+            "-c",
+            "diff.ignoreSubmodules=none",
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--ignore-submodules=none",
+            "--untracked-files=no",
+        ],
+    ))?;
+    let mut records = status.split(|b| *b == 0);
+    while let Some(record) = records.next() {
+        let kind = record.split(|b| *b == b' ').next().unwrap_or_default();
+        // Field counts from git-status(1) porcelain v2; the path is the last field.
+        let width = match kind {
+            b"1" => 9,
+            b"2" => 10,
+            b"u" => 11,
+            _ => continue,
+        };
+        let fields: Vec<&[u8]> = record.splitn(width, |b| *b == b' ').collect();
+        if kind == b"2" {
+            // Rename records carry the original path as a separate field.
+            records.next();
+        }
+        let sub = fields.get(2).copied().unwrap_or_default();
+        let gitlink_mode = fields
+            .iter()
+            .skip(3)
+            .take(if kind == b"u" { 4 } else { 3 })
+            .any(|mode| *mode == b"160000");
+        if sub.first() == Some(&b'S') || gitlink_mode {
+            let name = String::from_utf8_lossy(fields.last().copied().unwrap_or_default());
+            bail!(
+                "submodule {name} has changes or a different commit; commit and push them in the submodule, then record or restore its commit in the workspace"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Submodules checked out on the source, so the destination can initialize them.
+fn initialized_submodules(root: &Path) -> Result<Vec<String>> {
+    Ok(gitlinks(root)?
+        .into_iter()
+        .filter(|name| {
+            safe_relative(name).is_ok()
+                && g(&root.join(name), &["rev-parse", "--show-toplevel"])
+                    .ok()
+                    .and_then(|top| Path::new(&top).canonicalize().ok())
+                    == root.join(name).canonicalize().ok()
+        })
+        .collect())
 }
 
 fn untracked_selection(item: &Value, root: &Path) -> Result<(Vec<String>, Vec<String>)> {
@@ -511,7 +590,7 @@ fn snapshot(item: &Value, base: &str, note: &str, to: &Path) -> Result<Vec<Strin
     z.start_file("manifest.json", SimpleFileOptions::default())?;
     serde_json::to_writer(
         &mut z,
-        &json!({"head":head,"origin":origin,"base":base,"note":note,"untracked":entries}),
+        &json!({"head":head,"origin":origin,"base":base,"note":note,"untracked":entries,"agent":workspace_agent(item)?,"submodules":initialized_submodules(root)?}),
     )?;
     z.finish()?.sync_all()?;
     Ok(excluded)
@@ -541,6 +620,63 @@ fn copy_member(z: &mut ZipArchive<File>, name: &str, target: &mut impl io::Write
     Ok(())
 }
 
+/// Optional for archives from helpers that predate submodule support.
+fn manifest_submodules(manifest: &Value) -> Result<Vec<String>> {
+    let Some(value) = manifest.get("submodules") else {
+        return Ok(Vec::new());
+    };
+    let rows = value.as_array().context("submodules must be an array")?;
+    ensure!(rows.len() <= MAX_ARCHIVE_MEMBERS, "too many submodules");
+    rows.iter()
+        .map(|row| {
+            let name = row.as_str().context("invalid submodule path")?;
+            safe_relative(name)?;
+            ensure!(
+                !name.contains('\0') && name.split('/').all(|s| !s.is_empty() && s != "."),
+                "invalid submodule path"
+            );
+            Ok(name.to_owned())
+        })
+        .collect()
+}
+
+/// Checks out the submodules the source had initialized, at their recorded
+/// commits. Failure (for example, no credentials for the submodule remote on
+/// this host) leaves them uninitialized and is reported to the agent instead
+/// of failing a transfer whose superproject state is already restored.
+fn init_submodules(root: &Path, paths: &[String]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let mut cmd = git(
+        root,
+        &["submodule", "update", "--init", "--recursive", "--"],
+    );
+    cmd.args(paths)
+        .stdin(Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let custom_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
+        || std::env::var_os("GIT_SSH").is_some()
+        || g(root, &["config", "core.sshCommand"]).is_ok();
+    if !custom_ssh {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    match output(&mut cmd) {
+        Ok(_) => None,
+        Err(error) => Some(format!(
+            "Submodules {} could not be initialized on this host ({}). Run `git submodule update --init --recursive -- {}` once the submodule remotes are reachable.",
+            paths.join(", "),
+            format!("{error:#}")
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or_default()
+                .trim(),
+            paths.join(" ")
+        )),
+    }
+}
+
 fn inspect_archive(z: &mut ZipArchive<File>) -> Result<Value> {
     use std::collections::HashSet;
     ensure!(z.len() <= MAX_ARCHIVE_MEMBERS, "too many ZIP members");
@@ -568,6 +704,7 @@ fn inspect_archive(z: &mut ZipArchive<File>) -> Result<Value> {
     let mut bytes = Vec::new();
     copy_member(z, "manifest.json", &mut bytes)?;
     let manifest: Value = serde_json::from_slice(&bytes)?;
+    workspace_agent(&manifest)?;
     for key in ["head", "base"] {
         let value = string(&manifest, key)?;
         ensure!(
@@ -575,6 +712,7 @@ fn inspect_archive(z: &mut ZipArchive<File>) -> Result<Value> {
             "invalid {key}"
         );
     }
+    manifest_submodules(&manifest)?;
     let note = string(&manifest, "note")?;
     ensure!(
         !note.trim().is_empty() && note.len() <= 64000 && !note.contains('\0'),
@@ -757,6 +895,8 @@ fn receive(args: &[String]) -> Result<Value> {
     );
     let mut z = ZipArchive::new(File::open(archive.path())?)?;
     let m = inspect_archive(&mut z)?;
+    let agent = workspace_agent(&m)?;
+    doctor::require_agent(agent)?;
     ensure!(
         m["origin"] == transfer_origin(repo_path)?,
         "origin mismatch"
@@ -833,6 +973,8 @@ fn receive(args: &[String]) -> Result<Value> {
     s["phase"] = json!("restoring");
     save(&record, &s)?;
     restore(&root, &dir, &mut z, &m)?;
+    let submodule_warning = init_submodules(&root, &manifest_submodules(&m)?);
+    s["submodule_warning"] = json!(submodule_warning);
     s["phase"] = json!("launching");
     save(&record, &s)?;
     let outcome = orca(&[
@@ -841,12 +983,18 @@ fn receive(args: &[String]) -> Result<Value> {
         "--worktree",
         &format!("path:{}", root.display()),
         "--agent",
-        "codex",
+        agent,
         "--prompt",
-        &format!(
-            "Continue the transferred task from this checkpoint.\n\n{}",
-            string(&m, "note")?
-        ),
+        &match &submodule_warning {
+            Some(warning) => format!(
+                "Continue the transferred task from this checkpoint.\n\n{warning}\n\n{}",
+                string(&m, "note")?
+            ),
+            None => format!(
+                "Continue the transferred task from this checkpoint.\n\n{}",
+                string(&m, "note")?
+            ),
+        },
     ])?;
     // Orca may open a surface even when the continuation prompt was never delivered.
     let prompt = &outcome["prompt"];
@@ -903,28 +1051,58 @@ fn source_terminals(item: &Value) -> Result<Vec<Value>> {
     Ok(terminals.clone())
 }
 
-fn source_codex(item: &Value, terminals: &[Value]) -> Result<Value> {
+fn workspace_agent(item: &Value) -> Result<&str> {
+    let agent = match item.get("agent") {
+        None => "codex", // Configurations and snapshots from the original Codex-only helper.
+        Some(value) => value.as_str().context("agent must be codex or claude")?,
+    };
+    ensure!(
+        matches!(agent, "codex" | "claude"),
+        "unsupported agent: {agent}; use codex or claude"
+    );
+    Ok(agent)
+}
+
+fn check_destination_agent(config: &Value, item: &Value) -> Result<()> {
+    let agent = workspace_agent(item)?;
+    let check: Value = serde_json::from_slice(&remote(config, &["_agent-doctor", agent], None)?)?;
+    ensure!(
+        check["agent"] == agent && check["status"] == "pass",
+        "Destination {agent} is not ready: {}. {}",
+        check["detail"],
+        check["next_step"]
+    );
+    Ok(())
+}
+
+fn source_agent(item: &Value, terminals: &[Value]) -> Result<Value> {
     let handle = string(item, "terminal")?;
     let source = Path::new(string(item, "source")?);
     let [terminal] = terminals else {
-        bail!("expected one local Codex terminal in {}", source.display());
+        bail!(
+            "expected one local Claude or Codex terminal in {}",
+            source.display()
+        );
     };
+    let agent = workspace_agent(item)?;
     ensure!(
         terminal["handle"] == handle
             && terminal["executionHostId"] == "local"
-            && terminal["agentIdentity"] == "codex"
+            && terminal["agentIdentity"] == agent
             && terminal["connected"] == true
             && terminal["writable"] == true
             && terminal["orphaned"] != true
-            && terminal["verdict"] == "live"
+            // Current Orca terminal list reports connected/writable without a
+            // verdict. Still reject an explicit non-live verdict from older hosts.
+            && (terminal.get("verdict").is_none() || terminal["verdict"] == "live")
             && Path::new(string(terminal, "worktreePath")?).canonicalize()?
                 == source.canonicalize()?,
-        "selected terminal is not a verified live, writable Codex session in {}",
+        "selected terminal is not a verified live, writable {agent} session in {}",
         source.display()
     );
     // An observed incarnation change means the pane now holds another process.
     Ok(
-        json!({"handle": handle, "ptyId": terminal["ptyId"], "incarnationId": terminal["incarnationId"]}),
+        json!({"handle": handle, "ptyId": terminal["ptyId"], "incarnationId": terminal["incarnationId"], "agent": agent}),
     )
 }
 
@@ -946,7 +1124,7 @@ fn wait_for_source_idle(handle: &str) -> Result<()> {
             && wait["status"] == "running"
             && wait["satisfied"] == true
             && wait["blockedReason"].is_null(),
-        "source Codex is not ready for handoff (reason: {})",
+        "source agent is not ready for handoff (reason: {})",
         wait["blockedReason"]
     );
     Ok(())
@@ -967,7 +1145,7 @@ fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<()> {
         );
         return Ok(());
     }
-    let identity = source_codex(item, &inventory)?;
+    let identity = source_agent(item, &inventory)?;
     let intent = dir.join("close-requested.json");
     if intent.exists() {
         ensure!(
@@ -977,7 +1155,7 @@ fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<()> {
     }
     wait_for_source_idle(handle)?;
     ensure!(
-        source_codex(item, &source_terminals(item)?)? == identity,
+        source_agent(item, &source_terminals(item)?)? == identity,
         "source session changed"
     );
 
@@ -987,8 +1165,20 @@ fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<()> {
         .prefix(".orca-offload-")
         .tempdir_in(string(item, "source")?)?;
     let request = attempt.path().join("handoff.md");
-    orca(&["terminal", "send", "--terminal", handle, "--text",
-        &format!("At a safe stopping point stop your jobs. Write the goal, constraints, changes, tests, open issues and next action atomically to this exact absolute path: {}. End your turn.", request.display()), "--enter"])?;
+    let body = dir.join("checkpoint-request.txt");
+    fs::write(&body, format!("At a safe stopping point stop your jobs. Write the goal, constraints, changes, tests, open issues and next action atomically to this exact absolute path: {}. End your turn.", request.display()))?;
+    // Orca's mailbox wakes the selected agent without typing through a prompt
+    // or permission menu. A refused/uncertain delivery is never resent here.
+    orca(&[
+        "orchestration",
+        "send",
+        "--to",
+        handle,
+        "--subject",
+        "Offload checkpoint",
+        "--body-file",
+        path(&body)?,
+    ])?;
     let deadline = Instant::now() + Duration::from_secs(300);
     while request.symlink_metadata().is_err() {
         ensure!(
@@ -1025,7 +1215,7 @@ fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<()> {
     check_outgoing(staged_archive.path())?;
     staged_archive.persist(dir.join("snapshot.zip"))?;
     ensure!(
-        source_codex(item, &source_terminals(item)?)? == identity,
+        source_agent(item, &source_terminals(item)?)? == identity,
         "source session changed before close"
     );
     validate_source(item)?;
@@ -1081,6 +1271,7 @@ fn work(batch: &Path) -> Result<()> {
             }
             if s["phase"] == "checkpointing" {
                 validate_source(item)?;
+                check_destination_agent(&c, item)?;
                 checkpoint(item, &dir, string(&s, "base")?)?;
                 s["phase"] = json!("checkpointed");
                 save(&record, &s)?;
@@ -1175,7 +1366,9 @@ fn preview(c: &Value) -> Result<()> {
     println!("Destination: {}", destination(c)?);
     let mut total = 0;
     for item in list(c, "workspaces")? {
-        source_codex(item, &source_terminals(item)?)?;
+        source_agent(item, &source_terminals(item)?)?;
+        check_destination_agent(c, item)?;
+        println!("Agent: {}", workspace_agent(item)?);
         println!(
             "Registered server repository: {}",
             string(item, "remote_repo_path")?
@@ -1201,6 +1394,12 @@ fn preview(c: &Value) -> Result<()> {
         if !excluded.is_empty() {
             println!("  Untracked files excluded: {excluded:?}");
         }
+        let submodules = initialized_submodules(Path::new(string(item, "source")?))?;
+        if !submodules.is_empty() {
+            println!(
+                "  Submodules at recorded commits, initialized on the destination: {submodules:?}"
+            );
+        }
     }
     println!(
         "Batch: {total} bytes at {:.1} MB/s, ~{:.2}s transfer",
@@ -1223,6 +1422,7 @@ fn validate_cli(cmd: &str, values: &[String]) -> Result<()> {
         | "_paired-doctor" => values.is_empty(),
         "preview" | "start" | "_worker" => values.len() == 1 && !values[0].starts_with('-'),
         "_base" => values.len() == 3,
+        "_agent-doctor" => values.len() == 1 && matches!(values[0].as_str(), "codex" | "claude"),
         "_receive" => values.len() == 4,
         "abandon" => values.len() == 1 && valid_id(&values[0]).is_ok(),
         "retry" => values.len() <= 1 && values.iter().all(|value| valid_id(value).is_ok()),
@@ -1321,9 +1521,11 @@ fn validate_config(c: &Value) -> Result<()> {
                 "remote_repo_id",
                 "remote_repo_path",
                 "include_untracked",
+                "agent",
             ],
             "workspace",
         )?;
+        workspace_agent(item)?;
         for key in ["source", "terminal", "remote_repo_id", "remote_repo_path"] {
             config_string(item, key)?;
         }
@@ -1402,11 +1604,12 @@ fn main_command() -> Result<()> {
     let batches = state.join("batches");
     match cmd {
         "--help" | "-h" => println!(
-            "orca-offload pair ENVIRONMENT ABS_RECEIVER_DIRECTORY | pair --clear | setup | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | doctor --paired [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | status [ID] [--json] | retry [ID] | abandon ID"
+            "orca-offload pair ENVIRONMENT ABS_RECEIVER_DIRECTORY | pair --clear | setup | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | doctor --paired [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] [--agent codex|claude] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | status [ID] [--json] | retry [ID] | abandon ID"
         ),
         "--revision" => println!("{}", setup::revision()),
         "pair" => pairing::pair(&args[1..])?,
         "_paired-doctor" => println!("{}", doctor::destination_report()),
+        "_agent-doctor" => println!("{}", doctor::agent_report(arg()?)?),
         "mobile-actions" => mobile::run(&args[1..])?,
         "mobile-host" => mobile::bind(&args[1..])?,
         "hosts" => hosts::dispatch(&args[1..])?,
@@ -1500,8 +1703,25 @@ fn main_command() -> Result<()> {
     }
     Ok(())
 }
+/// The user declined at a prompt. Nothing was saved or transferred, so this is
+/// reported plainly and exits successfully rather than as a failure.
+#[derive(Debug)]
+pub(crate) struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cancelled. Nothing was selected or transferred.")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
 fn main() {
     if let Err(e) = main_command() {
+        if e.downcast_ref::<Cancelled>().is_some() {
+            eprintln!("{e}");
+            return;
+        }
         eprintln!("{e:#}");
         std::process::exit(1);
     }

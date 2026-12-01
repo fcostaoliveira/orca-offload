@@ -105,7 +105,7 @@ fn catalog() -> Result<Value> {
         Err(e) => (
             Vec::new(),
             Some(format!(
-                "Could not read Orca hosts. Check 'orca host list --json' on the source Mac. {}",
+                "Could not read Orca hosts. Check 'orca host list --json' on the source host. {}",
                 clean(&format!("{e:#}"))
             )),
         ),
@@ -143,11 +143,11 @@ fn catalog() -> Result<Value> {
             row["ssh"] = match ssh_check(&target) {
                 Ok(check) => check,
                 Err(e) => {
-                    json!({"status":"fail","code":"check_failed","detail":clean(&format!("{e:#}")),"next_step":"Check OpenSSH on the source Mac and retry."})
+                    json!({"status":"fail","code":"check_failed","detail":clean(&format!("{e:#}")),"next_step":"Check OpenSSH on the source host and retry."})
                 }
             };
         } else {
-            row["ssh"] = json!({"status":"fail","code":"missing_mapping","detail":"No source-Mac SSH account mapped.","next_step":"Select this host and enter its OpenSSH alias or user@host."});
+            row["ssh"] = json!({"status":"fail","code":"missing_mapping","detail":"No source-host SSH account mapped.","next_step":"Select this host and enter its OpenSSH alias or user@host."});
         }
     }
     Ok(json!({"hosts":rows, "discovery_warning":warning, "missing_host":PHONE_HELP}))
@@ -187,16 +187,17 @@ fn prompt(question: &str) -> Result<String> {
     eprint!("{question} ");
     io::stderr().flush()?;
     let mut answer = String::new();
-    ensure!(
-        io::stdin().read_line(&mut answer)? > 0,
-        "selection cancelled"
-    );
+    if io::stdin().read_line(&mut answer)? == 0 {
+        return Err(crate::Cancelled.into());
+    }
     Ok(answer.trim().to_string())
 }
 
 fn manual_name() -> Result<String> {
     let name = prompt("Name shown on your phone:")?;
-    ensure!(!name.is_empty(), "selection cancelled");
+    if name.is_empty() {
+        return Err(crate::Cancelled.into());
+    }
     Ok(name)
 }
 
@@ -217,7 +218,7 @@ pub fn pick() -> Result<String> {
         show(&inventory)?;
         let choice = prompt("Choose a destination number, m for a missing host, or q to cancel:")?;
         if choice.eq_ignore_ascii_case("q") {
-            bail!("selection cancelled");
+            return Err(crate::Cancelled.into());
         }
         let (key, name, previous) = if choice.eq_ignore_ascii_case("m") {
             (format!("phone:{}", id()), manual_name()?, None)
@@ -275,7 +276,15 @@ pub fn dispatch(args: &[String]) -> Result<()> {
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] => { show(&catalog()?)?; eprintln!("Run orca-offload hosts pick to choose a host."); }
         ["--json"] => println!("{}", serde_json::to_string_pretty(&catalog()?)?),
-        ["pick"] => println!("{}", pick()?),
+        // stdout carries the chosen target, so a cancel must not look like success.
+        ["pick"] => match pick() {
+            Ok(target) => println!("{target}"),
+            Err(e) if e.downcast_ref::<crate::Cancelled>().is_some() => {
+                eprintln!("{e}");
+                std::process::exit(130);
+            }
+            Err(e) => return Err(e),
+        },
         ["map", key, target] => {
             let rows = known_hosts()?;
             let host = rows.iter().find(|h| h["id"] == *key).context("unknown host; use the full kind:id from hosts, or use hosts add for a phone-only host")?;

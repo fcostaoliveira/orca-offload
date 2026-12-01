@@ -1,6 +1,8 @@
 # Orca Offload
 
-Move selected local Codex workspaces from a source Mac or Linux PC to an Orca Server over SSH or a saved Orca pairing. You can select, preview, start, and monitor a transfer from Orca Mobile.
+Move selected local Claude Code or Codex workspaces from a source Mac or Linux PC to an Orca Server over SSH or a saved Orca pairing. You can select, preview, start, and monitor a transfer from Orca Mobile.
+
+The native helper detects the agent in each workspace and launches the same agent on the destination. Each selected workspace must have exactly one connected, writable Claude or Codex terminal. The transfer carries Git changes, selected files and an agent-written checkpoint; it starts a new conversation from that checkpoint rather than copying the original chat history or credentials. Install and sign in to the selected agent on the destination. Preview and Start check that agent before asking the source to checkpoint or closing it. Claude-only destinations do not need Codex installed.
 
 ## Install in one line
 
@@ -34,13 +36,15 @@ Open a separate **control workspace** on the source computer in Orca Mobile. Run
 
    ```sh
    "$HOME/.local/bin/orca-offload" create-test-workspace
+   # For Claude Code:
+   "$HOME/.local/bin/orca-offload" create-test-workspace REPO_ID --agent claude
    ```
 
-   Open the reported test workspace and Codex terminal. Answer any workspace trust prompt there, then return to the control workspace. You can inspect the same terminal with `create-test-workspace --inspect WORKTREE_ID`. Register a clone with the same Git origin on the server so the picker can match it.
+   Choose one of these commands. Open the reported test workspace and agent terminal. Answer any workspace or hook trust prompt there, then return to the control workspace. You can inspect the same terminal with `create-test-workspace --inspect WORKTREE_ID`. Register a clone with the same Git origin on the server so the picker can match it.
 
-3. Tap **Preview**. With an Offload destination saved by `orca-offload pair`, it uses Orca pairing. Otherwise, v0.2.0 opens the SSH picker—even if the host is already in Orca's Remote Orca Servers. For the pairing route, cancel that picker and complete [Setup without SSH](PAIRING.md#setup-without-ssh) first. For SSH, select a registered host or choose **My host is missing** and enter its display name and SSH alias or `user@host`. Confirm any suggested alias belongs to that host. The SSH doctor checks host-key trust, SSH login, Git 2.31+, Orca runtime availability, and Codex login; failed checks give a next step.
+3. Tap **Preview**. With an Offload destination saved by `orca-offload pair`, it uses Orca pairing. Otherwise, Preview opens the SSH picker—even if the host is already in Orca's Remote Orca Servers. For the pairing route, cancel that picker and complete [Setup without SSH](PAIRING.md#setup-without-ssh) first. For SSH, select a registered host or choose **My host is missing** and enter its display name and SSH alias or `user@host`. Confirm any suggested alias belongs to that host. The SSH doctor checks host-key trust, SSH login, Git 2.31+, Orca runtime availability; Preview then checks the selected agent's destination login. Failed checks give a next step.
 
-4. Select the sessions to move and the destination repository for any ambiguous matches. Files outside Git tracking are unchecked by default. Review the included changes, compressed snapshot size, destination, and estimated upload time. A successful preview saves the selection. A cancelled or failed Preview clears the pending Mobile selection.
+4. Select the sessions to move and the destination repository for any ambiguous matches. Workspaces without a live Claude or Codex terminal are counted, not listed; any other skipped workspace is listed with the reason. Enter `q` at any prompt to cancel without selecting anything. Files outside Git tracking are unchecked by default. Review the included changes, compressed snapshot size, destination, and estimated upload time. A successful preview saves the selection. A cancelled or failed Preview clears the pending Mobile selection.
 
 5. Tap **Offload selected** to queue that selection once. Answer any checkpoint approval in the source session. Tap **Status** for the destination host and workspace once the transfer succeeds. For end-to-end proof, have the destination agent read back a unique marker you included in the rehearsal.
 
@@ -66,7 +70,7 @@ For troubleshooting, run `orca-offload hosts --json` for the source inventory, `
 
 ## Manual configuration for one disposable workspace
 
-1. Open a small Git worktree on the PC with one Codex terminal. In that worktree, create `handoff-marker.txt` containing a unique phrase. Ask the source agent to include this next action in its handoff note: “Read handoff-marker.txt and report its contents.” Stage an edit to a tracked file, then make a second edit to the same file without staging. Keep other processes from changing the worktree during transfer.
+1. Open a small Git worktree on the PC with one Claude or Codex terminal. In that worktree, create `handoff-marker.txt` containing a unique phrase. Ask the source agent to include this next action in its handoff note: “Read handoff-marker.txt and report its contents.” Stage an edit to a tracked file, then make a second edit to the same file without staging. Keep other processes from changing the worktree during transfer.
 2. Register a clone with the same Git origin URL on the destination Orca Server. Configure an SSH alias for your own account on that host. From a separate terminal on the **source PC**, check access:
 
    ```sh
@@ -76,7 +80,7 @@ For troubleshooting, run `orca-offload hosts --json` for the source inventory, `
    ssh -o BatchMode=yes my-orca-server '"$HOME/.local/bin/orca-offload" --help'
    ```
 
-3. Copy the native example below to the source PC and replace the sample values. Set `remote_binary` to the **absolute destination path**, `source` to the absolute source worktree path, and `terminal` to the current local Codex terminal handle. Use the destination repository ID and path from its Orca listing. The selected untracked marker must exist and be visible in `git status`.
+3. Copy the native example below to the source PC and replace the sample values. Set `remote_binary` to the **absolute destination path**, `source` to the absolute source worktree path, and `terminal` to the current local agent terminal handle. Set `agent` to `claude` or `codex` to match that terminal; omitted values default to `codex` for older configurations. Use the destination repository ID and path from its Orca listing. The selected untracked marker must exist and be visible in `git status`.
 
    ```sh
    mkdir -p "$HOME/.config/orca-offload"
@@ -96,14 +100,14 @@ Connect Orca Mobile to the source PC. Open a separate control workspace outside 
 | Offload status | `"$HOME/.local/bin/orca-offload" status` |
 | Retry latest batch | `"$HOME/.local/bin/orca-offload" retry` |
 
-**Preview** measures throughput with a 2 MiB probe and estimates upload time from the compressed snapshot size. Checkpoint, restore, and agent startup take additional time. **Start** queues a detached batch, asks the agent for a checkpoint, and closes the selected source terminal during handoff. Respond to any checkpoint approval the source Codex session requests. The phone can disconnect while the source PC continues.
+**Preview** measures throughput with a 2 MiB probe and estimates upload time from the compressed snapshot size. Checkpoint, restore, and agent startup take additional time. **Start** queues a detached batch, asks the agent for a checkpoint, and closes the selected source terminal during handoff. Respond to any checkpoint approval the source agent session requests. The phone can disconnect while the source PC continues.
 
 When **Status** reports `launched`, switch your phone to the destination server. Open the reported workspace and verify the new agent reads back the marker phrase. Use `git diff --cached` and `git diff` there to check both edits. This confirms that the destination agent received the task, beyond Orca acknowledging its launch. After a successful rehearsal, add a second workspace entry and repeat the batch.
 
 ## Recovery and scope
 
 - Use `status BATCH_ID` and `retry BATCH_ID` to inspect or retry an earlier batch. Completed workspaces are skipped. After an interrupted restore the receiver preserves the remote edits and requires inspection of the destination worktree. If the result of a launch or workspace creation is unknown, inspect the named destination workspace before retrying or resuming the source agent.
-- The source working files remain available after handoff. The batch stores code and handoff notes under `~/.orca-offload`. Select untracked files explicitly. Git bundles contain local commit history, including older versions of tracked files. Review the previewed commit range for sensitive content. Tracked changes, selected files and checkpoint notes can also contain secrets. The helper excludes ignored untracked files and leaves the original agent conversation and process memory on the source. For HTTP(S) origins, use a credential helper and an origin URL without user information, query parameters or fragments. If shared Git history cannot be verified, fetch the destination branch on the source and repeat preview. Unresolved merges, submodules, sparse checkouts and special index flags are unsupported. Use a small repository for the rehearsal and leave space on both hosts for the checkout, bundle, upload and extracted patches.
+- The source working files remain available after handoff. The batch stores code and handoff notes under `~/.orca-offload`. Select untracked files explicitly. Git bundles contain local commit history, including older versions of tracked files. Review the previewed commit range for sensitive content. Tracked changes, selected files and checkpoint notes can also contain secrets. The helper excludes ignored untracked files and leaves the original agent conversation and process memory on the source. For HTTP(S) origins, use a credential helper and an origin URL without user information, query parameters or fragments. If shared Git history cannot be verified, fetch the destination branch on the source and repeat preview. Submodules transfer only at their recorded commits: a submodule with edits, untracked files or a different checked-out commit blocks the workspace, so commit and push that work in the submodule and record the new commit first. The destination initializes the submodules that were checked out on the source; if their remotes are unreachable there, the transfer still completes and the agent is told to initialize them. Unresolved merges, sparse checkouts and special index flags are unsupported. Use a small repository for the rehearsal and leave space on both hosts for the checkout, bundle, upload and extracted patches.
 - The automated acceptance suite exercises Git and SSH on hosted runners with a simulated Orca CLI. Live Orca version compatibility, mobile reconnection, and checkpoint permissions require the disposable rehearsal on your machines.
 
 ## POC operating limits

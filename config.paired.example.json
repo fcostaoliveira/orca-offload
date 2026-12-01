@@ -4,7 +4,8 @@
   "workspaces": [
     {
       "source": "/home/you/orca/workspaces/project/disposable-test",
-      "terminal": "SOURCE_CODEX_TERMINAL_HANDLE",
+      "terminal": "SOURCE_AGENT_TERMINAL_HANDLE",
+      "agent": "claude",
       "remote_repo_id": "DESTINATION_REPO_ID",
       "remote_repo_path": "/Users/you/project",
       "include_untracked": []

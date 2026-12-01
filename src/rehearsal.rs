@@ -6,15 +6,21 @@ use std::{path::Path, thread, time::Duration};
 pub fn run(args: &[String]) -> Result<Value> {
     match args {
         [flag, worktree] if flag == "--inspect" => inspect(worktree),
-        [] => create(None),
-        [repo] if !repo.is_empty() && !repo.starts_with('-') => create(Some(repo)),
+        [] => create(None, "codex"),
+        [repo] if !repo.is_empty() && !repo.starts_with('-') => create(Some(repo), "codex"),
+        [flag, agent] if flag == "--agent" => create(None, agent),
+        [repo, flag, agent] if !repo.is_empty() && !repo.starts_with('-') && flag == "--agent" => create(Some(repo), agent),
         _ => bail!(
-            "usage: create-test-workspace [REPO_ID] | create-test-workspace --inspect WORKTREE_ID"
+            "usage: create-test-workspace [REPO_ID] [--agent codex|claude] | create-test-workspace --inspect WORKTREE_ID"
         ),
     }
 }
 
-fn create(repo: Option<&str>) -> Result<Value> {
+fn create(repo: Option<&str>, agent: &str) -> Result<Value> {
+    ensure!(
+        matches!(agent, "codex" | "claude"),
+        "agent must be codex or claude"
+    );
     let name = format!("offload-test-{}", &id()[..12]);
     let mut args = vec![
         "worktree",
@@ -22,7 +28,9 @@ fn create(repo: Option<&str>) -> Result<Value> {
         "--name",
         &name,
         "--agent",
-        "codex",
+        agent,
+        "--surface",
+        "terminal",
         "--setup",
         "skip",
         "--no-parent",
@@ -32,7 +40,7 @@ fn create(repo: Option<&str>) -> Result<Value> {
         args.extend(["--repo", selector]);
     }
     let recovery = || {
-        format!("Check the source Mac for workspace {name} before creating another. If present, get its ID with `orca worktree list --json` and use `create-test-workspace --inspect WORKTREE_ID`.")
+        format!("Check the source host for workspace {name} before creating another. If present, get its ID with `orca worktree list --json` and use `create-test-workspace --inspect WORKTREE_ID`.")
     };
     let created = orca(&args).with_context(recovery)?;
     let worktree = string(&created["worktree"], "id").with_context(recovery)?;
@@ -41,7 +49,7 @@ fn create(repo: Option<&str>) -> Result<Value> {
             .with_context(|| format!("Created {name}. Inspect worktree {worktree} to continue."))
     };
     let mut report = recheck()?;
-    // The create receipt can arrive before Codex has drawn its first screen.
+    // The create receipt can arrive before the agent has drawn its first screen.
     for _ in 0..4 {
         if report["status"] != "starting" {
             break;
@@ -67,7 +75,7 @@ fn inspect(worktree: &str) -> Result<Value> {
         "expected absolute worktree path"
     );
     let mut report = json!({"worktree_id": worktree, "source": path,
-        "status": "inspect_terminal", "next_step": "Open this workspace on the source Mac in Orca Mobile. Review any Codex trust prompt in its terminal, then rerun create-test-workspace --inspect with this worktree_id."});
+        "status": "inspect_terminal", "next_step": "Open this workspace on the source host in Orca Mobile. Review any agent trust prompt in its terminal, then rerun create-test-workspace --inspect with this worktree_id."});
     let terminals = match source_terminals(&json!({"source": path})) {
         Ok(terminals) => terminals,
         Err(error) => {
@@ -77,7 +85,7 @@ fn inspect(worktree: &str) -> Result<Value> {
     };
     if terminals.is_empty() {
         report["status"] = json!("starting");
-        report["detail"] = json!("The Codex terminal has not appeared yet.");
+        report["detail"] = json!("The agent terminal has not appeared yet.");
         return Ok(report);
     }
     let [terminal] = terminals.as_slice() else {
@@ -91,14 +99,16 @@ fn inspect(worktree: &str) -> Result<Value> {
         || terminal["worktreePath"] != path
         || terminal["agentIdentity"]
             .as_str()
-            .is_some_and(|agent| agent != "codex")
+            .is_none_or(|agent| !matches!(agent, "codex" | "claude"))
     {
-        report["detail"] =
-            json!("Cannot verify that this is the test workspace's local Codex terminal.");
+        report["detail"] = json!(
+            "Cannot verify that this is the test workspace's local Claude or Codex terminal."
+        );
         return Ok(report);
     }
     let handle = string(terminal, "handle")?;
     report["terminal"] = json!(handle);
+    report["agent"] = terminal["agentIdentity"].clone();
     let read = match orca(&["terminal", "read", "--terminal", handle, "--screen"]) {
         Ok(read) => read,
         Err(error) => {
@@ -131,6 +141,7 @@ fn inspect(worktree: &str) -> Result<Value> {
         "trust this workspace",
         "trust this project",
         "do you trust",
+        "hooks need review",
         "yes, continue",
     ]
     .iter()
@@ -138,12 +149,12 @@ fn inspect(worktree: &str) -> Result<Value> {
         && normalized.contains("trust")
     {
         report["status"] = json!("trust_prompt");
-        report["next_step"] = json!("Codex is asking whether you trust this workspace. Open its terminal in Orca Mobile, check the directory Codex asks you to trust, and answer the prompt there. Reinspect the same worktree after answering.");
+        report["next_step"] = json!("The agent is asking you to review workspace or hook trust. Open its terminal in Orca Mobile, review the requested access, and answer the prompt there. Reinspect the same worktree after answering.");
     } else if normalized.is_empty() {
         report["status"] = json!("starting");
     } else {
         report["status"] = json!("no_trust_prompt_detected");
-        report["next_step"] = json!("Check the Codex terminal in Orca Mobile. Once it is ready, select this workspace in the picker and preview the transfer.");
+        report["next_step"] = json!("Check the agent terminal in Orca Mobile. Once it is ready, select this workspace in the picker and preview the transfer.");
     }
     Ok(report)
 }

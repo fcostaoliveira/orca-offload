@@ -29,7 +29,7 @@ elif cmd == ["worktree", "show"]:
 elif cmd == ["terminal", "list"]:
     assert args[args.index("--worktree") + 1] == "path:" + path
     terminals = [{"handle": "t1", "worktreePath": path,
-                  "agentIdentity": "codex", "executionHostId": settings.get("host", "local")}]
+                  "agentIdentity": settings.get("agent", "codex"), "executionHostId": settings.get("host", "local")}]
     if settings.get("starting") or (settings.get("delayed") and not (root / "started").exists()):
         (root / "started").touch()
         terminals = []
@@ -70,13 +70,21 @@ class RehearsalTests(unittest.TestCase):
         self.assertEqual(output["terminal"], "t1")
         self.assertIn("Orca Mobile", output["next_step"])
         create = self.calls()[0]
-        for flag, value in [("--repo", "id:fixture"), ("--agent", "codex"), ("--setup", "skip")]:
+        for flag, value in [("--repo", "id:fixture"), ("--agent", "codex"), ("--setup", "skip"), ("--surface", "terminal")]:
             self.assertEqual(create[create.index(flag) + 1], value)
         self.assertRegex(create[create.index("--name") + 1], r"^offload-test-[a-f0-9]{12}$")
         output = json.loads(self.command("--inspect", output["worktree_id"], lines=["Codex ready"]).stdout)
         self.assertEqual(output["status"], "no_trust_prompt_detected")
         self.assertEqual(sum(c[:2] == ["worktree", "create"] for c in self.calls()), 1)
         self.assertFalse(any(c[:2] == ["terminal", "send"] for c in self.calls()))
+
+    def test_claude_rehearsal_and_hook_review(self):
+        output = json.loads(self.command("fixture", "--agent", "claude", agent="claude",
+                                         lines=["Hooks need review", "Trust all and continue"]).stdout)
+        self.assertEqual(output["agent"], "claude")
+        self.assertEqual(output["status"], "trust_prompt")
+        create = self.calls()[0]
+        self.assertEqual(create[create.index("--agent") + 1], "claude")
 
     def test_inspect_requires_current_screen(self):
         for options in [dict(starting=True), dict(host="other"), dict(screen="screen-unavailable")]:

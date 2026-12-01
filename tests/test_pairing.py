@@ -103,6 +103,22 @@ class PairingTests(unittest.TestCase):
         self.assertFalse((state / "paired-destination.json").exists())
         self.assertFalse((state / "selected.json").exists())
 
+    def test_pair_doctor_clears_remote_routing_before_calling_destination_cli(self):
+        original = self.orca.read_text()
+        self.orca.write_text(original.replace('if arguments[0] == "status":', '''if arguments[0] == "status":
+        if os.environ.get("ORCA_ENVIRONMENT"):
+            sys.exit("Unknown environment: " + os.environ["ORCA_ENVIRONMENT"])
+        if os.environ.get("ORCA_PAIRING_CODE") or os.environ.get("ORCA_REMOTE_PAIRING"):
+            sys.exit("Unexpected remote routing")'''))
+        # Contaminate only the receiver's environment, not the source CLI route.
+        text = self.orca.read_text()
+        self.orca.write_text(text.replace('result = subprocess.run(["node",', '''env.update(ORCA_ENVIRONMENT="another-host", ORCA_PAIRING_CODE="secret",
+                   ORCA_REMOTE_PAIRING="secret")
+        result = subprocess.run(["node",'''))
+        self.cli("pair", "Mac mini", RECEIVER)
+        saved = json.loads((self.client_home / ".orca-offload/paired-destination.json").read_text())
+        self.assertEqual(saved, self.paired())
+
     def test_paired_restore_preserves_index_and_launches_once(self):
         batch = self.start()
         records = self.wait(batch, lambda rows: any(row.get("error") or row["phase"] == "launched" for row in rows))
@@ -116,6 +132,20 @@ class PairingTests(unittest.TestCase):
         status = json.loads(self.cli("status", batch.name, "--json").stdout)
         self.assertEqual(status["workspaces"][0]["destination"]["orca_environment"], "env-fixture")
         self.assertEqual(len((self.root / "launches").read_text().splitlines()), 1)
+
+    def test_paired_claude_preview_and_handoff_without_codex_login(self):
+        self.settings.update(agentIdentity="claude", omitVerdict=True)
+        (self.root / "orca.json").write_text(json.dumps(self.settings))
+        (self.root / "codex").write_text("#!/bin/sh\nexit 127\n")
+        self.item["agent"] = "claude"
+        self.config.write_text(json.dumps(self.paired(workspaces=[self.item])))
+        self.cli("pair", "Mac mini", RECEIVER)
+        self.cli("preview", self.config)
+        self.assertFalse((self.root / "sent").exists())
+        batch = self.start()
+        rows = self.wait(batch, lambda rows: any(r.get("error") or r["phase"] == "launched" for r in rows))
+        self.assertEqual(next(iter(rows.values()))["phase"], "launched", rows)
+        self.assertEqual((self.root / "launched-agents").read_text().splitlines(), ["claude"])
 
     def test_mobile_preview_then_start_selected_uses_saved_pairing(self):
         self.cli("pair", "Mac mini", RECEIVER)

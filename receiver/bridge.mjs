@@ -69,15 +69,18 @@ export function cleanEnvironment(env = process.env) {
   for (const name of Object.keys(result)) {
     if (/^ORCA_(ENVIRONMENT|PAIRING_CODE|REMOTE_PAIRING|AGENT_SESSION.*|TERMINAL_HANDLE)$/.test(name)) delete result[name]
   }
-  result.ORCA_ENVIRONMENT = 'local'
+  // With no remote selectors the CLI uses this machine's runtime. The literal
+  // ORCA_ENVIRONMENT=local is a saved-server lookup on supported Orca builds,
+  // unlike the explicit --environment local flag, and fails before connecting.
   result.ORCA_BIN = env.ORCA_CLI_COMMAND || env.ORCA_BIN || 'orca'
   delete result.ELECTRON_RUN_AS_NODE
   return result
 }
 export function validateCall(args, input) {
   assert(Array.isArray(args) && args.every(s => typeof s === 'string' && s.length <= 8192 && !s.includes('\0')), 'Invalid helper arguments')
-  const counts = { '--revision': 1, '_repos': 1, '_paired-doctor': 1, '_base': 4, '_probe': 1, '_receive': 5 }
+  const counts = { '--revision': 1, '_repos': 1, '_paired-doctor': 1, '_agent-doctor': 2, '_base': 4, '_probe': 1, '_receive': 5 }
   assert(Object.hasOwn(counts, args[0]) && args.length === counts[args[0]], 'Helper operation is not allowed')
+  if (args[0] === '_agent-doctor') assert(['codex', 'claude'].includes(args[1]), 'Unsupported agent')
   assert(Boolean(input) === ['_probe', '_receive'].includes(args[0]), 'Unexpected or missing input upload')
   if (args[0] === '_receive') assert(validId.test(args[1]) && validHash.test(args[4]), 'Invalid transfer identity')
 }

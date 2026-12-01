@@ -42,29 +42,73 @@ pub(super) fn changes(item: &Value) -> Result<()> {
     Ok(())
 }
 
-fn choose(prompt: &str, count: usize, allow_empty: bool) -> Result<Vec<usize>> {
-    print!("{prompt} ");
-    io::stdout().flush()?;
-    let mut line = String::new();
-    ensure!(io::stdin().read_line(&mut line)? > 0, "selection cancelled");
+/// Reads comma-separated 1-based numbers. `q` or end of input cancels; invalid
+/// input is explained and asked again instead of aborting the whole picker.
+fn choose(prompt: &str, count: usize, allow_empty: bool, single: bool) -> Result<Vec<usize>> {
+    loop {
+        print!("{prompt} ");
+        io::stdout().flush()?;
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line)? == 0 {
+            println!();
+            return Err(crate::Cancelled.into());
+        }
+        let line = line.trim();
+        if line.eq_ignore_ascii_case("q") || line.eq_ignore_ascii_case("quit") {
+            return Err(crate::Cancelled.into());
+        }
+        match parse_choice(line, count, allow_empty, single) {
+            Ok(indices) => return Ok(indices),
+            Err(problem) => eprintln!("{problem}"),
+        }
+    }
+}
+
+fn parse_choice(
+    line: &str,
+    count: usize,
+    allow_empty: bool,
+    single: bool,
+) -> std::result::Result<Vec<usize>, String> {
     let mut indices = Vec::new();
-    if !line.trim().is_empty() {
-        for field in line.trim().split(',') {
+    if !line.is_empty() {
+        for field in line.split(',') {
+            let field = field.trim();
             let number = field
-                .trim()
                 .parse::<usize>()
-                .context("enter numbers separated by commas")?;
-            ensure!((1..=count).contains(&number), "selection out of range");
-            ensure!(!indices.contains(&(number - 1)), "duplicate selection");
+                .map_err(|_| format!("{field:?} is not a number. Enter numbers from 1 to {count} separated by commas, or q to cancel."))?;
+            if !(1..=count).contains(&number) {
+                return Err(format!(
+                    "{number} is not listed. Choose from 1 to {count}, or q to cancel."
+                ));
+            }
+            if indices.contains(&(number - 1)) {
+                return Err(format!("{number} was entered twice."));
+            }
             indices.push(number - 1);
         }
     }
-    ensure!(
-        allow_empty || !indices.is_empty(),
-        "select at least one workspace"
-    );
+    if !allow_empty && indices.is_empty() {
+        return Err("Choose at least one number, or q to cancel.".to_owned());
+    }
+    if single && indices.len() > 1 {
+        return Err("Choose exactly one number, or q to cancel.".to_owned());
+    }
     Ok(indices)
 }
+
+/// A workspace without a live agent terminal: the common, non-actionable skip
+/// that the picker summarizes as a count instead of listing.
+#[derive(Debug)]
+struct NoAgentTerminal;
+
+impl std::fmt::Display for NoAgentTerminal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no live Claude or Codex terminal")
+    }
+}
+
+impl std::error::Error for NoAgentTerminal {}
 
 struct Candidate {
     item: Value,
@@ -74,11 +118,17 @@ struct Candidate {
 fn candidate(source: &Path, repos: &[Value]) -> Result<Candidate> {
     let mut item = json!({"source": source, "include_untracked":[]});
     let terminals = source_terminals(&item)?;
-    let [terminal] = terminals.as_slice() else {
-        bail!("requires one local Codex terminal");
+    let terminal = match terminals.as_slice() {
+        [] => return Err(NoAgentTerminal.into()),
+        [terminal] => terminal,
+        _ => bail!(
+            "has {} Claude or Codex terminals; close all but the one to transfer",
+            terminals.len()
+        ),
     };
     item["terminal"] = json!(string(terminal, "handle")?);
-    source_codex(&item, &terminals)?;
+    item["agent"] = terminal["agentIdentity"].clone();
+    source_agent(&item, &terminals)?;
     validate_source(&item)?;
     let origin = transfer_origin(source)?;
     let matches: Vec<_> = repos
@@ -143,6 +193,7 @@ pub(super) fn select_config(config: &mut Value, config_path: &Path) -> Result<Va
     );
     let mut seen = HashSet::from([control]);
     let mut candidates = Vec::new();
+    let mut without_agent = 0usize;
     for row in list(&listing, "worktrees")? {
         if row["hostId"].as_str().is_some_and(|h| h != "local") {
             continue;
@@ -156,9 +207,10 @@ pub(super) fn select_config(config: &mut Value, config_path: &Path) -> Result<Va
         match candidate(&source, &repos) {
             Ok(c) => {
                 println!(
-                    "{}. {:?} (terminal {})",
+                    "{}. {:?} ({} terminal {})",
                     candidates.len() + 1,
                     source,
+                    c.item["agent"],
                     c.item["terminal"]
                 );
                 for repo in &c.repos {
@@ -166,13 +218,21 @@ pub(super) fn select_config(config: &mut Value, config_path: &Path) -> Result<Va
                 }
                 candidates.push(c);
             }
+            Err(e) if e.downcast_ref::<NoAgentTerminal>().is_some() => without_agent += 1,
             Err(e) => eprintln!("Skipping {source:?}: {e}"),
         }
     }
-    ensure!(!candidates.is_empty(), "no eligible workspaces; open a separate workspace with one live Codex terminal and register its clone on the destination");
+    if without_agent > 0 {
+        eprintln!(
+            "Not listed: {without_agent} workspace{} without a live Claude or Codex terminal.",
+            if without_agent == 1 { "" } else { "s" }
+        );
+    }
+    ensure!(!candidates.is_empty(), "no eligible workspaces; open a separate workspace with one live Claude or Codex terminal and register its clone on the destination");
     let indices = choose(
-        "Select workspace numbers, separated by commas:",
+        "Select workspace numbers separated by commas, or q to cancel:",
         candidates.len(),
+        false,
         false,
     )?;
     let mut selected = Vec::new();
@@ -186,9 +246,12 @@ pub(super) fn select_config(config: &mut Value, config_path: &Path) -> Result<Va
             for (j, repo) in c.repos.iter().enumerate() {
                 println!("  {}. {} ({})", j + 1, repo["path"], repo["id"]);
             }
-            let choice = choose("Select one destination repository:", c.repos.len(), false)?;
-            ensure!(choice.len() == 1, "select one destination repository");
-            choice[0]
+            choose(
+                "Select one destination repository, or q to cancel:",
+                c.repos.len(),
+                false,
+                true,
+            )?[0]
         };
         item["remote_repo_id"] = c.repos[index]["id"].clone();
         item["remote_repo_path"] = c.repos[index]["path"].clone();
@@ -200,9 +263,10 @@ pub(super) fn select_config(config: &mut Value, config_path: &Path) -> Result<Va
                 println!("  {}. {name:?}", j + 1);
             }
             let chosen = choose(
-                "Include numbers, or press Enter for none:",
+                "Include numbers, press Enter for none, or q to cancel:",
                 available.len(),
                 true,
+                false,
             )?;
             item["include_untracked"] =
                 json!(chosen.iter().map(|&j| &available[j]).collect::<Vec<_>>());
