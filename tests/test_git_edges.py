@@ -75,9 +75,14 @@ class GitRestoreTests(unittest.TestCase):
         self.git(self.source, "commit", "-m", "Add submodule", "--", ".gitmodules", "lib")
         if destination_can_fetch:
             # Submodule clones ignore the superproject's config; local file
-            # remotes stand in for a reachable network remote here.
-            self.env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="protocol.file.allow",
-                            GIT_CONFIG_VALUE_0="always")
+            # remotes stand in for a reachable network remote here. The server
+            # wrapper sets the destination environment, since SSH drops ours.
+            wrapper = self.server.read_text()
+            marker = "GIT_CONFIG_NOSYSTEM='1')"
+            self.assertIn(marker, wrapper)
+            self.server.write_text(wrapper.replace(marker, (
+                "GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_COUNT='1', "
+                "GIT_CONFIG_KEY_0='protocol.file.allow', GIT_CONFIG_VALUE_0='always')")))
         return library
 
     def prompts(self):
