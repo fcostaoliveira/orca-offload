@@ -72,6 +72,7 @@ def main():
         append("launched-agents", option("--agent"))
         assert "verify the binary changes" in option("--prompt")
         append("launches", option("--worktree"))
+        append("prompts", json.dumps(option("--prompt")))
         if (fixture / "lose-launch-reply").exists():
             sys.exit("Simulated lost launch reply")
         return {"worktreeId": settings.get("receiptWorkspace", "fixture::" + option("--worktree").split(":", 1)[1]), "outcome": {"kind": "terminal", "handle": "term:ci"},

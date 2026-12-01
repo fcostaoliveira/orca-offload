@@ -337,12 +337,10 @@ fn validate_source(item: &Value) -> Result<()> {
         "expected worktree root"
     );
     ensure!(
-        g(root, &["ls-files", "--unmerged"])?.is_empty()
-            && !g(root, &["ls-files", "--stage"])?
-                .lines()
-                .any(|s| s.starts_with("160000 ")),
-        "unsupported submodule or unmerged index"
+        g(root, &["ls-files", "--unmerged"])?.is_empty(),
+        "unsupported unmerged index"
     );
+    clean_submodules(root)?;
     let gitdir = PathBuf::from(g(root, &["rev-parse", "--absolute-git-dir"])?);
     for marker in [
         "MERGE_HEAD",
@@ -387,6 +385,87 @@ fn validate_source(item: &Value) -> Result<()> {
     );
     untracked_selection(item, root)?;
     Ok(())
+}
+
+/// Paths of submodules recorded in the index.
+fn gitlinks(root: &Path) -> Result<Vec<String>> {
+    let raw = output(&mut git(root, &["ls-files", "--stage", "-z"]))?;
+    let mut paths = Vec::new();
+    for entry in raw.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        if entry.starts_with(b"160000 ") {
+            let name = entry
+                .splitn(2, |b| *b == b'\t')
+                .nth(1)
+                .context("invalid index entry")?;
+            paths.push(String::from_utf8(name.to_vec()).context("non-UTF-8 submodule path")?);
+        }
+    }
+    Ok(paths)
+}
+
+/// Submodules transfer only as their recorded commit: the gitlink must match in
+/// HEAD, index and worktree, and an initialized submodule must have no tracked or
+/// untracked changes. `--ignore-submodules=none` overrides `submodule.*.ignore`
+/// so configuration cannot hide submodule work that the patches would drop.
+fn clean_submodules(root: &Path) -> Result<()> {
+    if gitlinks(root)?.is_empty() {
+        return Ok(());
+    }
+    let status = output(&mut git(
+        root,
+        &[
+            "-c",
+            "diff.ignoreSubmodules=none",
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--ignore-submodules=none",
+            "--untracked-files=no",
+        ],
+    ))?;
+    let mut records = status.split(|b| *b == 0);
+    while let Some(record) = records.next() {
+        let kind = record.split(|b| *b == b' ').next().unwrap_or_default();
+        // Field counts from git-status(1) porcelain v2; the path is the last field.
+        let width = match kind {
+            b"1" => 9,
+            b"2" => 10,
+            b"u" => 11,
+            _ => continue,
+        };
+        let fields: Vec<&[u8]> = record.splitn(width, |b| *b == b' ').collect();
+        if kind == b"2" {
+            // Rename records carry the original path as a separate field.
+            records.next();
+        }
+        let sub = fields.get(2).copied().unwrap_or_default();
+        let gitlink_mode = fields
+            .iter()
+            .skip(3)
+            .take(if kind == b"u" { 4 } else { 3 })
+            .any(|mode| *mode == b"160000");
+        if sub.first() == Some(&b'S') || gitlink_mode {
+            let name = String::from_utf8_lossy(fields.last().copied().unwrap_or_default());
+            bail!(
+                "submodule {name} has changes or a different commit; commit and push them in the submodule, then record or restore its commit in the workspace"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Submodules checked out on the source, so the destination can initialize them.
+fn initialized_submodules(root: &Path) -> Result<Vec<String>> {
+    Ok(gitlinks(root)?
+        .into_iter()
+        .filter(|name| {
+            safe_relative(name).is_ok()
+                && g(&root.join(name), &["rev-parse", "--show-toplevel"])
+                    .ok()
+                    .and_then(|top| Path::new(&top).canonicalize().ok())
+                    == root.join(name).canonicalize().ok()
+        })
+        .collect())
 }
 
 fn untracked_selection(item: &Value, root: &Path) -> Result<(Vec<String>, Vec<String>)> {
@@ -511,7 +590,7 @@ fn snapshot(item: &Value, base: &str, note: &str, to: &Path) -> Result<Vec<Strin
     z.start_file("manifest.json", SimpleFileOptions::default())?;
     serde_json::to_writer(
         &mut z,
-        &json!({"head":head,"origin":origin,"base":base,"note":note,"untracked":entries,"agent":workspace_agent(item)?}),
+        &json!({"head":head,"origin":origin,"base":base,"note":note,"untracked":entries,"agent":workspace_agent(item)?,"submodules":initialized_submodules(root)?}),
     )?;
     z.finish()?.sync_all()?;
     Ok(excluded)
@@ -539,6 +618,63 @@ fn copy_member(z: &mut ZipArchive<File>, name: &str, target: &mut impl io::Write
     let actual = copy_limited(member, target, declared)?;
     ensure!(actual == declared, "ZIP member size mismatch: {name}");
     Ok(())
+}
+
+/// Optional for archives from helpers that predate submodule support.
+fn manifest_submodules(manifest: &Value) -> Result<Vec<String>> {
+    let Some(value) = manifest.get("submodules") else {
+        return Ok(Vec::new());
+    };
+    let rows = value.as_array().context("submodules must be an array")?;
+    ensure!(rows.len() <= MAX_ARCHIVE_MEMBERS, "too many submodules");
+    rows.iter()
+        .map(|row| {
+            let name = row.as_str().context("invalid submodule path")?;
+            safe_relative(name)?;
+            ensure!(
+                !name.contains('\0') && name.split('/').all(|s| !s.is_empty() && s != "."),
+                "invalid submodule path"
+            );
+            Ok(name.to_owned())
+        })
+        .collect()
+}
+
+/// Checks out the submodules the source had initialized, at their recorded
+/// commits. Failure (for example, no credentials for the submodule remote on
+/// this host) leaves them uninitialized and is reported to the agent instead
+/// of failing a transfer whose superproject state is already restored.
+fn init_submodules(root: &Path, paths: &[String]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let mut cmd = git(
+        root,
+        &["submodule", "update", "--init", "--recursive", "--"],
+    );
+    cmd.args(paths)
+        .stdin(Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let custom_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
+        || std::env::var_os("GIT_SSH").is_some()
+        || g(root, &["config", "core.sshCommand"]).is_ok();
+    if !custom_ssh {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    match output(&mut cmd) {
+        Ok(_) => None,
+        Err(error) => Some(format!(
+            "Submodules {} could not be initialized on this host ({}). Run `git submodule update --init --recursive -- {}` once the submodule remotes are reachable.",
+            paths.join(", "),
+            format!("{error:#}")
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or_default()
+                .trim(),
+            paths.join(" ")
+        )),
+    }
 }
 
 fn inspect_archive(z: &mut ZipArchive<File>) -> Result<Value> {
@@ -576,6 +712,7 @@ fn inspect_archive(z: &mut ZipArchive<File>) -> Result<Value> {
             "invalid {key}"
         );
     }
+    manifest_submodules(&manifest)?;
     let note = string(&manifest, "note")?;
     ensure!(
         !note.trim().is_empty() && note.len() <= 64000 && !note.contains('\0'),
@@ -836,6 +973,8 @@ fn receive(args: &[String]) -> Result<Value> {
     s["phase"] = json!("restoring");
     save(&record, &s)?;
     restore(&root, &dir, &mut z, &m)?;
+    let submodule_warning = init_submodules(&root, &manifest_submodules(&m)?);
+    s["submodule_warning"] = json!(submodule_warning);
     s["phase"] = json!("launching");
     save(&record, &s)?;
     let outcome = orca(&[
@@ -846,10 +985,16 @@ fn receive(args: &[String]) -> Result<Value> {
         "--agent",
         agent,
         "--prompt",
-        &format!(
-            "Continue the transferred task from this checkpoint.\n\n{}",
-            string(&m, "note")?
-        ),
+        &match &submodule_warning {
+            Some(warning) => format!(
+                "Continue the transferred task from this checkpoint.\n\n{warning}\n\n{}",
+                string(&m, "note")?
+            ),
+            None => format!(
+                "Continue the transferred task from this checkpoint.\n\n{}",
+                string(&m, "note")?
+            ),
+        },
     ])?;
     // Orca may open a surface even when the continuation prompt was never delivered.
     let prompt = &outcome["prompt"];
@@ -1248,6 +1393,12 @@ fn preview(c: &Value) -> Result<()> {
         );
         if !excluded.is_empty() {
             println!("  Untracked files excluded: {excluded:?}");
+        }
+        let submodules = initialized_submodules(Path::new(string(item, "source")?))?;
+        if !submodules.is_empty() {
+            println!(
+                "  Submodules at recorded commits, initialized on the destination: {submodules:?}"
+            );
         }
     }
     println!(
