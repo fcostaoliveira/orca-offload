@@ -511,7 +511,7 @@ fn snapshot(item: &Value, base: &str, note: &str, to: &Path) -> Result<Vec<Strin
     z.start_file("manifest.json", SimpleFileOptions::default())?;
     serde_json::to_writer(
         &mut z,
-        &json!({"head":head,"origin":origin,"base":base,"note":note,"untracked":entries}),
+        &json!({"head":head,"origin":origin,"base":base,"note":note,"untracked":entries,"agent":workspace_agent(item)?}),
     )?;
     z.finish()?.sync_all()?;
     Ok(excluded)
@@ -568,6 +568,7 @@ fn inspect_archive(z: &mut ZipArchive<File>) -> Result<Value> {
     let mut bytes = Vec::new();
     copy_member(z, "manifest.json", &mut bytes)?;
     let manifest: Value = serde_json::from_slice(&bytes)?;
+    workspace_agent(&manifest)?;
     for key in ["head", "base"] {
         let value = string(&manifest, key)?;
         ensure!(
@@ -757,6 +758,8 @@ fn receive(args: &[String]) -> Result<Value> {
     );
     let mut z = ZipArchive::new(File::open(archive.path())?)?;
     let m = inspect_archive(&mut z)?;
+    let agent = workspace_agent(&m)?;
+    doctor::require_agent(agent)?;
     ensure!(
         m["origin"] == transfer_origin(repo_path)?,
         "origin mismatch"
@@ -841,7 +844,7 @@ fn receive(args: &[String]) -> Result<Value> {
         "--worktree",
         &format!("path:{}", root.display()),
         "--agent",
-        "codex",
+        agent,
         "--prompt",
         &format!(
             "Continue the transferred task from this checkpoint.\n\n{}",
@@ -903,28 +906,58 @@ fn source_terminals(item: &Value) -> Result<Vec<Value>> {
     Ok(terminals.clone())
 }
 
-fn source_codex(item: &Value, terminals: &[Value]) -> Result<Value> {
+fn workspace_agent(item: &Value) -> Result<&str> {
+    let agent = match item.get("agent") {
+        None => "codex", // Configurations and snapshots from the original Codex-only helper.
+        Some(value) => value.as_str().context("agent must be codex or claude")?,
+    };
+    ensure!(
+        matches!(agent, "codex" | "claude"),
+        "unsupported agent: {agent}; use codex or claude"
+    );
+    Ok(agent)
+}
+
+fn check_destination_agent(config: &Value, item: &Value) -> Result<()> {
+    let agent = workspace_agent(item)?;
+    let check: Value = serde_json::from_slice(&remote(config, &["_agent-doctor", agent], None)?)?;
+    ensure!(
+        check["agent"] == agent && check["status"] == "pass",
+        "Destination {agent} is not ready: {}. {}",
+        check["detail"],
+        check["next_step"]
+    );
+    Ok(())
+}
+
+fn source_agent(item: &Value, terminals: &[Value]) -> Result<Value> {
     let handle = string(item, "terminal")?;
     let source = Path::new(string(item, "source")?);
     let [terminal] = terminals else {
-        bail!("expected one local Codex terminal in {}", source.display());
+        bail!(
+            "expected one local Claude or Codex terminal in {}",
+            source.display()
+        );
     };
+    let agent = workspace_agent(item)?;
     ensure!(
         terminal["handle"] == handle
             && terminal["executionHostId"] == "local"
-            && terminal["agentIdentity"] == "codex"
+            && terminal["agentIdentity"] == agent
             && terminal["connected"] == true
             && terminal["writable"] == true
             && terminal["orphaned"] != true
-            && terminal["verdict"] == "live"
+            // Current Orca terminal list reports connected/writable without a
+            // verdict. Still reject an explicit non-live verdict from older hosts.
+            && (terminal.get("verdict").is_none() || terminal["verdict"] == "live")
             && Path::new(string(terminal, "worktreePath")?).canonicalize()?
                 == source.canonicalize()?,
-        "selected terminal is not a verified live, writable Codex session in {}",
+        "selected terminal is not a verified live, writable {agent} session in {}",
         source.display()
     );
     // An observed incarnation change means the pane now holds another process.
     Ok(
-        json!({"handle": handle, "ptyId": terminal["ptyId"], "incarnationId": terminal["incarnationId"]}),
+        json!({"handle": handle, "ptyId": terminal["ptyId"], "incarnationId": terminal["incarnationId"], "agent": agent}),
     )
 }
 
@@ -946,7 +979,7 @@ fn wait_for_source_idle(handle: &str) -> Result<()> {
             && wait["status"] == "running"
             && wait["satisfied"] == true
             && wait["blockedReason"].is_null(),
-        "source Codex is not ready for handoff (reason: {})",
+        "source agent is not ready for handoff (reason: {})",
         wait["blockedReason"]
     );
     Ok(())
@@ -967,7 +1000,7 @@ fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<()> {
         );
         return Ok(());
     }
-    let identity = source_codex(item, &inventory)?;
+    let identity = source_agent(item, &inventory)?;
     let intent = dir.join("close-requested.json");
     if intent.exists() {
         ensure!(
@@ -977,7 +1010,7 @@ fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<()> {
     }
     wait_for_source_idle(handle)?;
     ensure!(
-        source_codex(item, &source_terminals(item)?)? == identity,
+        source_agent(item, &source_terminals(item)?)? == identity,
         "source session changed"
     );
 
@@ -987,8 +1020,20 @@ fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<()> {
         .prefix(".orca-offload-")
         .tempdir_in(string(item, "source")?)?;
     let request = attempt.path().join("handoff.md");
-    orca(&["terminal", "send", "--terminal", handle, "--text",
-        &format!("At a safe stopping point stop your jobs. Write the goal, constraints, changes, tests, open issues and next action atomically to this exact absolute path: {}. End your turn.", request.display()), "--enter"])?;
+    let body = dir.join("checkpoint-request.txt");
+    fs::write(&body, format!("At a safe stopping point stop your jobs. Write the goal, constraints, changes, tests, open issues and next action atomically to this exact absolute path: {}. End your turn.", request.display()))?;
+    // Orca's mailbox wakes the selected agent without typing through a prompt
+    // or permission menu. A refused/uncertain delivery is never resent here.
+    orca(&[
+        "orchestration",
+        "send",
+        "--to",
+        handle,
+        "--subject",
+        "Offload checkpoint",
+        "--body-file",
+        path(&body)?,
+    ])?;
     let deadline = Instant::now() + Duration::from_secs(300);
     while request.symlink_metadata().is_err() {
         ensure!(
@@ -1025,7 +1070,7 @@ fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<()> {
     check_outgoing(staged_archive.path())?;
     staged_archive.persist(dir.join("snapshot.zip"))?;
     ensure!(
-        source_codex(item, &source_terminals(item)?)? == identity,
+        source_agent(item, &source_terminals(item)?)? == identity,
         "source session changed before close"
     );
     validate_source(item)?;
@@ -1081,6 +1126,7 @@ fn work(batch: &Path) -> Result<()> {
             }
             if s["phase"] == "checkpointing" {
                 validate_source(item)?;
+                check_destination_agent(&c, item)?;
                 checkpoint(item, &dir, string(&s, "base")?)?;
                 s["phase"] = json!("checkpointed");
                 save(&record, &s)?;
@@ -1175,7 +1221,9 @@ fn preview(c: &Value) -> Result<()> {
     println!("Destination: {}", destination(c)?);
     let mut total = 0;
     for item in list(c, "workspaces")? {
-        source_codex(item, &source_terminals(item)?)?;
+        source_agent(item, &source_terminals(item)?)?;
+        check_destination_agent(c, item)?;
+        println!("Agent: {}", workspace_agent(item)?);
         println!(
             "Registered server repository: {}",
             string(item, "remote_repo_path")?
@@ -1223,6 +1271,7 @@ fn validate_cli(cmd: &str, values: &[String]) -> Result<()> {
         | "_paired-doctor" => values.is_empty(),
         "preview" | "start" | "_worker" => values.len() == 1 && !values[0].starts_with('-'),
         "_base" => values.len() == 3,
+        "_agent-doctor" => values.len() == 1 && matches!(values[0].as_str(), "codex" | "claude"),
         "_receive" => values.len() == 4,
         "abandon" => values.len() == 1 && valid_id(&values[0]).is_ok(),
         "retry" => values.len() <= 1 && values.iter().all(|value| valid_id(value).is_ok()),
@@ -1321,9 +1370,11 @@ fn validate_config(c: &Value) -> Result<()> {
                 "remote_repo_id",
                 "remote_repo_path",
                 "include_untracked",
+                "agent",
             ],
             "workspace",
         )?;
+        workspace_agent(item)?;
         for key in ["source", "terminal", "remote_repo_id", "remote_repo_path"] {
             config_string(item, key)?;
         }
@@ -1402,11 +1453,12 @@ fn main_command() -> Result<()> {
     let batches = state.join("batches");
     match cmd {
         "--help" | "-h" => println!(
-            "orca-offload pair ENVIRONMENT ABS_RECEIVER_DIRECTORY | pair --clear | setup | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | doctor --paired [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | status [ID] [--json] | retry [ID] | abandon ID"
+            "orca-offload pair ENVIRONMENT ABS_RECEIVER_DIRECTORY | pair --clear | setup | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | doctor --paired [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] [--agent codex|claude] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | status [ID] [--json] | retry [ID] | abandon ID"
         ),
         "--revision" => println!("{}", setup::revision()),
         "pair" => pairing::pair(&args[1..])?,
         "_paired-doctor" => println!("{}", doctor::destination_report()),
+        "_agent-doctor" => println!("{}", doctor::agent_report(arg()?)?),
         "mobile-actions" => mobile::run(&args[1..])?,
         "mobile-host" => mobile::bind(&args[1..])?,
         "hosts" => hosts::dispatch(&args[1..])?,

@@ -105,7 +105,7 @@ fn catalog() -> Result<Value> {
         Err(e) => (
             Vec::new(),
             Some(format!(
-                "Could not read Orca hosts. Check 'orca host list --json' on the source Mac. {}",
+                "Could not read Orca hosts. Check 'orca host list --json' on the source host. {}",
                 clean(&format!("{e:#}"))
             )),
         ),
@@ -143,11 +143,11 @@ fn catalog() -> Result<Value> {
             row["ssh"] = match ssh_check(&target) {
                 Ok(check) => check,
                 Err(e) => {
-                    json!({"status":"fail","code":"check_failed","detail":clean(&format!("{e:#}")),"next_step":"Check OpenSSH on the source Mac and retry."})
+                    json!({"status":"fail","code":"check_failed","detail":clean(&format!("{e:#}")),"next_step":"Check OpenSSH on the source host and retry."})
                 }
             };
         } else {
-            row["ssh"] = json!({"status":"fail","code":"missing_mapping","detail":"No source-Mac SSH account mapped.","next_step":"Select this host and enter its OpenSSH alias or user@host."});
+            row["ssh"] = json!({"status":"fail","code":"missing_mapping","detail":"No source-host SSH account mapped.","next_step":"Select this host and enter its OpenSSH alias or user@host."});
         }
     }
     Ok(json!({"hosts":rows, "discovery_warning":warning, "missing_host":PHONE_HELP}))

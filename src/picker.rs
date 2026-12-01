@@ -75,10 +75,11 @@ fn candidate(source: &Path, repos: &[Value]) -> Result<Candidate> {
     let mut item = json!({"source": source, "include_untracked":[]});
     let terminals = source_terminals(&item)?;
     let [terminal] = terminals.as_slice() else {
-        bail!("requires one local Codex terminal");
+        bail!("requires one local Claude or Codex terminal");
     };
     item["terminal"] = json!(string(terminal, "handle")?);
-    source_codex(&item, &terminals)?;
+    item["agent"] = terminal["agentIdentity"].clone();
+    source_agent(&item, &terminals)?;
     validate_source(&item)?;
     let origin = transfer_origin(source)?;
     let matches: Vec<_> = repos
@@ -156,9 +157,10 @@ pub(super) fn select_config(config: &mut Value, config_path: &Path) -> Result<Va
         match candidate(&source, &repos) {
             Ok(c) => {
                 println!(
-                    "{}. {:?} (terminal {})",
+                    "{}. {:?} ({} terminal {})",
                     candidates.len() + 1,
                     source,
+                    c.item["agent"],
                     c.item["terminal"]
                 );
                 for repo in &c.repos {
@@ -169,7 +171,7 @@ pub(super) fn select_config(config: &mut Value, config_path: &Path) -> Result<Va
             Err(e) => eprintln!("Skipping {source:?}: {e}"),
         }
     }
-    ensure!(!candidates.is_empty(), "no eligible workspaces; open a separate workspace with one live Codex terminal and register its clone on the destination");
+    ensure!(!candidates.is_empty(), "no eligible workspaces; open a separate workspace with one live Claude or Codex terminal and register its clone on the destination");
     let indices = choose(
         "Select workspace numbers, separated by commas:",
         candidates.len(),

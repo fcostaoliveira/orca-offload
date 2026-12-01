@@ -36,6 +36,9 @@ def main():
                     "worktreePath": workspace, "agentIdentity": settings.get("agentIdentity", "codex"),
                     "connected": True, "writable": True, "orphaned": False,
                     "verdict": settings.get("verdict", "live")}
+        if settings.get("omitVerdict"):
+            del terminal["verdict"]
+        terminal.update(settings.get("terminalOverrides", {}))
         rows = [] if closed.exists() else [terminal]
         return {"terminals": rows, "totalCount": len(rows), "truncated": False,
                 "hostScope": {"hostIds": ["local"], "omittedHostIds": []}}
@@ -43,9 +46,10 @@ def main():
         return {"wait": {"handle": option("--terminal"), "condition": "tui-idle",
                          "satisfied": settings.get("waitSatisfied", True),
                          "status": "running", "exitCode": None}}
-    if command == ("terminal", "send"):
-        append("sent", option("--terminal"))
-        note_path = re.search(r"absolute path: (.+?handoff.md)", option("--text"))[1]
+    if command in (("terminal", "send"), ("orchestration", "send")):
+        append("sent", option("--terminal") if command[0] == "terminal" else option("--to"))
+        body = option("--text") if command[0] == "terminal" else Path(option("--body-file")).read_text()
+        note_path = re.search(r"absolute path: (.+?handoff.md)", body)[1]
         Path(note_path).write_text("Continue the fixture task and verify the binary changes.")
         return {}
     if command == ("terminal", "close"):
@@ -64,7 +68,8 @@ def main():
                      else fixture / selector.split(":", 1)[1])
         return {"worktree": {"path": str(workspace), "id": "fixture::" + str(workspace)}}
     if command == ("agent", "launch"):
-        assert option("--agent") == "codex"
+        assert option("--agent") == settings.get("agentIdentity", "codex")
+        append("launched-agents", option("--agent"))
         assert "verify the binary changes" in option("--prompt")
         append("launches", option("--worktree"))
         if (fixture / "lose-launch-reply").exists():

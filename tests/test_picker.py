@@ -105,11 +105,26 @@ class PickerTests(unittest.TestCase):
             self.pick("1\n\n", success=False)
             self.assertFalse((self.source / "picked.json").exists())
 
-    def test_non_codex_session_is_ineligible(self):
-        self.settings["agentIdentity"] = "claude"
+    def test_unsupported_agent_session_is_ineligible(self):
+        self.settings["agentIdentity"] = "unknown-agent"
         result = self.pick("", success=False)
-        self.assertIn("verified live, writable Codex", result.stderr.decode())
+        self.assertIn("unsupported agent", result.stderr.decode())
         self.assertFalse(self.output.exists())
+
+    def test_claude_is_selected_and_pinned_without_legacy_verdict(self):
+        self.settings.update(agentIdentity="claude", omitVerdict=True)
+        self.pick("1\n\n")
+        item, = json.loads(self.output.read_text())["workspaces"]
+        self.assertEqual(item["agent"], "claude")
+        self.assertFalse((self.root / "sent").exists())
+        self.assertFalse((self.root / "closed").exists())
+
+    def test_explicit_non_live_or_unwritable_session_stays_ineligible(self):
+        for overrides in ({"verdict": "dead"}, {"connected": False}, {"writable": False}, {"orphaned": True}):
+            with self.subTest(overrides=overrides):
+                self.settings["terminalOverrides"] = overrides
+                self.pick("", success=False)
+                self.assertFalse(self.output.exists())
 
     def test_same_named_sessions_can_be_selected_independently(self):
         second = self.root / "another workspace"

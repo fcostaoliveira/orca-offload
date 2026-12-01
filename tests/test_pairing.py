@@ -133,6 +133,20 @@ class PairingTests(unittest.TestCase):
         self.assertEqual(status["workspaces"][0]["destination"]["orca_environment"], "env-fixture")
         self.assertEqual(len((self.root / "launches").read_text().splitlines()), 1)
 
+    def test_paired_claude_preview_and_handoff_without_codex_login(self):
+        self.settings.update(agentIdentity="claude", omitVerdict=True)
+        (self.root / "orca.json").write_text(json.dumps(self.settings))
+        (self.root / "codex").write_text("#!/bin/sh\nexit 127\n")
+        self.item["agent"] = "claude"
+        self.config.write_text(json.dumps(self.paired(workspaces=[self.item])))
+        self.cli("pair", "Mac mini", RECEIVER)
+        self.cli("preview", self.config)
+        self.assertFalse((self.root / "sent").exists())
+        batch = self.start()
+        rows = self.wait(batch, lambda rows: any(r.get("error") or r["phase"] == "launched" for r in rows))
+        self.assertEqual(next(iter(rows.values()))["phase"], "launched", rows)
+        self.assertEqual((self.root / "launched-agents").read_text().splitlines(), ["claude"])
+
     def test_mobile_preview_then_start_selected_uses_saved_pairing(self):
         self.cli("pair", "Mac mini", RECEIVER)
         self.cli("doctor", "--paired", "--json")

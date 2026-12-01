@@ -114,7 +114,7 @@ fn ssh_failure(target: &str, stderr: &[u8]) -> Value {
     {
         ("unknown_host_key", "SSH could not verify this destination's host key.", format!("On the Mac run ssh -o StrictHostKeyChecking=ask -- {target}. Compare the fingerprint with the server's fingerprint before accepting, then retry."))
     } else if msg.contains("permission denied") || msg.contains("authentication failed") {
-        ("authentication", "The SSH account or key was rejected.", format!("Run ssh -G -- {target} on the Mac to check the effective user and identityfile. Authorize that key for the destination account, then retry."))
+        ("authentication", "The SSH account or key was rejected.", format!("Run ssh -G -- {target} on the source host to check the effective user and identityfile. Authorize that key for the destination account, then retry."))
     } else if msg.contains("could not resolve") || msg.contains("name or service not known") {
         (
             "resolve",
@@ -132,7 +132,7 @@ fn ssh_failure(target: &str, stderr: &[u8]) -> Value {
                 .into(),
         )
     } else {
-        ("ssh_failure", "The SSH connection or account check failed.", format!("Run ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- {target} 'id -un' on the Mac to inspect the connection."))
+        ("ssh_failure", "The SSH connection or account check failed.", format!("Run ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- {target} 'id -un' on the source host to inspect the connection."))
     };
     let mut detail = detail.to_owned();
     if matches!(code, "unknown_host_key" | "changed_host_key") {
@@ -265,8 +265,8 @@ fn runtime_check(
         ),
         Ok(_) => result(
             name,
-            "codex_login_required",
-            "Codex did not confirm a login for the selected SSH account.",
+            "agent_login_required",
+            "The selected agent did not confirm an authenticated login on the destination.",
             next,
         ),
     }
@@ -300,14 +300,36 @@ pub fn destination_report() -> Value {
             check["check"] = json!(name.replace("source_", "destination_"));
         }
     }
-    checks.push(runtime_check(
-        "destination_codex",
-        Command::new("codex").args(["login", "status"]),
-        |_| true,
-        "Destination Codex reports an authenticated login.",
-        "Install Codex and sign in under the account running the paired Orca receiver.",
-    ));
     json!({"revision": crate::setup::revision(), "checks":checks})
+}
+
+// Agent authentication is checked after selection, before checkpoint/close, and
+// again before destination creation. Pairing itself must work without Codex.
+pub fn agent_report(agent: &str) -> Result<Value> {
+    ensure!(matches!(agent, "codex" | "claude"), "unsupported agent");
+    let args: &[&str] = if agent == "claude" {
+        &["auth", "status", "--json"]
+    } else {
+        &["login", "status"]
+    };
+    let mut check = runtime_check(
+        &format!("destination_{agent}"), Command::new(agent).args(args), |_| true,
+        &format!("Destination {agent} reports an authenticated login."),
+        &format!("Install {agent} and sign in under the destination Orca account; verify `{agent} {}` there.", args.join(" ")),
+    );
+    check["agent"] = json!(agent);
+    Ok(check)
+}
+
+pub fn require_agent(agent: &str) -> Result<()> {
+    let check = agent_report(agent)?;
+    ensure!(
+        check["status"] == "pass",
+        "Destination {agent} is not ready: {}. {}",
+        check["detail"],
+        check["next_step"]
+    );
+    Ok(())
 }
 
 pub fn report(target: &str) -> Result<Value> {
@@ -351,14 +373,8 @@ pub fn report(target: &str) -> Result<Value> {
             "Install Git 2.31 or later on the destination and expose it to noninteractive SSH.",
         ));
         checks.push(runtime_check("destination_orca",&mut remote_command(target,"orca status --json"),orca_running,"Destination Orca runtime responded.","Start the destination Orca runtime and verify orca status --json over SSH as the selected account."));
-        checks.push(runtime_check("destination_codex",&mut remote_command(target,"codex login status"),|_|true,"Destination Codex reports an authenticated login.","Install Codex and run codex login as the selected destination account. Verify codex login status over SSH."));
     } else {
-        for name in [
-            "destination_home",
-            "destination_git",
-            "destination_orca",
-            "destination_codex",
-        ] {
+        for name in ["destination_home", "destination_git", "destination_orca"] {
             checks.push(json!({"check":name,"status":"skipped","code":"ssh_required","detail":"Needs a verified SSH connection.","next_step":"Resolve the SSH check and retry."}));
         }
     }

@@ -43,7 +43,7 @@ your phone through Orca Relay is not proof of this desktop-to-desktop route.
 2. When the installer asks to enable the receiver, review its access and answer
    **yes**. This grants the receiver code access as that OS account; it is not a
    restricted filesystem sandbox. The installer also adds the Mobile actions.
-   It does not answer Codex trust prompts or start a transfer. If you decline,
+   It does not answer agent trust prompts or start a transfer. If you decline,
    the files stay installed but the receiver is not enabled; rerun to enable it.
    Keep `~/.local/share/orca-offload/releases` in place: it holds the receiver code.
 
@@ -57,8 +57,10 @@ your phone through Orca Relay is not proof of this desktop-to-desktop route.
    ```
 
    `pair` accepts an unambiguous saved name or ID, pins the stable ID, checks the
-   receiver and both helpers' revisions, Git, Orca runtime readiness, and the
-   destination Codex login, then saves the destination preference. It does not
+   receiver and both helpers' revisions, Git and Orca runtime readiness, then
+   saves the destination preference. Preview checks the destination login for
+   each selected agent (Claude or Codex), and Start checks again before checkpointing.
+   Pairing does not
    itself exchange pairing codes. It invalidates any previous Mobile selection.
    A failure never attempts SSH and never changes the saved preference.
    Run `orca-offload doctor --paired` to repeat these checks later.
@@ -69,9 +71,11 @@ your phone through Orca Relay is not proof of this desktop-to-desktop route.
 
    ```sh
    "$HOME/.local/bin/orca-offload" create-test-workspace SOURCE_REPO_ID
+   # Or choose Claude:
+   "$HOME/.local/bin/orca-offload" create-test-workspace SOURCE_REPO_ID --agent claude
    ```
 
-   Inspect the reported Codex terminal and answer its trust prompt yourself.
+   Run one of these commands, inspect the reported agent terminal, and answer its trust prompt yourself.
    Keep a separate control workspace open. From it, **Preview** / `setup` uses
    the saved paired destination. Preview uploads a disposable throughput probe
    but does not transfer your workspace or close its agent. Only **Offload
