@@ -118,15 +118,14 @@ When **Status** reports `launched`, switch your phone to the destination server.
 
 ## POC operating limits
 
-- The Rust helper accepts a maximum compressed snapshot of 512 MiB, a total expanded member size of 2 GiB, and 4,096 archive members. Both hosts need additional free space for Git objects and the checkout. The source checks the archive before closing its terminal.
+- The Rust helper accepts a maximum compressed snapshot of 512 MiB, a total expanded member size of 2 GiB, and 4,096 archive members. Both hosts need additional free space for Git objects and the checkout. The source checks the archive before closing its terminal. Native receivers share an 8 GiB limit for temporary uploads, restore files and retained receipts under `~/.orca-offload/incoming`, with up to 4,096 transfers. Restored worktrees and Git objects need separate disk space. Completed transfers keep a receipt and the private checkpoint file.
 - Use `preview CONFIG` for a dry run. Unknown options and unknown configuration fields fail validation. To correct a configuration after a failed start, use `abandon BATCH_ID` and then start a new batch. Abandon releases a pending or failed batch only if every unfinished item is still before any source close request; completed items keep their destination receipts.
 - Independent batches use separate worker locks. SSH and Orca RPCs have deadlines; set `ORCA_OFFLOAD_RPC_TIMEOUT_SECONDS` in the invoking environment to a value from 1 to 3600 seconds to override them for slow hosts. Inspect ambiguous remote results before resuming locally.
 - The [live continuation test](tests/LIVE.md) checks a distinct receipt written by each remote agent in the expected workspace. This verifies actual agent work beyond Git restore and Orca's launch acknowledgement.
 
 CI runs the receiver contract tests with Node 22, including its worker registration,
 detached runner, command allowlist and bounded output. These use local synthetic
-fixtures; they do not prove a real Orca SDK mount or a two-host agent continuation.
-The live continuation test remains an explicit, manually authorized check.
+fixtures. Run `orca plugin test receiver --json` with the installed Orca CLI to also exercise its SDK worker mount. The two-host continuation test uses disposable sessions and a receipt written by the destination agent.
 
 The Publication audit runs on every PR. Rust push/tag builds call that same workflow
 at their own commit, and release publication requires both that audit and all four

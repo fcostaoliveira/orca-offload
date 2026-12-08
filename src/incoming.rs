@@ -125,14 +125,21 @@ impl Admission {
                 if entry.path() == dir {
                     continue;
                 }
-                let actual = usage(&entry.path())?;
                 let reserved = if entry.file_type()?.is_dir() {
                     reservation(&entry.path())?
                 } else {
                     0
                 };
+                // An active reservation includes the bytes present when it began
+                // and the maximum additional writes. Its scratch files may be
+                // renamed or unlinked while a different transfer is admitted.
+                let charged = if reserved > 0 {
+                    reserved
+                } else {
+                    usage(&entry.path())?
+                };
                 used = used
-                    .checked_add(actual.max(reserved))
+                    .checked_add(charged)
                     .context("incoming size overflow")?;
             }
             ensure!(
