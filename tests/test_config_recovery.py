@@ -23,10 +23,16 @@ class ConfigRecovery(unittest.TestCase):
         self.assertFalse((self.root / "closed").exists())
         with (batch / "worker.lock").open("a") as worker:
             fcntl.flock(worker, fcntl.LOCK_EX)
+            busy = self.cli("abandon", batch.name, success=False)
+            self.assertIn(b"batch is still running", busy.stderr)
+            self.assertFalse((batch / "abandoned.json").exists())
         self.cli("abandon", batch.name)
         self.cli("retry", batch.name, success=False)
         self.write_config(self.item)
         corrected = self.start()
         self.wait(corrected, lambda rows: any(row["phase"] == "launched" for row in rows))
-        self.cli("abandon", corrected.name, success=False)
+        with (corrected / "worker.lock").open("a") as worker:
+            fcntl.flock(worker, fcntl.LOCK_EX)
+        complete = self.cli("abandon", corrected.name, success=False)
+        self.assertIn(b"batch is already complete", complete.stderr)
         self.assertEqual(len((self.root / "launches").read_text().splitlines()), 1)
