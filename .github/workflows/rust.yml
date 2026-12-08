@@ -31,6 +31,7 @@ jobs:
       - run: cargo build --locked --release
         env:
           ORCA_OFFLOAD_BUILD_REVISION: ${{ github.sha }}
+          ORCA_OFFLOAD_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
       - run: cargo test --locked
       - name: Run CLI acceptance suite
         env:
@@ -103,6 +104,11 @@ jobs:
           mkdir -p "$install_dir"
           install -m 755 "$RUNNER_TEMP/orca-package/verified-helper" "$install_dir/orca-offload"
           test "$("$install_dir/orca-offload" --revision)" = "$GITHUB_SHA"
+          expected_version="orca-offload $GITHUB_SHA"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            expected_version="orca-offload $GITHUB_REF_NAME ($GITHUB_SHA)"
+          fi
+          test "$("$install_dir/orca-offload" --version)" = "$expected_version"
           "$install_dir/orca-offload" --help
           echo "OFFLOAD_TEST_BINARY=$install_dir/orca-offload" >> "$GITHUB_ENV"
       - name: Test handoffs with the installed binary

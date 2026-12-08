@@ -56,7 +56,7 @@ From a checkout with Python 3 and an authenticated GitHub CLI on the source, ins
 python3 scripts/install_helpers.py my-orca-server --revision FULL_COMMIT_SHA
 ```
 
-Omit the revision to use the newest successful push build on main. With a CI-built source helper, Preview can install missing or mismatched helpers automatically at its own revision. Run `orca-offload --revision` to see the identity of a build. Development builds require the same source on both machines. To install from a checkout on either machine:
+Omit the revision to use the newest successful push build on main. With a CI-built source helper, Preview can install missing or mismatched helpers automatically at its own revision. Run `orca-offload --version` to see the build revision and, for published releases, the release tag. Use `orca-offload --revision` for the revision alone. Development builds require the same source on both machines. To install from a checkout on either machine:
 
 ```sh
 cargo build --locked --release
