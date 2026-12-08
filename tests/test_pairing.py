@@ -90,6 +90,15 @@ class PairingTests(unittest.TestCase):
         self.request(dict(op="seal", id=uid))
         return uid
 
+    def test_only_saved_host_ids_can_be_queued(self):
+        config = self.paired(workspaces=[self.item])
+        config["orca_environment"] = "fixture-unsaved-value"
+        self.config.write_text(json.dumps(config))
+        result = self.cli("start", self.config, success=False)
+        self.assertIn(b"saved Orca environment ID", result.stderr)
+        self.assertNotIn(b"fixture-unsaved-value", result.stderr)
+        self.assertFalse((self.client_home / ".orca-offload/batches").exists())
+
     def test_pair_pins_id_checks_revision_and_invalidates_selection(self):
         state = self.client_home / ".orca-offload"
         state.mkdir()
@@ -218,7 +227,8 @@ class PairingTests(unittest.TestCase):
         self.request(dict(op="chunk", id=uid, offset=0, hex=b"xxxx".hex()))
         self.request(dict(op="seal", id=uid), success=False)
         self.request(dict(op="run", id=uuid.uuid4().hex, args=["_probe"], upload=uid), success=False)
-        for size, succeeds in [(512*1024*1024, True), (512*1024*1024-4, True), (1, False)]:
+        # Metadata and results share the quota with declared upload bytes.
+        for size, succeeds in [(512*1024*1024, True), (512*1024*1024-4, False)]:
             self.request(dict(op="begin", id=uuid.uuid4().hex, size=size, sha256="0"*64), success=succeeds)
 
     def test_detached_result_survives_worker_exit_and_run_replay(self):
@@ -232,7 +242,7 @@ class PairingTests(unittest.TestCase):
         self.assertEqual(int(result["stdout"]), 70000)
         self.request(dict(op="release", id=job))
         self.request(request)  # upload deleted, receipt still prevents relaunch
-        self.assertEqual(self.poll(job), result)
+        self.assertEqual(self.poll(job), dict(done=True, ok=True, released=True))
         self.request(dict(request, args=["_receive", "a"*32, "fixture", str(self.repo), "0"*64]), success=False)
 
     def test_lost_job_ack_reports_uncertainty_without_resubmission(self):

@@ -1,0 +1,92 @@
+//! Tiny fixtures exercise byte limits without constructing multi-GiB archives.
+use super::*;
+
+#[test]
+fn bounded_copy_accepts_exact_limit_and_stops_after_first_excess_byte() {
+    let mut exact = io::Cursor::new(b"abc");
+    let mut output = Vec::new();
+    assert_eq!(copy_limited(&mut exact, &mut output, 3).unwrap(), 3);
+    assert_eq!(output, b"abc");
+
+    let mut excess = io::Cursor::new(b"abcdef");
+    let error = copy_limited(&mut excess, &mut io::sink(), 3).unwrap_err();
+    assert!(error.to_string().contains("snapshot exceeds byte limit"));
+    assert_eq!(excess.position(), 4);
+}
+
+#[test]
+fn path_components_reject_parent_and_git_but_preserve_literal_unicode() {
+    for rejected in [
+        "../fixture",
+        "notes/../fixture",
+        ".GIT/config",
+        "notes/.git/config",
+    ] {
+        assert!(safe_relative(rejected).is_err(), "{rejected}");
+    }
+    // Unicode letters are literal filenames, never normalized into .git here.
+    assert!(safe_relative("notes/ｇｉｔ.txt").is_ok());
+    assert!(safe_relative("notes/café.txt").is_ok());
+}
+
+#[test]
+fn member_declared_and_actual_sizes_must_match() {
+    // Inject ordinary bytes and metadata at the reader boundary. No ZIP header
+    // manipulation or large compressed payload is needed to exercise the guard.
+    let mut exact = Vec::new();
+    copy_declared_member(io::Cursor::new(b"abc"), &mut exact, "fixture", 3, 5).unwrap();
+    assert_eq!(exact, b"abc");
+
+    let short = copy_declared_member(io::Cursor::new(b"abc"), &mut io::sink(), "fixture", 4, 5)
+        .unwrap_err();
+    assert!(short.to_string().contains("ZIP member size mismatch"));
+
+    let mut longer = io::Cursor::new(b"abcdef");
+    let long = copy_declared_member(&mut longer, &mut io::sink(), "fixture", 2, 5).unwrap_err();
+    assert!(long.to_string().contains("snapshot exceeds byte limit"));
+    assert_eq!(longer.position(), 3); // Stops at the first excess byte.
+
+    let mut unread = io::Cursor::new(b"abc");
+    let oversized =
+        copy_declared_member(&mut unread, &mut io::sink(), "fixture", 6, 5).unwrap_err();
+    assert!(oversized
+        .to_string()
+        .contains("ZIP member exceeds size limit"));
+    assert_eq!(unread.position(), 0);
+}
+
+#[test]
+fn expanded_member_sizes_accumulate_to_an_injected_limit() {
+    let mut total = 0;
+    for member_size in [2, 0, 3] {
+        total = checked_expanded_size(total, member_size, 5).unwrap();
+    }
+    assert_eq!(total, 5);
+    assert!(checked_expanded_size(total, 1, 5)
+        .unwrap_err()
+        .to_string()
+        .contains("expanded snapshot exceeds limit"));
+    assert!(checked_expanded_size(u64::MAX, 1, u64::MAX)
+        .unwrap_err()
+        .to_string()
+        .contains("ZIP size overflow"));
+}
+
+#[test]
+fn archive_directory_budget_is_independent_of_payload_size() {
+    use std::io::Write;
+    let file = tempfile::tempfile().unwrap();
+    let mut writer = ZipWriter::new(file);
+    writer
+        .start_file("fixture.txt", SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(b"ordinary content").unwrap();
+    let archive = writer.finish().unwrap();
+    let zip = open_archive(archive.try_clone().unwrap()).unwrap();
+    let directory_bytes = archive.metadata().unwrap().len() - zip.central_directory_start();
+    assert!(bounded_archive(archive.try_clone().unwrap(), directory_bytes).is_ok());
+    let error = bounded_archive(archive, directory_bytes - 1).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("ZIP directory exceeds byte limit"));
+}

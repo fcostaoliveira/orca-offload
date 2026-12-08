@@ -80,14 +80,24 @@ echo "Receiver: $offload_share/receiver"
 # Use Orca's own executable, never the Linux screen reader named /usr/bin/orca.
 if [ -n "${ORCA_CLI_COMMAND:-}" ]; then offload_orca=$ORCA_CLI_COMMAND
 elif [ -n "${ORCA_DEV_REPO_ROOT:-}" ]; then offload_orca=orca-dev
+elif [ "$offload_os" = Linux ] && [ -x "$HOME/.config/orca/linux-orca-cli-shim/orca" ]; then offload_orca="$HOME/.config/orca/linux-orca-cli-shim/orca"
 elif [ "$offload_os" = Linux ]; then offload_orca=orca-ide
 else offload_orca=orca
 fi
+# Resolve once in this trusted installation shell, then pass the same absolute
+# CLI to the profile builder. Quick Commands never repeat this PATH lookup.
+case "$offload_orca" in
+    /*) ;;
+    *) offload_orca=$(command -v "$offload_orca") || { echo 'Open an Orca terminal and rerun setup.' >&2; exit 1; } ;;
+esac
+case "$offload_orca" in /*) ;; *) echo 'ORCA_CLI_COMMAND must name an absolute executable.' >&2; exit 1 ;; esac
+[ -f "$offload_orca" ] && [ -x "$offload_orca" ] || { echo 'The selected Orca CLI is unavailable.' >&2; exit 1; }
+export ORCA_CLI_COMMAND="$offload_orca"
 if "$offload_orca" plugin dev load "$offload_share/receiver" --json > "$offload_tmp/load.json" 2>&1; then
     :
 else
-    cat "$offload_tmp/load.json"
-    offload_approval=$(awk 'match($0,/ap1-[a-zA-Z0-9_-]+/) { print substr($0,RSTART,RLENGTH) }' "$offload_tmp/load.json" | sort -u)
+    awk '{ gsub(/ap1-[a-zA-Z0-9_-]+/, "[approval fingerprint]"); print }' "$offload_tmp/load.json"
+    offload_approval=$(awk '{ while (match($0,/ap1-[a-zA-Z0-9_-]+/)) { print substr($0,RSTART,RLENGTH); $0=substr($0,RSTART+RLENGTH) } }' "$offload_tmp/load.json" | sort -u)
     [ -n "$offload_approval" ] && [ "$(printf '%s\n' "$offload_approval" | wc -l | tr -d ' ')" -eq 1 ] || {
         echo 'Files installed, but Orca could not load the receiver. Run this installer from an Orca terminal after resolving the error above.' >&2; exit 1;
     }

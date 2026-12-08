@@ -19,6 +19,8 @@ use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 mod doctor;
 #[path = "src/hosts.rs"]
 mod hosts;
+#[path = "src/incoming.rs"]
+mod incoming;
 #[path = "src/mobile.rs"]
 mod mobile;
 #[path = "src/pairing.rs"]
@@ -27,9 +29,24 @@ mod pairing;
 mod picker;
 #[path = "src/rehearsal.rs"]
 mod rehearsal;
+#[path = "src/review.rs"]
+mod review;
+#[path = "src/rpc.rs"]
+mod rpc;
+use rpc::rpc_output;
+#[path = "src/executables.rs"]
+mod executables;
 #[path = "src/setup.rs"]
 mod setup;
+#[path = "src/submodules.rs"]
+mod submodules;
+#[path = "src/transport.rs"]
+mod transport;
 
+// Keep untrusted diagnostic text on one line when rendering it in a terminal.
+fn clean(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_control()).collect()
+}
 fn string<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str()
         .with_context(|| format!("missing string: {k}"))
@@ -55,7 +72,29 @@ fn save(p: &Path, v: &Value) -> Result<()> {
     Ok(())
 }
 fn state() -> Result<PathBuf> {
-    Ok(PathBuf::from(env::var("HOME")?).join(".orca-offload"))
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let dir = PathBuf::from(env::var("HOME")?).join(".orca-offload");
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&dir)
+    {
+        Ok(file) => {
+            let metadata = file.metadata()?;
+            ensure!(
+                metadata.uid() == unsafe { libc::geteuid() },
+                "offload state directory belongs to another account"
+            );
+            if metadata.mode() & 0o777 != 0o700 {
+                file.set_permissions(fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("opening private state directory {dir:?}"))
+        }
+    }
+    Ok(dir)
 }
 fn lock(p: &Path) -> Result<File> {
     let f = OpenOptions::new().create(true).append(true).open(p)?;
@@ -78,56 +117,12 @@ fn output(c: &mut Command) -> Result<Vec<u8>> {
         r.status.success(),
         "command failed ({}): {}",
         r.status,
-        String::from_utf8_lossy(&r.stderr)
+        clean(&String::from_utf8_lossy(&r.stderr))
     );
     Ok(r.stdout)
 }
-// Capture RPC output on disk so neither a full pipe nor an inherited writer
-// can hold the caller beyond its deadline. stdin remains a streaming file.
-fn rpc_output(cmd: &mut Command, default_seconds: u64) -> Result<std::process::Output> {
-    use std::io::Seek;
-    let seconds = match env::var("ORCA_OFFLOAD_RPC_TIMEOUT_SECONDS") {
-        Ok(value) => value.parse::<u64>().context("invalid RPC timeout")?,
-        Err(env::VarError::NotPresent) => default_seconds,
-        Err(e) => return Err(e.into()),
-    };
-    ensure!(seconds > 0, "RPC timeout must be positive");
-    let mut stdout = tempfile::tempfile()?;
-    let mut stderr = tempfile::tempfile()?;
-    let mut child = cmd
-        .process_group(0)
-        .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?)
-        .spawn()?;
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if started.elapsed() >= Duration::from_secs(seconds) {
-            // The group leader remains our unreaped child, so its PID cannot
-            // be recycled between the wait and the group signal.
-            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-            child.wait()?;
-            bail!("RPC deadline exceeded after {seconds}s; verify any remote side effect before retrying");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    let read_reply = |file: &mut File| -> Result<Vec<u8>> {
-        file.rewind()?;
-        let mut bytes = Vec::new();
-        file.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 8 * 1024 * 1024, "RPC output too large");
-        Ok(bytes)
-    };
-    Ok(std::process::Output {
-        status,
-        stdout: read_reply(&mut stdout)?,
-        stderr: read_reply(&mut stderr)?,
-    })
-}
 fn git(root: &Path, args: &[&str]) -> Command {
-    let mut c = Command::new("git");
+    let mut c = executables::command("git");
     c.arg("-C").arg(root).args(args);
     c
 }
@@ -137,7 +132,7 @@ fn g(root: &Path, args: &[&str]) -> Result<String> {
         .to_owned())
 }
 fn orca(args: &[&str]) -> Result<Value> {
-    let mut cmd = Command::new(env::var_os("ORCA_BIN").unwrap_or_else(|| "orca".into()));
+    let mut cmd = executables::command("orca");
     cmd.args(args).arg("--json").stdin(Stdio::null());
     let reply = rpc_output(&mut cmd, 360)?;
     let parsed = serde_json::from_slice::<Value>(&reply.stdout);
@@ -151,7 +146,7 @@ fn orca(args: &[&str]) -> Result<Value> {
             "Orca {} failed ({}): {}",
             args[0],
             reply.status,
-            message.unwrap_or(stderr.trim())
+            clean(message.unwrap_or(stderr.trim()))
         );
     }
     let mut envelope = parsed.context("invalid Orca CLI JSON response")?;
@@ -175,6 +170,10 @@ fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> {
         return pairing::remote(c, args, input);
     }
     let host = string(c, "ssh_host")?;
+    ensure!(
+        host == "local-test" || doctor::valid_target(host),
+        "invalid ssh_host"
+    );
     let bin = c["remote_binary"]
         .as_str()
         .or(c["remote_script"].as_str())
@@ -189,14 +188,8 @@ fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> {
             .map(|s| format!("'{}'", s.replace('\'', "'\"'\"'")))
             .collect::<Vec<_>>()
             .join(" ");
-        let mut cmd = Command::new("ssh");
+        let mut cmd = transport::ssh();
         cmd.args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            "ForwardAgent=no",
             "-o",
             "ConnectTimeout=10",
             "-o",
@@ -222,22 +215,32 @@ fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> {
         reply.status.success(),
         "remote command failed ({}): {}",
         reply.status,
-        String::from_utf8_lossy(&reply.stderr)
+        clean(&String::from_utf8_lossy(&reply.stderr))
     );
     Ok(reply.stdout)
 }
 fn transfer_origin(root: &Path) -> Result<String> {
     let origin = g(root, &["remote", "get-url", "origin"])?;
-    if let Some((scheme, address)) = origin.split_once("://") {
-        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-            let authority = address.split('/').next().unwrap_or_default();
-            ensure!(
-                !authority.contains('@') && !address.contains(['?', '#']),
-                "remove embedded HTTP credentials, query or fragment from the Git origin before transfer"
-            );
-        }
+    if let Some((_, address)) = origin.split_once("://") {
+        let authority = address.split('/').next().unwrap_or_default();
+        ensure!(
+            !authority.contains('@') && !address.contains(['?', '#']),
+            "remove embedded credentials, query or fragment from the Git origin before transfer"
+        );
     }
     Ok(origin)
+}
+
+fn valid_repo_id(id: &str) -> Result<()> {
+    ensure!(
+        id.len() <= 256
+            && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+        "invalid destination repository ID"
+    );
+    Ok(())
 }
 
 fn valid_commit_id(value: &str) -> bool {
@@ -278,7 +281,7 @@ fn base(c: &Value, item: &Value) -> Result<String> {
     shared_history(source, &head, base)?;
     Ok(base.to_owned())
 }
-fn diff(root: &Path, staged: bool, to: &Path) -> Result<()> {
+fn diff_command(root: &Path, staged: bool) -> Command {
     let mut cmd = git(
         root,
         &[
@@ -307,14 +310,40 @@ fn diff(root: &Path, staged: bool, to: &Path) -> Result<()> {
     if staged {
         cmd.args(["--cached", "HEAD"]);
     }
-    cmd.stdout(File::create(to)?);
-    output(&mut cmd)?;
+    cmd
+}
+fn diff(root: &Path, staged: bool, to: &Path) -> Result<()> {
+    output(diff_command(root, staged).stdout(File::create(to)?))?;
     Ok(())
+}
+fn diff_hash(root: &Path, staged: bool, limit: u64) -> Result<String> {
+    let mut child = diff_command(root, staged)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut checksum = Sha256::new();
+    let copied = copy_limited(
+        child.stdout.take().context("missing diff output")?,
+        &mut checksum,
+        limit,
+    );
+    if copied.is_err() {
+        unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    }
+    let status = child.wait()?;
+    copied?;
+    ensure!(status.success(), "git diff verification failed ({status})");
+    Ok(format!("{:x}", checksum.finalize()))
 }
 fn safe_relative(name: &str) -> Result<()> {
     let p = Path::new(name);
     ensure!(
-        !name.is_empty()
+        !name.contains('\0')
+            && name
+                .split('/')
+                .all(|segment| !segment.is_empty() && segment != ".")
             && p.components()
                 .all(|x| matches!(x,Component::Normal(s) if !s.eq_ignore_ascii_case(".git"))),
         "invalid file path"
@@ -600,6 +629,7 @@ fn snapshot(item: &Value, base: &str, note: &str, to: &Path) -> Result<Vec<Strin
 const MAX_UPLOAD_BYTES: u64 = 512 << 20;
 const MAX_EXPANDED_BYTES: u64 = 2 << 30;
 const MAX_ARCHIVE_MEMBERS: usize = 4096;
+const MAX_ZIP_DIRECTORY_BYTES: u64 = 8 << 20;
 const MAX_MANIFEST_BYTES: u64 = 8 << 20;
 
 fn copy_limited(input: impl Read, target: &mut impl io::Write, limit: u64) -> Result<u64> {
@@ -611,13 +641,28 @@ fn copy_limited(input: impl Read, target: &mut impl io::Write, limit: u64) -> Re
 fn copy_member(z: &mut ZipArchive<File>, name: &str, target: &mut impl io::Write) -> Result<()> {
     let member = z.by_name(name)?;
     let declared = member.size();
-    ensure!(
-        declared <= MAX_EXPANDED_BYTES,
-        "ZIP member exceeds size limit"
-    );
-    let actual = copy_limited(member, target, declared)?;
+    copy_declared_member(member, target, name, declared, MAX_EXPANDED_BYTES)
+}
+
+fn copy_declared_member(
+    input: impl Read,
+    target: &mut impl io::Write,
+    name: &str,
+    declared: u64,
+    limit: u64,
+) -> Result<()> {
+    ensure!(declared <= limit, "ZIP member exceeds size limit");
+    let actual = copy_limited(input, target, declared)?;
     ensure!(actual == declared, "ZIP member size mismatch: {name}");
     Ok(())
+}
+
+fn checked_expanded_size(total: u64, member_size: u64, limit: u64) -> Result<u64> {
+    let expanded = total
+        .checked_add(member_size)
+        .context("ZIP size overflow")?;
+    ensure!(expanded <= limit, "expanded snapshot exceeds limit");
+    Ok(expanded)
 }
 
 /// Optional for archives from helpers that predate submodule support.
@@ -644,41 +689,46 @@ fn manifest_submodules(manifest: &Value) -> Result<Vec<String>> {
 /// commits. Failure (for example, no credentials for the submodule remote on
 /// this host) leaves them uninitialized and is reported to the agent instead
 /// of failing a transfer whose superproject state is already restored.
-fn init_submodules(root: &Path, paths: &[String]) -> Option<String> {
-    if paths.is_empty() {
-        return None;
-    }
-    let mut cmd = git(
-        root,
-        &["submodule", "update", "--init", "--recursive", "--"],
+fn init_submodules(root: &Path, trusted_head: &str, paths: &[String]) -> Option<String> {
+    submodules::init(root, trusted_head, paths)
+}
+
+// The iterable reader checks the EOCD and walks entries one at a time.
+// Complete the bounded pass before constructing the in-memory name index.
+fn open_archive(file: File) -> Result<ZipArchive<File>> {
+    bounded_archive(file, MAX_ZIP_DIRECTORY_BYTES)
+}
+fn bounded_archive(mut file: File, directory_limit: u64) -> Result<ZipArchive<File>> {
+    let length = file.metadata()?.len();
+    let config = zip::read::Config {
+        archive_offset: zip::read::ArchiveOffset::Known(0),
+    };
+    let mut directory = zip::unstable::read::ZipIterable::try_new(&mut file, config)?;
+    let count = directory.len();
+    ensure!(count <= MAX_ARCHIVE_MEMBERS, "too many ZIP members");
+    let entries = directory.files()?;
+    let first = entries.next().context("empty ZIP directory")??;
+    // The index retains names, extra fields and comments for all members.
+    // Bound the complete directory and trailer before materializing that index.
+    let directory_bytes = length
+        .checked_sub(first.central_header_start())
+        .context("invalid ZIP directory offset")?;
+    ensure!(
+        directory_bytes <= directory_limit,
+        "ZIP directory exceeds byte limit"
     );
-    cmd.args(paths)
-        .stdin(Stdio::null())
-        .env("GIT_TERMINAL_PROMPT", "0");
-    let custom_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
-        || std::env::var_os("GIT_SSH").is_some()
-        || g(root, &["config", "core.sshCommand"]).is_ok();
-    if !custom_ssh {
-        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    for entry in entries {
+        entry?;
     }
-    match output(&mut cmd) {
-        Ok(_) => None,
-        Err(error) => Some(format!(
-            "Submodules {} could not be initialized on this host ({}). Run `git submodule update --init --recursive -- {}` once the submodule remotes are reachable.",
-            paths.join(", "),
-            format!("{error:#}")
-                .lines()
-                .rev()
-                .find(|line| !line.trim().is_empty())
-                .unwrap_or_default()
-                .trim(),
-            paths.join(" ")
-        )),
-    }
+    let archive = ZipArchive::with_config(config, file)?;
+    ensure!(!archive.has_duplicate_names(), "duplicate ZIP member");
+    ensure!(archive.len() == count, "inconsistent ZIP directory");
+    Ok(archive)
 }
 
 fn inspect_archive(z: &mut ZipArchive<File>) -> Result<Value> {
     use std::collections::HashSet;
+    // ZipArchive indexes by name, so iteration alone cannot see duplicates.
     ensure!(z.len() <= MAX_ARCHIVE_MEMBERS, "too many ZIP members");
     let mut actual = HashSet::new();
     let mut expanded = 0u64;
@@ -688,13 +738,7 @@ fn inspect_archive(z: &mut ZipArchive<File>) -> Result<Value> {
             actual.insert(entry.name()?.into_owned()),
             "duplicate ZIP member"
         );
-        expanded = expanded
-            .checked_add(entry.size())
-            .context("ZIP size overflow")?;
-        ensure!(
-            expanded <= MAX_EXPANDED_BYTES,
-            "expanded snapshot exceeds limit"
-        );
+        expanded = checked_expanded_size(expanded, entry.size(), MAX_EXPANDED_BYTES)?;
     }
 
     ensure!(
@@ -730,10 +774,6 @@ fn inspect_archive(z: &mut ZipArchive<File>) -> Result<Value> {
     for (index, entry) in list(&manifest, "untracked")?.iter().enumerate() {
         let name = string(entry, "name")?;
         safe_relative(name)?;
-        ensure!(
-            !name.contains('\0') && name.split('/').all(|s| !s.is_empty() && s != "."),
-            "invalid archive path"
-        );
         ensure!(paths.insert(name), "duplicate untracked path");
         let mode = entry["mode"].as_u64().context("invalid file mode")?;
         ensure!(mode <= 0o777, "invalid file mode");
@@ -768,13 +808,19 @@ fn check_outgoing(archive: &Path) -> Result<()> {
         archive.metadata()?.len() <= MAX_UPLOAD_BYTES,
         "compressed snapshot exceeds upload limit"
     );
-    inspect_archive(&mut ZipArchive::new(File::open(archive)?)?)?;
+    inspect_archive(&mut open_archive(File::open(archive)?)?)?;
     Ok(())
 }
 fn extract(z: &mut ZipArchive<File>, name: &str, p: &Path) -> Result<()> {
     copy_member(z, name, &mut File::create(p)?)
 }
 fn restore(root: &Path, dir: &Path, z: &mut ZipArchive<File>, m: &Value) -> Result<()> {
+    // Remove extracted members on success AND error. Crash leftovers remain
+    // visible to incoming admission and are cleaned on a later locked retry.
+    let scratch = tempfile::Builder::new()
+        .prefix("restore-")
+        .tempdir_in(dir)?;
+    let dir = scratch.path();
     let head = string(m, "head")?;
     ensure!(
         [40, 64].contains(&head.len()) && head.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -802,10 +848,9 @@ fn restore(root: &Path, dir: &Path, z: &mut ZipArchive<File>, m: &Value) -> Resu
         }
     }
     for (name, staged) in [("staged.patch", true), ("unstaged.patch", false)] {
-        let p = dir.join("verify");
-        diff(root, staged, &p)?;
+        let patch = dir.join(name);
         ensure!(
-            hash(File::open(p)?)? == hash(File::open(dir.join(name))?)?,
+            diff_hash(root, staged, patch.metadata()?.len())? == hash(File::open(patch)?)?,
             "patch verification failed"
         );
     }
@@ -861,9 +906,10 @@ fn receive(args: &[String]) -> Result<Value> {
         "expected transfer, repo id, path and checksum"
     );
     let (transfer, repo, repo_path, checksum) = (&args[0], &args[1], Path::new(&args[2]), &args[3]);
-    let dir = state()?.join("incoming").join(valid_id(transfer)?);
-    fs::create_dir_all(&dir)?;
-    let _lock = lock(&dir.join("lock"))?;
+    valid_repo_id(repo)?;
+    let admission =
+        incoming::Admission::acquire(&state()?, valid_id(transfer)?, incoming::Limits::default())?;
+    let dir = admission.dir.clone();
     let record = dir.join("state.json");
     let mut s = if record.exists() {
         load(&record)?
@@ -887,13 +933,15 @@ fn receive(args: &[String]) -> Result<Value> {
             string(&s, "phase")?
         );
     }
-    let mut archive = NamedTempFile::new_in(&dir)?;
+    let mut archive = tempfile::Builder::new()
+        .prefix("incoming-upload-")
+        .tempfile_in(&dir)?;
     copy_limited(io::stdin().lock(), &mut archive, MAX_UPLOAD_BYTES)?;
     ensure!(
         hash(File::open(archive.path())?)? == *checksum,
         "Incomplete or mismatched upload"
     );
-    let mut z = ZipArchive::new(File::open(archive.path())?)?;
+    let mut z = open_archive(File::open(archive.path())?)?;
     let m = inspect_archive(&mut z)?;
     let agent = workspace_agent(&m)?;
     doctor::require_agent(agent)?;
@@ -973,10 +1021,16 @@ fn receive(args: &[String]) -> Result<Value> {
     s["phase"] = json!("restoring");
     save(&record, &s)?;
     restore(&root, &dir, &mut z, &m)?;
-    let submodule_warning = init_submodules(&root, &manifest_submodules(&m)?);
+    let submodule_warning = init_submodules(
+        &root,
+        string(&s, "initial_head")?,
+        &manifest_submodules(&m)?,
+    );
     s["submodule_warning"] = json!(submodule_warning);
     s["phase"] = json!("launching");
     save(&record, &s)?;
+    // Keep checkpoint text out of argv and out of the trusted launch instructions.
+    let note_path = review::destination_note(&dir, string(&m, "note")?)?;
     let outcome = orca(&[
         "agent",
         "launch",
@@ -985,16 +1039,7 @@ fn receive(args: &[String]) -> Result<Value> {
         "--agent",
         agent,
         "--prompt",
-        &match &submodule_warning {
-            Some(warning) => format!(
-                "Continue the transferred task from this checkpoint.\n\n{warning}\n\n{}",
-                string(&m, "note")?
-            ),
-            None => format!(
-                "Continue the transferred task from this checkpoint.\n\n{}",
-                string(&m, "note")?
-            ),
-        },
+        &review::launch_prompt(&note_path)?,
     ])?;
     // Orca may open a surface even when the continuation prompt was never delivered.
     let prompt = &outcome["prompt"];
@@ -1135,7 +1180,7 @@ fn wait_for_source_idle(handle: &str) -> Result<()> {
     Ok(())
 }
 
-fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<()> {
+fn checkpoint(config: &Value, item: &Value, dir: &Path, base: &str) -> Result<bool> {
     use std::os::unix::fs::OpenOptionsExt;
     let handle = string(item, "terminal")?;
     let note = dir.join("handoff.md");
@@ -1154,7 +1199,8 @@ fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<()> {
                 && source_cleared(&inventory),
             "source has new sessions or its saved close receipt is incomplete; inspect before resuming"
         );
-        return Ok(());
+        review::require_approval(dir, config, item)?;
+        return Ok(true);
     }
     let identity = source_agent(item, &inventory)?;
     let intent = dir.join("close-requested.json");
@@ -1170,61 +1216,85 @@ fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<()> {
         "source session changed"
     );
 
-    // A new in-worktree directory binds each attempt to a fresh note and permits
-    // the normal workspace-write sandbox to produce it. Copy the note to durable state.
-    let attempt = tempfile::Builder::new()
-        .prefix(".orca-offload-")
-        .tempdir_in(string(item, "source")?)?;
-    let request = attempt.path().join("handoff.md");
-    let body = dir.join("checkpoint-request.txt");
-    fs::write(&body, format!("At a safe stopping point stop your jobs. Write the goal, constraints, changes, tests, open issues and next action atomically to this exact absolute path: {}. End your turn.", request.display()))?;
-    // Orca's mailbox wakes the selected agent without typing through a prompt
-    // or permission menu. A refused/uncertain delivery is never resent here.
-    orca(&[
-        "orchestration",
-        "send",
-        "--to",
-        handle,
-        "--subject",
-        "Offload checkpoint",
-        "--body-file",
-        path(&body)?,
-    ])?;
-    let deadline = Instant::now() + Duration::from_secs(300);
-    while request.symlink_metadata().is_err() {
+    if dir.join("review-binding.json").exists() {
+        if !dir.join("review-approved.json").exists() {
+            return Ok(false);
+        }
+        let binding = review::require_approval(dir, config, item)?;
         ensure!(
-            Instant::now() < deadline,
-            "checkpoint timed out; source terminal was left open"
+            binding["identity"] == identity,
+            "source session changed since checkpoint review"
         );
-        std::thread::sleep(Duration::from_millis(200));
+        review::unchanged_source(item, dir, base)?;
+    } else {
+        ensure!(
+            !dir.join("checkpoint-requested.json").exists()
+                && !dir.join("checkpoint-request.txt").exists()
+                && !dir.join("close-requested.json").exists(),
+            "Previous checkpoint request result is unknown; inspect the source and abandon this batch before requesting another checkpoint"
+        );
+        // A new in-worktree directory binds each attempt to a fresh note and permits
+        // the normal workspace-write sandbox to produce it. Copy the note to durable state.
+        let attempt = tempfile::Builder::new()
+            .prefix(".orca-offload-")
+            .tempdir_in(string(item, "source")?)?;
+        let request = attempt.path().join("handoff.md");
+        let body = dir.join("checkpoint-request.txt");
+        fs::write(&body, format!("At a safe stopping point stop your jobs. Write the goal, constraints, changes, tests, open issues and next action atomically to this exact absolute path: {}. End your turn.", request.display()))?;
+        // Orca's mailbox wakes the selected agent without typing through a prompt
+        // or permission menu. A refused/uncertain delivery is never resent here.
+        save(
+            &dir.join("checkpoint-requested.json"),
+            &json!({"identity":identity,"path":request}),
+        )?;
+        orca(&[
+            "orchestration",
+            "send",
+            "--to",
+            handle,
+            "--subject",
+            "Offload checkpoint",
+            "--body-file",
+            path(&body)?,
+        ])?;
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while request.symlink_metadata().is_err() {
+            ensure!(
+                Instant::now() < deadline,
+                "checkpoint timed out; source terminal was left open"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        wait_for_source_idle(handle)?;
+        let metadata = request.symlink_metadata()?;
+        ensure!(
+            metadata.is_file() && metadata.len() <= 64000,
+            "expected a regular checkpoint note under 64 KB"
+        );
+        let mut text = String::new();
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&request)?
+            .take(64001)
+            .read_to_string(&mut text)?;
+        ensure!(
+            !text.trim().is_empty() && text.len() <= 64000 && !text.contains('\0'),
+            "invalid checkpoint"
+        );
+        let mut stable = NamedTempFile::new_in(dir)?;
+        std::io::Write::write_all(&mut stable, text.as_bytes())?;
+        stable.as_file().sync_all()?;
+        stable.persist(&note)?;
+        // Finish the exact archive, including quota and integrity checks, while the
+        // source session can still recover from a snapshot or local disk failure.
+        let staged_archive = NamedTempFile::new_in(dir)?;
+        snapshot(item, base, &text, staged_archive.path())?;
+        check_outgoing(staged_archive.path())?;
+        staged_archive.persist(dir.join("snapshot.zip"))?;
+        review::prepare(dir, &identity, config, item)?;
+        return Ok(false);
     }
-    wait_for_source_idle(handle)?;
-    let metadata = request.symlink_metadata()?;
-    ensure!(
-        metadata.is_file() && metadata.len() <= 64000,
-        "expected a regular checkpoint note under 64 KB"
-    );
-    let mut text = String::new();
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&request)?
-        .take(64001)
-        .read_to_string(&mut text)?;
-    ensure!(
-        !text.trim().is_empty() && text.len() <= 64000 && !text.contains('\0'),
-        "invalid checkpoint"
-    );
-    let mut stable = NamedTempFile::new_in(dir)?;
-    std::io::Write::write_all(&mut stable, text.as_bytes())?;
-    stable.as_file().sync_all()?;
-    stable.persist(&note)?;
-    // Finish the exact archive, including quota and integrity checks, while the
-    // source session can still recover from a snapshot or local disk failure.
-    let staged_archive = NamedTempFile::new_in(dir)?;
-    snapshot(item, base, &text, staged_archive.path())?;
-    check_outgoing(staged_archive.path())?;
-    staged_archive.persist(dir.join("snapshot.zip"))?;
     ensure!(
         source_agent(item, &source_terminals(item)?)? == identity,
         "source session changed before close"
@@ -1244,7 +1314,7 @@ fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<()> {
         source_cleared(&source_terminals(item)?),
         "source still has the selected terminal or an agent session after close"
     );
-    Ok(())
+    Ok(true)
 }
 fn work(batch: &Path) -> Result<()> {
     let worker_lock = OpenOptions::new()
@@ -1271,19 +1341,46 @@ fn work(batch: &Path) -> Result<()> {
         } else {
             json!({"phase":"queued"})
         };
-        if s["phase"] == "launched" {
+        if matches!(s["phase"].as_str(), Some("launched" | "review-declined")) {
             continue;
         }
         let result = (|| -> Result<()> {
+            review::recover_legacy(&dir, &c, item, &mut s)?;
+            if dir.join("review-binding.json").exists() {
+                review::verify_target(&dir, &c, item)?;
+            }
+            if s["phase"] == "awaiting-review-closed" {
+                if !dir.join("review-approved.json").exists() {
+                    return Ok(());
+                }
+                review::require_approval(&dir, &c, item)?;
+                // The old helper already closed the source. Never recapture its
+                // current files or issue another close during archive recovery.
+                s["phase"] = json!("snapshotted");
+            }
             if s["phase"] == "queued" {
                 s["base"] = json!(base(&c, item)?);
                 s["phase"] = json!("checkpointing");
                 save(&record, &s)?;
             }
-            if s["phase"] == "checkpointing" {
+            if matches!(
+                s["phase"].as_str(),
+                Some("checkpointing" | "awaiting-review")
+            ) {
                 validate_source(item)?;
                 check_destination_agent(&c, item)?;
-                checkpoint(item, &dir, string(&s, "base")?)?;
+                if !checkpoint(&c, item, &dir, string(&s, "base")?)? {
+                    s["phase"] = json!("awaiting-review");
+                    s["next_step"] = json!(format!("On the source, choose Review checkpoints or run orca-offload review {}. Source remains open; nothing has been transferred.", batch.file_name().unwrap().to_string_lossy()));
+                    if let Some(obj) = s.as_object_mut() {
+                        obj.remove("error");
+                    }
+                    return Ok(());
+                }
+                if let Some(record) = s.as_object_mut() {
+                    record.remove("next_step");
+                    record.remove("error");
+                }
                 s["phase"] = json!("checkpointed");
                 save(&record, &s)?;
             }
@@ -1304,6 +1401,7 @@ fn work(batch: &Path) -> Result<()> {
                 save(&record, &s)?;
             }
             let started = Instant::now();
+            review::require_approval(&dir, &c, item)?;
             let r: Value = serde_json::from_slice(&remote(
                 &c,
                 &[
@@ -1323,11 +1421,12 @@ fn work(batch: &Path) -> Result<()> {
             s["upload_restore_launch_seconds"] = json!(started.elapsed().as_secs_f64());
             if let Some(obj) = s.as_object_mut() {
                 obj.remove("error");
+                obj.remove("next_step");
             }
             Ok(())
         })();
         if let Err(e) = result {
-            s["error"] = json!(format!("{e:#}"));
+            s["error"] = json!(clean(&format!("{e:#}")));
         }
         save(&record, &s)?;
     }
@@ -1339,6 +1438,7 @@ fn spawn(batch: &Path) -> Result<()> {
         .append(true)
         .open(batch.join("worker.log"))?;
     let mut cmd = Command::new(env::current_exe()?);
+    executables::worker_prefix(&mut cmd);
     cmd.arg("_worker")
         .arg(batch)
         .stdin(Stdio::null())
@@ -1357,6 +1457,7 @@ fn spawn(batch: &Path) -> Result<()> {
     Ok(())
 }
 fn preview(c: &Value) -> Result<()> {
+    println!("Preview does not include the agent's checkpoint. After queuing, choose Review checkpoints on the source to approve the actual note before source close or transfer.");
     let tmp = tempdir()?;
     let probe = tmp.path().join("probe");
     // Paired CLI requests pay a per-chunk process/RPC cost. Four chunks are
@@ -1374,7 +1475,7 @@ fn preview(c: &Value) -> Result<()> {
     let count = String::from_utf8(remote(c, &["_probe"], Some(File::open(probe)?))?)?;
     ensure!(count.trim() == n.to_string(), "invalid probe reply");
     let speed = n as f64 / start.elapsed().as_secs_f64();
-    println!("Destination: {}", destination(c)?);
+    println!("Destination: {}", clean(destination(c)?));
     let mut total = 0;
     for item in list(c, "workspaces")? {
         source_agent(item, &source_terminals(item)?)?;
@@ -1382,7 +1483,7 @@ fn preview(c: &Value) -> Result<()> {
         println!("Agent: {}", workspace_agent(item)?);
         println!(
             "Registered server repository: {}",
-            string(item, "remote_repo_path")?
+            clean(string(item, "remote_repo_path")?)
         );
         let p = tmp.path().join("preview.zip");
         let known = base(c, item)?;
@@ -1399,7 +1500,7 @@ fn preview(c: &Value) -> Result<()> {
         total += size;
         println!(
             "{}: {size} bytes, ~{:.2}s transfer",
-            string(item, "source")?,
+            clean(string(item, "source")?),
             size as f64 / speed
         );
         if !excluded.is_empty() {
@@ -1436,7 +1537,9 @@ fn validate_cli(cmd: &str, values: &[String]) -> Result<()> {
         "_agent-doctor" => values.len() == 1 && matches!(values[0].as_str(), "codex" | "claude"),
         "_receive" => values.len() == 4,
         "abandon" => values.len() == 1 && valid_id(&values[0]).is_ok(),
-        "retry" => values.len() <= 1 && values.iter().all(|value| valid_id(value).is_ok()),
+        "retry" | "review" => {
+            values.len() <= 1 && values.iter().all(|value| valid_id(value).is_ok())
+        }
         "status" => {
             let mut ids = 0;
             let mut flags = 0;
@@ -1507,13 +1610,17 @@ fn validate_config(c: &Value) -> Result<()> {
         "config",
     )?;
     if c.get("orca_environment").is_some() {
-        pairing::validate(c)?;
+        pairing::validate_saved_host(c)?;
     } else {
         ensure!(
             c.get("orca_receiver").is_none(),
             "orca_receiver needs orca_environment"
         );
-        config_string(c, "ssh_host")?;
+        let host = config_string(c, "ssh_host")?;
+        ensure!(
+            host == "local-test" || doctor::valid_target(host),
+            "invalid ssh_host"
+        );
         let binary_key = match (c.get("remote_binary"), c.get("remote_script")) {
             (Some(_), None) => "remote_binary",
             (None, Some(_)) => "remote_script",
@@ -1540,6 +1647,7 @@ fn validate_config(c: &Value) -> Result<()> {
         for key in ["source", "terminal", "remote_repo_id", "remote_repo_path"] {
             config_string(item, key)?;
         }
+        valid_repo_id(string(item, "remote_repo_id")?)?;
         if item.get("include_untracked").is_some() {
             let mut seen = std::collections::HashSet::new();
             for entry in list(item, "include_untracked")? {
@@ -1583,9 +1691,17 @@ fn queue_or_preview(mut c: Value, dry_run: bool) -> Result<()> {
         }
         for old in list(&load(&config)?, "workspaces")? {
             if paths.contains(Path::new(string(old, "source")?)) {
-                let r = dir.join(valid_id(string(old, "id")?)?).join("state.json");
+                let transfer = dir.join(valid_id(string(old, "id")?)?);
+                let r = transfer.join("state.json");
+                let previous = if r.exists() { load(&r)? } else { Value::Null };
+                // Refusal is terminal for this item, including in a mixed batch.
+                // It cannot strand an open source behind another completed item.
+                let declined = previous["phase"] == "review-declined"
+                    && transfer.join("review-declined.json").is_file()
+                    && !transfer.join("close-requested.json").try_exists()?
+                    && !transfer.join("close-confirmed.json").try_exists()?;
                 ensure!(
-                    r.exists() && load(&r)?["phase"] == "launched",
+                    previous["phase"] == "launched" || declined,
                     "existing batch owns this workspace: {}",
                     dir.display()
                 );
@@ -1600,7 +1716,7 @@ fn queue_or_preview(mut c: Value, dry_run: bool) -> Result<()> {
     save(&state.join("latest.json"), &json!(name))?;
     spawn(&batch)?;
     println!("Queued batch {name}");
-    eprintln!("Check progress with `orca-offload status {name}`. A handoff is complete when every workspace reports launched. An error needs attention.");
+    eprintln!("Check progress with `orca-offload status {name}`. At awaiting-review, choose Review checkpoints on the source or run `orca-offload review {name}`. Only explicit checkpoint approval permits source close and transfer. A handoff is complete when every workspace reports launched. An error needs attention.");
     Ok(())
 }
 
@@ -1608,7 +1724,8 @@ fn main_command() -> Result<()> {
     unsafe {
         libc::umask(0o077);
     }
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    executables::enter(&mut args)?;
     let cmd = args.first().map(String::as_str).unwrap_or("--help");
     validate_cli(cmd, args.get(1..).unwrap_or_default())?;
     if cmd == "--version" {
@@ -1624,7 +1741,7 @@ fn main_command() -> Result<()> {
     let batches = state.join("batches");
     match cmd {
         "--help" | "-h" => println!(
-            "orca-offload --version | --revision | pair ENVIRONMENT ABS_RECEIVER_DIRECTORY | pair --clear | setup | offload-here | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | doctor --paired [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] [--agent codex|claude] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | status [ID] [--json] | retry [ID] | abandon ID"
+            "orca-offload --version | --revision | pair ENVIRONMENT ABS_RECEIVER_DIRECTORY | pair --clear | setup | offload-here | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | doctor --paired [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] [--agent codex|claude] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | review [ID] | status [ID] [--json] | retry [ID] | abandon ID"
         ),
         "--revision" => println!("{}", setup::revision()),
         "pair" => pairing::pair(&args[1..])?,
@@ -1672,19 +1789,23 @@ fn main_command() -> Result<()> {
             let worker = OpenOptions::new().create(true).append(true).open(dir.join("worker.lock"))?;
             FileExt::try_lock_exclusive(&worker).context("batch is still running; retry after it finishes")?;
             let config = load(&dir.join("config.json"))?;
+            let mut unfinished = 0;
             for item in list(&config, "workspaces")? {
                 let transfer = dir.join(valid_id(string(item, "id")?)?);
                 let record = load(&transfer.join("state.json"))?;
-                ensure!(matches!(record["phase"].as_str(), Some("queued" | "checkpointing"))
-                    && record["error"].is_string()
+                if record["phase"] == "launched" { continue; }
+                unfinished += 1;
+                ensure!(matches!(record["phase"].as_str(), Some("queued" | "checkpointing" | "awaiting-review" | "review-declined"))
+                    && (record["error"].is_string() || record["phase"] == "awaiting-review")
                     && !transfer.join("close-requested.json").try_exists()?
                     && !transfer.join("close-confirmed.json").try_exists()?,
-                    "abandon requires every item to have failed before any source close request");
+                    "abandon requires every unfinished item to be pending or failed before any source close request");
             }
+            ensure!(unfinished > 0, "batch is already complete");
             save(&dir.join("abandoned.json"), &json!({"batch_id": batch_id}))?;
             println!("Abandoned batch {batch_id}");
         }
-        "retry" | "status" => {
+        "retry" | "status" | "review" => {
             let name = match args[1..].iter().find(|a| a.as_str() != "--json") {
                 Some(x) => x.clone(),
                 None => load(&state.join("latest.json"))?
@@ -1695,6 +1816,9 @@ fn main_command() -> Result<()> {
             let dir = batches.join(valid_id(&name)?);
             let c = load(&dir.join("config.json"))?;
             let abandoned = dir.join("abandoned.json").try_exists()?;
+            if cmd == "review" {
+                return review::run(&dir);
+            }
             if cmd == "retry" {
                 ensure!(!abandoned, "batch has been abandoned");
                 spawn(&dir)?;
@@ -1737,13 +1861,17 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
+#[cfg(test)]
+#[path = "src/boundary_tests.rs"]
+mod boundary_tests;
+
 fn main() {
     if let Err(e) = main_command() {
         if e.downcast_ref::<Cancelled>().is_some() {
             eprintln!("{e}");
             return;
         }
-        eprintln!("{e:#}");
+        eprintln!("{}", clean(&format!("{e:#}")));
         std::process::exit(1);
     }
 }

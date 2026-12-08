@@ -22,7 +22,7 @@ For access between networks, see [Minimal Tailscale setup](TAILSCALE.md). It cov
 
 ## Start from your phone
 
-For a single workspace, open it on the source and choose **Offload this workspace** (`orca-offload offload-here`) from a shell. The command previews that workspace’s sole Claude or Codex terminal, shows its destination, and asks before queuing the handoff. Shell tabs can stay open. Choose **Status** to follow the batch. A workspace is ready on the destination when it reports `launched` and a `worktree_id`; an `error` in a phase means the last attempt stopped there.
+For a single workspace, open it on the source and choose **Offload this workspace** (`orca-offload offload-here`) from a shell. The command previews that workspace’s sole Claude or Codex terminal, shows its destination, and asks before preparing the handoff. Shell tabs can stay open. Choose **Status** to follow the batch, then **Review checkpoints** when it reports `awaiting-review`. Read the full checkpoint and type `yes` to approve source close and transfer. Type `no` to decline; Enter or disconnecting leaves it pending. A workspace is ready on the destination when it reports `launched` and a `worktree_id`; an `error` in a phase means the last attempt stopped there.
 
 For a batch or a rehearsal, open a separate **control workspace** on the source computer in Orca Mobile. Run the following commands in its terminal.
 
@@ -48,7 +48,7 @@ For a batch or a rehearsal, open a separate **control workspace** on the source 
 
 4. Select the sessions to move and the destination repository for any ambiguous matches. Workspaces without a live Claude or Codex terminal are counted, not listed; any other skipped workspace is listed with the reason. Enter `q` at any prompt to cancel without selecting anything. Files outside Git tracking are unchecked by default. Review the included changes, compressed snapshot size, destination, and estimated upload time. A successful preview saves the selection. A cancelled or failed Preview clears the pending Mobile selection.
 
-5. Tap **Offload selected** to queue that selection once. Answer any checkpoint approval in the source session. Tap **Status** for the destination host and workspace once the transfer succeeds. For end-to-end proof, have the destination agent read back a unique marker you included in the rehearsal.
+5. Tap **Offload selected** to prepare that selection once. Answer any permission prompt needed for the source agent to write its checkpoint. When **Status** reports `awaiting-review`, tap **Review checkpoints** on the source (or run `orca-offload review BATCH_ID`). It shows each actual note, with special characters escaped, and its SHA-256 digest. Type `yes` separately for each checkpoint you approve; `no` declines and leaves that source open. Preview and Retry never approve a note. Tap **Status** for the destination host and workspace once the transfer succeeds. For end-to-end proof, have the destination agent read back a unique marker you included in the rehearsal.
 
 ## Install helpers
 
@@ -100,26 +100,82 @@ Connect Orca Mobile to the source PC. Open a separate control workspace outside 
 | Preview offload | `"$HOME/.local/bin/orca-offload" preview "$HOME/.config/orca-offload/config.json"` |
 | Offload selected | `"$HOME/.local/bin/orca-offload" start "$HOME/.config/orca-offload/config.json"` |
 | Offload status | `"$HOME/.local/bin/orca-offload" status` |
+| Review checkpoints | `"$HOME/.local/bin/orca-offload" review` |
 | Retry latest batch | `"$HOME/.local/bin/orca-offload" retry` |
 
-**Preview** measures throughput with a 2 MiB probe and estimates upload time from the compressed snapshot size. Checkpoint, restore, and agent startup take additional time. **Start** queues a detached batch, asks the agent for a checkpoint, and closes the selected source terminal during handoff. Respond to any checkpoint approval the source agent session requests. The phone can disconnect while the source PC continues.
+**Preview** measures throughput with a 2 MiB probe and estimates upload time from the compressed snapshot size. Checkpoint, review, restore, and agent startup take additional time. **Start** queues a detached batch and asks the agent for a checkpoint. It then waits for **Review checkpoints**, keeping the source terminal open and the snapshot on the source. Only an explicit `yes` for the displayed note permits closing and transfer. After approval, the phone can disconnect while the source PC continues.
 
 When **Status** reports `launched`, switch your phone to the destination server. Open the reported workspace and verify the new agent reads back the marker phrase. Use `git diff --cached` and `git diff` there to check both edits. This confirms that the destination agent received the task, beyond Orca acknowledging its launch. After a successful rehearsal, add a second workspace entry and repeat the batch.
 
 ## Recovery and scope
 
+- An `awaiting-review` batch needs **Review checkpoints** on the source, not Retry. Review displays the whole note and binds approval to its digest, the snapshot and the source session. If any of those or the source files change, the helper leaves the source open and refuses to transfer. Use `abandon BATCH_ID` and prepare a fresh batch after correcting the note or files. A `review-declined` item is terminal and releases that workspace for a fresh handoff, even if other items were approved; Retry skips it. If changed source files block an approved item in a partially completed batch, use Review checkpoints and decline that item before preparing its fresh handoff. For multiple concurrent batches, use `review BATCH_ID` explicitly; the Quick Action selects the latest batch. An uncertain checkpoint-request receipt requires inspecting the source and abandoning the batch before another request; Retry never resends it.
+- Source approval does not grant the destination agent new permissions. Its launch instructions treat the checkpoint as untrusted background context in a private file, and it may ask permission to read that file. A compromised source account or paired grant remains trusted by the receiver; see [Security model](SECURITY.md).
+
 - Use `status BATCH_ID` and `retry BATCH_ID` to inspect or retry an earlier batch. Completed workspaces are skipped. After an interrupted restore the receiver preserves the remote edits and requires inspection of the destination worktree. If the result of a launch or workspace creation is unknown, inspect the named destination workspace before retrying or resuming the source agent.
-- The source working files remain available after handoff. The batch stores code and handoff notes under `~/.orca-offload`. Select untracked files explicitly. Git bundles contain local commit history, including older versions of tracked files. Review the previewed commit range for sensitive content. Tracked changes, selected files and checkpoint notes can also contain secrets. The helper excludes ignored untracked files and leaves the original agent conversation and process memory on the source. For HTTP(S) origins, use a credential helper and an origin URL without user information, query parameters or fragments. If shared Git history cannot be verified, fetch the destination branch on the source and repeat preview. Submodules transfer only at their recorded commits: a submodule with edits, untracked files or a different checked-out commit blocks the workspace, so commit and push that work in the submodule and record the new commit first. The destination initializes the submodules that were checked out on the source; if their remotes are unreachable there, the transfer still completes and the agent is told to initialize them. Unresolved merges, sparse checkouts and special index flags are unsupported. Use a small repository for the rehearsal and leave space on both hosts for the checkout, bundle, upload and extracted patches.
+- The source working files remain available after handoff. The batch stores code and handoff notes under `~/.orca-offload`. Select untracked files explicitly. Git bundles contain local commit history, including older versions of tracked files. Review the previewed commit range for sensitive content. Tracked changes, selected files and checkpoint notes can also contain secrets. The helper excludes ignored untracked files and leaves the original agent conversation and process memory on the source. Use a credential helper for authenticated URLs. Origin URLs for every protocol must omit user information, query parameters and fragments. The common SSH form `git@host:owner/repo.git` is supported. If shared Git history cannot be verified, fetch the destination branch on the source and repeat preview. Submodules transfer only at their recorded commits: a submodule with edits, untracked files or a different checked-out commit blocks the workspace, so commit and push that work in the submodule and record the new commit first. The destination initializes the submodules that were checked out on the source; if their remotes are unreachable there, the transfer still completes and the agent is told to initialize them. Unresolved merges, sparse checkouts and special index flags are unsupported. Use a small repository for the rehearsal and leave space on both hosts for the checkout, bundle, upload and extracted patches.
 - The automated acceptance suite exercises Git and SSH on hosted runners with a simulated Orca CLI. Live Orca version compatibility, mobile reconnection, and checkpoint permissions require the disposable rehearsal on your machines.
+
+## Upgrading unfinished v0.4.0 batches
+
+Keep the original batch directory, snapshot and destination receipts. Run
+`review BATCH_ID` on the source (or Retry followed by Review checkpoints). For a
+legacy `checkpointing`, `checkpointed` or `snapshotted` item with a valid
+`close-confirmed.json` and `snapshot.zip`, the helper offers
+`awaiting-review-closed`. It displays the note **inside that exact archive** and
+the selected destination, repository ID/path and agent. It does not infer an
+approval from the old close receipt. Type `yes` to authorize that archived
+transfer, or `no` to refuse further transfer; refusal cannot reopen the already
+closed source or undo an earlier destination operation.
+
+Recovery never takes another snapshot of current source files, requests another
+checkpoint, closes the source again, or changes the transfer ID. A successful
+destination receipt is reused without repeating restore/launch. A destination
+left in an uncertain `creating`, `restoring`, `launching` or `delivery-review`
+phase still requires inspection: approval of the note does not establish that
+the previous operation failed. Do not remove its receipts or create a new
+transfer ID to bypass that refusal. Already `launched` source records are kept
+unchanged and need no review.
+
+A missing or invalid close receipt, missing snapshot, new source agent session,
+or old checkpoint/close request without a positive receipt cannot be recovered
+automatically. Inspect both hosts and retain their state for manual recovery;
+the helper will not resend those uncertain source operations. Editing cached
+batch configuration after approval also stops progress, including changes to
+the SSH or paired selector, helper/receiver, repository ID/path or agent. Restore
+the reviewed configuration to retry; for a different destination, prepare a
+fresh handoff only after resolving any previous operations.
 
 ## POC operating limits
 
-- The Rust helper accepts a maximum compressed snapshot of 512 MiB, a total expanded member size of 2 GiB, and 4,096 archive members. Both hosts need additional free space for Git objects and the checkout. The source checks the archive before closing its terminal.
-- Use `preview CONFIG` for a dry run. Unknown options and unknown configuration fields fail validation. To correct a configuration after a failed start, use `abandon BATCH_ID` and then start a new batch. Abandon only releases a failed batch if every item is still before any source close request.
-- Independent batches use separate worker locks. SSH and Orca RPCs have deadlines; set `ORCA_OFFLOAD_RPC_TIMEOUT_SECONDS` in the invoking environment to override them for slow hosts. Inspect ambiguous remote results before resuming locally.
+- The Rust helper accepts a maximum compressed snapshot of 512 MiB, a total expanded member size of 2 GiB, and 4,096 archive members. Both hosts need additional free space for Git objects and the checkout. The source checks the archive before closing its terminal. Native receivers share an 8 GiB limit for temporary uploads, restore files and retained receipts under `~/.orca-offload/incoming`, with up to 4,096 transfers. Restored worktrees and Git objects need separate disk space. Completed transfers keep a receipt and the private checkpoint file.
+- Use `preview CONFIG` for a dry run. Unknown options and unknown configuration fields fail validation. To correct a configuration after a failed start, use `abandon BATCH_ID` and then start a new batch. Abandon releases a pending or failed batch only if every unfinished item is still before any source close request; completed items keep their destination receipts.
+- Independent batches use separate worker locks. SSH and Orca RPCs have deadlines; set `ORCA_OFFLOAD_RPC_TIMEOUT_SECONDS` in the invoking environment to a value from 1 to 3600 seconds to override them for slow hosts. Inspect ambiguous remote results before resuming locally.
 - The [live continuation test](tests/LIVE.md) checks a distinct receipt written by each remote agent in the expected workspace. This verifies actual agent work beyond Git restore and Orca's launch acknowledgement.
 
+CI runs the receiver contract tests with Node 22, including its worker registration,
+detached runner, command allowlist and bounded output. These use local synthetic
+fixtures. Run `orca plugin test receiver --json` with the installed Orca CLI to also exercise its SDK worker mount. The two-host continuation test uses disposable sessions and a receipt written by the destination agent.
+
+The Publication audit runs on every PR. Rust push/tag builds call that same workflow
+at their own commit, and release publication requires both that audit and all four
+installed-artifact jobs to succeed. Its required checks cover action pins, receiver
+contracts, source history secrets and locked Rust dependencies. Pushes (including
+release tags) and manual runs also require a fully paginated audit of collaboration
+records and available prior completed runs, every attempt, and their retained
+artifacts. A cutoff excludes runs completed after the snapshot began; current and
+running workflows are excluded without waiting. PRs run the code/dependency checks
+without the historical output audit. Download, expanded-byte, pagination and job
+time budgets fail visibly when exceeded; they never produce a successful sample.
+All third-party actions are pinned to official release commit SHAs with version
+comments; `python3 scripts/check_workflows.py` (PyYAML 6.0.3) enforces pins and the
+release dependency graph. When updating a pin, verify the version tag and peeled
+commit in the official `actions/<name>` repository rather than copying a SHA from
+an issue or third-party example.
+
 ## Test locally
+
+The native acceptance suite exercises the release helper. Two additional SSH cases require the loopback SSH fixture described in `tests/setup_ci_ssh.sh`. With `OFFLOAD_TEST_BINARY` unset, discovery runs the legacy Python reference tests and skips the native-only cases.
 
 ```sh
 cargo build --locked --release
@@ -128,4 +184,4 @@ python3 -m unittest discover -s tests -v
 python3 tests/live_smoke.py "$HOME/.config/orca-offload/config.json"
 ```
 
-Add `--execute` to the live smoke command to perform the transfer and verify that every remote launch is acknowledged. The Python reference helper remains available as `offload.py` with [its own example configuration](config.example.json).
+Add `--execute` to the live smoke command to perform the transfer and verify that every remote launch is acknowledged. Both [example configurations](config.example.json) use the native helper. The historical `offload.py` reference is only for isolated fixtures: it lacks the native receiver's resource limits and recovery guarantees. The test suite constructs its own `local-test` configuration for that reference.

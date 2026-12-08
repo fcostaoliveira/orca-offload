@@ -1,4 +1,5 @@
 import hashlib
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,16 @@ from zipfile import ZipFile
 
 SCRIPT = Path(__file__).resolve().parents[1] / "offload.py"
 FAKE_ORCA = Path(__file__).with_name("fake_orca.py")
+
+
+def setUpModule():
+    if not os.environ.get("OFFLOAD_TEST_BINARY"):
+        print(
+            "Running the legacy Python suite. To enable the native helper tests, run "
+            "cargo build --locked --release && OFFLOAD_TEST_BINARY=$PWD/target/release/orca-offload "
+            "python3 -m unittest discover -s tests",
+            file=sys.stderr,
+        )
 
 
 class OffloadTests(unittest.TestCase):
@@ -38,6 +49,8 @@ class OffloadTests(unittest.TestCase):
             executable.chmod(0o700)
         self.server = self.root / "server entry.py"
         binary = os.environ.get("OFFLOAD_TEST_BINARY")
+        if binary:
+            (self.root / "native-helper").touch()
         self.program = [str(Path(binary).resolve())] if binary else [sys.executable, str(SCRIPT)]
         self.server.write_text(
             "#!/usr/bin/env python3\nimport os, runpy, sys\n"
@@ -113,6 +126,22 @@ class OffloadTests(unittest.TestCase):
                        for path in batch.glob("*/state.json")}
             if condition(records.values()):
                 return records
+            # Existing synthetic transfer tests explicitly approve their harmless
+            # fixture checkpoints. Boundary tests turn this adapter off so they
+            # can exercise missing approval, refusal and changed content.
+            if os.environ.get("OFFLOAD_TEST_BINARY") and getattr(self, "approve_fixture_checkpoints", True):
+                pending = [row for transfer, row in records.items()
+                           if row["phase"] == "awaiting-review" and not row.get("error")
+                           and not (batch / transfer / "review-approved.json").exists()]
+                if pending:
+                    with (batch / "worker.lock").open("a") as lock:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            time.sleep(0.05)
+                            continue
+                    result = self.cli("review", batch.name, payload=b"yes\n" * len(pending))
+                    self.assertIn(b"Approved checkpoints queued", result.stdout)
             time.sleep(0.05)
         self.fail(f"Batch timed out: {records}\n{(batch / 'worker.log').read_text()}")
 

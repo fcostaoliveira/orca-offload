@@ -35,6 +35,9 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin no
 AllowTcpForwarding no
+AllowAgentForwarding no
+PermitTTY no
+X11Forwarding no
 PidFile $fixture_dir/sshd.pid
 UsePAM yes
 EOF

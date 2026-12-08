@@ -3,6 +3,19 @@ on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
+  audit:
+    # Local reusable workflows run at the caller's exact commit, including tags.
+    # PRs get the same required checks from publication.yml directly.
+    if: github.event_name != 'pull_request'
+    # Reusable jobs cannot request permissions absent from their caller. These
+    # read scopes serve the required completed-history snapshot on pushes/tags.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      issues: read
+    uses: ./.github/workflows/publication.yml
+
   native:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -11,10 +24,10 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
       - name: Check Rust formatting
@@ -23,7 +36,7 @@ jobs:
       - name: Prepare formatter correction
         if: failure() && steps.formatting.outcome == 'failure' && matrix.os == 'ubuntu-24.04'
         run: cargo fmt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure() && steps.formatting.outcome == 'failure' && matrix.os == 'ubuntu-24.04'
         with:
           name: formatted-source
@@ -33,6 +46,10 @@ jobs:
           ORCA_OFFLOAD_BUILD_REVISION: ${{ github.sha }}
           ORCA_OFFLOAD_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
       - run: cargo test --locked
+      - name: Test receiver and native command contract
+        env:
+          OFFLOAD_TEST_BINARY: ${{ github.workspace }}/target/release/orca-offload
+        run: node --experimental-strip-types --test receiver/worker.test.ts receiver/contract.test.mjs receiver/bridge.test.mjs receiver/admission.test.mjs
       - name: Run CLI acceptance suite
         env:
           OFFLOAD_TEST_BINARY: ${{ github.workspace }}/target/release/orca-offload
@@ -61,7 +78,7 @@ jobs:
           }
           Path("manifest.json").write_text(json.dumps(manifest) + "\n")
           PYTHON
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: orca-offload-${{ runner.os }}-${{ runner.arch }}
           path: |
@@ -78,14 +95,14 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
       - name: Download the binary built by this run
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: orca-offload-${{ runner.os }}-${{ runner.arch }}
           path: ${{ runner.temp }}/orca-package
@@ -116,16 +133,17 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: installed
+    needs: [installed, audit]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: orca-offload-*
           path: artifacts

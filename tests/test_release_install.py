@@ -104,6 +104,17 @@ class ReleaseInstall(unittest.TestCase):
         self.assertIn("non-regular", self.run_install(success=False).stderr)
         self.assertFalse((self.home / ".local/bin/orca-offload").exists())
 
+    def test_two_distinct_fingerprints_on_one_line_stop_install(self):
+        orca = self.bin / "fake-orca"
+        orca.write_text("#!/bin/sh\necho 'ap1-fixtureA and ap1-fixtureB'\nexit 3\n")
+        orca.chmod(0o755)
+        result = subprocess.run(["sh", str(self.assets / "install.sh")],
+                                env=dict(self.env, ORCA_CLI_COMMAND=str(orca)),
+                                capture_output=True, text=True, timeout=15, start_new_session=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not load the receiver", result.stderr)
+        self.assertNotIn("ap1-fixture", result.stdout + result.stderr)
+
     def test_setup_never_approves_receiver_without_person(self):
         orca = self.bin / "fake-orca"
         orca.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/orca-calls"\n'
@@ -116,3 +127,19 @@ class ReleaseInstall(unittest.TestCase):
         self.assertIn("receiver is not enabled", result.stdout)
         self.assertNotIn("--approve", (self.home / "orca-calls").read_text())
         self.assert_installed()
+
+    def test_extra_and_duplicate_regular_members_are_rejected(self):
+        archive = self.assets / "orca-offload-Linux-X64.tar.gz"
+        original = archive.read_bytes()
+        for name in ("unexpected-fixture.txt", "LICENSE"):
+            with self.subTest(name=name):
+                with tarfile.open(fileobj=io.BytesIO(original), mode="r:gz") as source:
+                    with tarfile.open(archive, "w:gz") as target:
+                        for member in source:
+                            target.addfile(member, source.extractfile(member))
+                        extra = tarfile.TarInfo(name)
+                        extra.size = 7
+                        target.addfile(extra, io.BytesIO(b"fixture"))
+                (self.assets / "SHA256SUMS").write_text(hashlib.sha256(archive.read_bytes()).hexdigest()+"  "+archive.name+"\n")
+                self.assertIn("Unexpected release archive contents", self.run_install(success=False).stderr)
+                self.assertFalse((self.home / ".local/bin/orca-offload").exists())

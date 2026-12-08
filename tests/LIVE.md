@@ -28,6 +28,12 @@ Use two disposable local Git worktrees with one Codex terminal each, a working S
    python3 tests/live_smoke.py "$OFFLOAD_CONFIG" --proof-plan "$PROOF_PLAN" --execute
    ```
 
-   For a phone-triggered rehearsal use the second invocation as an Orca Mobile Quick Command on the PC with all paths written out. Exported variables in a different terminal may not carry over. The detached offload worker continues if the phone disconnects; keep the control terminal running for the verifier.
+   In another source terminal or Mobile Quick Action, open **Status**, then
+   **Review checkpoints** when the batch reaches `awaiting-review`. Review each
+   exact note and type `yes` only for checkpoints you approve. The verifier does
+   not approve for you; without approval the source remains open and nothing is
+   transferred. Complete review within the verifier's timeout.
+
+   For a phone-triggered rehearsal use the second invocation as an Orca Mobile Quick Command on the PC with all paths written out. Exported variables in a different terminal may not carry over. After checkpoint approval, the detached offload worker continues if the phone disconnects; keep the control terminal running for the verifier.
 
 The verifier requires every reported source to map to a distinct remote worktree. It checks a fresh, regular-file receipt over SSH at each returned path, matches the nonce, and checks that each source still lacks a receipt. A swapped nonce, failed launch, wrong file type or missing receipt fails verification. Run without a proof plan to check launch acknowledgements only. A successful live run verifies the tested host pair and sessions; independently open the destination from the phone to confirm mobile reconnection.

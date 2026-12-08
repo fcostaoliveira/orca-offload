@@ -75,15 +75,16 @@ class Mobile(unittest.TestCase):
     def test_actions_and_idempotent_install(self):
         self.serve()
         actions = json.loads(self.cli("mobile-actions", "--json").stdout)
-        self.assertEqual([a["label"] for a in actions], ["Preview", "Offload selected", "Status", "Offload this workspace"])
+        self.assertEqual([a["label"] for a in actions], ["Preview", "Offload selected", "Status", "Review checkpoints", "Offload this workspace"])
         self.assertEqual([a["command"] for a in actions], [
-            f'"$HOME/.local/bin/orca-offload" {sub}' for sub in ("setup", "start-selected", "status", "offload-here")
+            f"'{self.home}/.local/bin/orca-offload' _quick '{self.home}/.orca-offload/executables.json' {sub}"
+            for sub in ("setup", "start-selected", "status", "review", "offload-here")
         ])
         self.assertTrue(all(a["appendEnter"] for a in actions))
         self.cli("mobile-actions", "--install")
         self.assertEqual(self.commands[1:], actions)
         self.cli("mobile-actions", "--install")
-        self.assertEqual(len(self.requests), 6)
+        self.assertEqual(len(self.requests), 7)
         self.assertEqual(self.commands[0]["id"], "keep-user-command")
 
     def test_partial_install_retries_missing_actions(self):
@@ -93,7 +94,7 @@ class Mobile(unittest.TestCase):
         self.assertEqual(len(self.commands), 2)
         self.refuse = None
         self.cli("mobile-actions", "--install")
-        self.assertEqual(len(self.commands), 5)
+        self.assertEqual(len(self.commands), 6)
 
     def test_wrong_response_id_and_insecure_metadata(self):
         self.serve()

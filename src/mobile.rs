@@ -13,11 +13,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn actions() -> Vec<Value> {
-    [
+fn actions() -> Result<Vec<Value>> {
+    let profile = crate::executables::profile_path()?;
+    let helper =
+        PathBuf::from(env::var_os("HOME").context("missing HOME")?).join(".local/bin/orca-offload");
+    let prefix = format!(
+        "{} _quick {}",
+        crate::executables::quote(crate::path(&helper)?),
+        crate::executables::quote(crate::path(&profile)?)
+    );
+    Ok([
         ("preview", "Preview", "setup"),
         ("start", "Offload selected", "start-selected"),
         ("status", "Status", "status"),
+        ("review", "Review checkpoints", "review"),
         ("here", "Offload this workspace", "offload-here"),
     ]
     .iter()
@@ -25,10 +34,10 @@ fn actions() -> Vec<Value> {
         json!({
             "id": format!("orca-offload-{id}"), "label":label, "scope":{"type":"global"},
             "action":"terminal-command", "appendEnter":true,
-            "command":format!(r#""$HOME/.local/bin/orca-offload" {cmd}"#),
+            "command":format!("{prefix} {cmd}"),
         })
     })
-    .collect()
+    .collect())
 }
 
 fn metadata_path() -> Result<PathBuf> {
@@ -224,22 +233,30 @@ fn reconcile(
 }
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
-    let actions = actions();
+    let actions = actions()?;
     match args {
         [] => {
             println!("On the source machine, run orca-offload mobile-actions --install to add the Offload Quick Commands.");
             println!("For manual setup in Orca Mobile, open your source control workspace → Quick Commands → Add → Terminal Command. Enable Run in new terminal.");
+            println!("First run mobile-actions --prepare in a trusted terminal to pin executable paths. Use --refresh-executables there after moving a tool or installing a new agent.");
             for a in actions {
                 println!("{}\n{}", string(&a, "label")?, string(&a, "command")?);
             }
         }
         [flag] if flag == "--json" => println!("{}", serde_json::to_string_pretty(&actions)?),
         [flag] if flag == "--install" => {
+            crate::executables::prepare(false)?;
             install(&actions)
                 .context("To add the commands manually, run orca-offload mobile-actions")?;
-            println!("Installed Offload this workspace, Preview, Offload selected and Status. Open Quick Commands on the source host.");
+            println!("Installed Offload this workspace, Preview, Offload selected, Review checkpoints and Status. Open Quick Commands on the source host.");
         }
-        _ => bail!("usage: orca-offload mobile-actions [--install|--json]"),
+        [flag] if flag == "--prepare" || flag == "--refresh-executables" => {
+            let p = crate::executables::prepare(flag == "--refresh-executables")?;
+            println!("Pinned Quick Command executables in {}", p.display());
+        }
+        _ => bail!(
+            "usage: orca-offload mobile-actions [--install|--json|--prepare|--refresh-executables]"
+        ),
     }
     Ok(())
 }
@@ -326,7 +343,7 @@ mod tests {
 
     #[test]
     fn resumes_after_partial_install_without_resending_saved_actions() {
-        let desired = actions();
+        let desired = actions().unwrap();
         let mut saved = vec![json!({"id":"unrelated"})];
         let partial = reconcile(&desired, saved.clone(), |a| {
             ensure!(a != &desired[1], "simulated refusal");
@@ -349,6 +366,6 @@ mod tests {
 
     #[test]
     fn requires_positive_acknowledgement_of_each_command() {
-        assert!(reconcile(&actions(), vec![], |_| Ok(vec![])).is_err());
+        assert!(reconcile(&actions().unwrap(), vec![], |_| Ok(vec![])).is_err());
     }
 }

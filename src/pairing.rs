@@ -28,6 +28,20 @@ pub fn validate(c: &Value) -> Result<()> {
     Ok(())
 }
 
+// Match locally against Orca's registry before persisting a hand-written selector
+// or passing it as a CLI argument. Pairing codes do not belong in configs or argv.
+pub(super) fn validate_saved_host(c: &Value) -> Result<()> {
+    validate(c)?;
+    let hosts = orca(&["host", "list"])?;
+    ensure!(
+        list(&hosts, "hosts")?
+            .iter()
+            .any(|h| h["kind"] == "environment" && h["id"] == c["orca_environment"]),
+        "choose a saved Orca environment ID from `orca host list --json`"
+    );
+    Ok(())
+}
+
 fn rpc(c: &Value, mut request: Value) -> Result<Value> {
     validate(c)?;
     request["protocol"] = json!(1);
@@ -48,7 +62,7 @@ fn rpc(c: &Value, mut request: Value) -> Result<Value> {
 }
 
 pub fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> {
-    validate(c)?;
+    validate_saved_host(c)?;
     let job = id();
     let mut upload = None;
     if let Some(mut file) = input {
@@ -117,7 +131,10 @@ pub fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> 
             // Losing cleanup acknowledgement must not turn a successful receive
             // into a failed handoff. The durable receiver receipt remains.
             if let Err(error) = rpc(c, json!({"op":"release","id":job})) {
-                eprintln!("Paired job {job} succeeded; upload cleanup needs attention: {error}");
+                eprintln!(
+                    "Paired job {job} succeeded; upload cleanup needs attention: {}",
+                    clean(&error.to_string())
+                );
             }
             return Ok(stdout);
         }
@@ -154,7 +171,7 @@ pub fn saved() -> Result<Option<Value>> {
         return Ok(None);
     }
     let c = load(&p)?;
-    validate(&c)?;
+    validate_saved_host(&c)?;
     Ok(Some(c))
 }
 

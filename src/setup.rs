@@ -21,11 +21,17 @@ pub fn revision() -> String {
         include_str!("../main.rs"),
         include_str!("setup.rs"),
         include_str!("hosts.rs"),
+        include_str!("incoming.rs"),
         include_str!("doctor.rs"),
         include_str!("picker.rs"),
         include_str!("rehearsal.rs"),
+        include_str!("review.rs"),
+        include_str!("submodules.rs"),
+        include_str!("transport.rs"),
+        include_str!("rpc.rs"),
         include_str!("mobile.rs"),
         include_str!("pairing.rs"),
+        include_str!("executables.rs"),
         include_str!("../receiver/bridge.mjs"),
         include_str!("../receiver/runner.mjs"),
         include_str!("../receiver/worker.ts"),
@@ -38,7 +44,7 @@ pub fn revision() -> String {
 }
 
 pub fn install(args: &[String]) -> Result<()> {
-    let mut command = Command::new("python3");
+    let mut command = executables::command("python3");
     command
         .arg("-c")
         .arg(include_str!("../scripts/install_helpers.py"))
@@ -84,7 +90,12 @@ fn checked_home(host: &str) -> Result<String> {
     if report["ready"] != true {
         for check in list(&report, "checks")? {
             if let Some(next) = check["next_step"].as_str().filter(|s| !s.is_empty()) {
-                println!("{}: {}. {}", check["check"], check["detail"], next);
+                println!(
+                    "{}: {}. {}",
+                    clean(string(check, "check")?),
+                    clean(string(check, "detail")?),
+                    clean(next)
+                );
             }
         }
         bail!("Connection check incomplete. Resolve the reported prerequisites and retry Preview.");
@@ -129,7 +140,7 @@ pub fn offload_here() -> Result<()> {
     use std::io::Write;
     let selected = guided_preview(picker::Selection::CurrentWorkspace)?;
     print!(
-        "Queue this handoff? The selected agent will checkpoint and close on the source. [y/N] "
+        "Prepare this handoff? The agent will checkpoint, then wait for Review checkpoints before closing or transferring. [y/N] "
     );
     io::stdout().flush()?;
     let mut answer = String::new();

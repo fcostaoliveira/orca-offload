@@ -229,12 +229,16 @@ fn select_others(control: &Path, repos: &[Value]) -> Result<Vec<Candidate>> {
                     c.item["terminal"]
                 );
                 for repo in &c.repos {
-                    println!("   Destination {} ({})", repo["path"], repo["id"]);
+                    println!(
+                        "   Destination {:?} ({:?})",
+                        string(repo, "path")?,
+                        string(repo, "id")?
+                    );
                 }
                 candidates.push(c);
             }
             Err(e) if e.downcast_ref::<NoAgentTerminal>().is_some() => without_agent += 1,
-            Err(e) => eprintln!("Skipping {source:?}: {e}"),
+            Err(e) => eprintln!("Skipping {source:?}: {}", clean(&e.to_string())),
         }
     }
     if without_agent > 0 {
@@ -287,7 +291,12 @@ pub(super) fn select_config(config: &mut Value, selection: Selection<'_>) -> Res
         } else {
             println!("Matching repositories for {}", item["source"]);
             for (j, repo) in c.repos.iter().enumerate() {
-                println!("  {}. {} ({})", j + 1, repo["path"], repo["id"]);
+                println!(
+                    "  {}. {:?} ({:?})",
+                    j + 1,
+                    string(repo, "path")?,
+                    string(repo, "id")?
+                );
             }
             choose(
                 "Select one destination repository, or q to cancel:",
@@ -329,7 +338,7 @@ pub(super) fn select_config(config: &mut Value, selection: Selection<'_>) -> Res
         let missing = parent.strip_prefix(existing)?;
         ensure!(!missing.components().any(|c| matches!(c, Component::ParentDir)), "create the output parent directory or use a config path without unresolved '..' components");
         let physical_parent = existing.canonicalize()?.join(missing);
-        for item in list(&config, "workspaces")? {
+        for item in list(config, "workspaces")? {
             ensure!(
                 !physical_parent.starts_with(string(item, "source")?),
                 "save the configuration outside selected worktrees"

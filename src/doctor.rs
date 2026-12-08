@@ -40,23 +40,10 @@ pub(crate) fn valid_target(target: &str) -> bool {
 }
 
 fn remote_command(target: &str, probe: &str) -> Command {
-    let mut cmd = Command::new("ssh");
+    let mut cmd = crate::transport::ssh();
     cmd.env("LC_ALL", "C").args([
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "-o",
-        "UpdateHostKeys=no",
-        "-o",
-        "ControlPath=none",
         "-o",
         "LogLevel=DEBUG1",
-        "-o",
-        "ForwardAgent=no",
-        "-o",
-        "ClearAllForwardings=yes",
         "-o",
         "ConnectTimeout=5",
         "--",
@@ -230,7 +217,7 @@ fn runtime_check(
         Ok(r) if r.status.code() == Some(127) => result(
             name,
             "command_missing",
-            "The required executable was not found in the account's PATH.",
+            "The required executable was not found at its configured path or in the account's PATH.",
             next,
         ),
         Err(error)
@@ -274,7 +261,7 @@ fn runtime_check(
 
 pub fn local_checks() -> Vec<Value> {
     let mut checks = Vec::new();
-    let mut git = Command::new("git");
+    let mut git = crate::executables::command("git");
     checks.push(runtime_check(
         "source_git",
         git.arg("--version"),
@@ -282,7 +269,7 @@ pub fn local_checks() -> Vec<Value> {
         "Source Git is at least 2.31.",
         "Install Git 2.31 or later on the source and check git --version.",
     ));
-    let mut orca = Command::new(std::env::var_os("ORCA_BIN").unwrap_or_else(|| "orca".into()));
+    let mut orca = crate::executables::command("orca");
     checks.push(runtime_check(
         "source_orca",
         orca.args(["status", "--json"]),
@@ -313,7 +300,7 @@ pub fn agent_report(agent: &str) -> Result<Value> {
         &["login", "status"]
     };
     let mut check = runtime_check(
-        &format!("destination_{agent}"), Command::new(agent).args(args), |_| true,
+        &format!("destination_{agent}"), crate::executables::command(agent).args(args), |_| true,
         &format!("Destination {agent} reports an authenticated login."),
         &format!("Install {agent} and sign in under the destination Orca account; verify `{agent} {}` there.", args.join(" ")),
     );
@@ -401,12 +388,12 @@ pub fn cli(args: &[String]) -> Result<()> {
         for check in checks {
             println!(
                 "{} [{}] {}",
-                check["check"].as_str().unwrap_or(""),
-                check["status"].as_str().unwrap_or(""),
-                check["detail"].as_str().unwrap_or("")
+                crate::clean(check["check"].as_str().unwrap_or("")),
+                crate::clean(check["status"].as_str().unwrap_or("")),
+                crate::clean(check["detail"].as_str().unwrap_or(""))
             );
             if let Some(next) = check["next_step"].as_str().filter(|s| !s.is_empty()) {
-                println!("  {next}");
+                println!("  {}", crate::clean(next));
             }
         }
     }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Batch checkpoint and restore for an existing Orca Server."""
+"""Historical reference for isolated fixtures; use the native helper for handoffs."""
 import argparse
 import fcntl
 import hashlib
@@ -71,7 +71,10 @@ def remote(config, *args, data=None):
     command = ["python3", remote_script, *map(str, args)]
     if config.get("ssh_host") == "local-test":
         return run(*command, data=data)
-    return run("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+    return run("ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+               "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ClearAllForwardings=yes",
+               "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "UpdateHostKeys=no",
+               "-o", "PermitLocalCommand=no", "-o", "ConnectTimeout=10",
                "--", config["ssh_host"], shlex.join(command), data=data)
 
 

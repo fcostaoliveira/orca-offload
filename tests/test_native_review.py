@@ -91,6 +91,9 @@ class NativeReviewTests(unittest.TestCase):
                    str(self.repo), hashlib.sha256(payload).hexdigest()]
         self.command(*receive, payload=payload, success=False)
         state = self.server_home / ".orca-offload" / "incoming" / transfer / "state.json"
+        self.assertFalse(any(p.name in {"bundle", "staged.patch", "unstaged.patch", "verify", "budget.json"}
+                             or p.name.startswith(("restore-", "incoming-upload-"))
+                             for p in state.parent.iterdir()))
         target = Path(json.loads(state.read_text())["path"])
         sentinel = target / "story"
         sentinel.write_text("changed by developer after partial restore\n")

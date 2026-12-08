@@ -68,6 +68,12 @@ class PickerTests(unittest.TestCase):
         self.assertIn('Selected untracked: "selected file"', output)
         self.assertNotIn("ignored-secret", output)
 
+    def test_non_http_userinfo_is_rejected_without_printing_it(self):
+        self.git(self.source, "remote", "set-url", "origin", "ftp://fixture-user@example.invalid/repo")
+        r = self.pick("", success=False)
+        self.assertIn(b"remove embedded credentials", r.stderr)
+        self.assertNotIn(b"fixture-user", r.stderr)
+
     def test_unmatched_origin_explains_missing_prerequisite(self):
         self.git(self.repo, "remote", "set-url", "origin", "unmatched")
         r = self.pick("", success=False)
@@ -113,6 +119,18 @@ class PickerTests(unittest.TestCase):
         self.assertIn("7 is not listed", errors)
         item, = json.loads(self.output.read_text())["workspaces"]
         self.assertEqual(item["source"], str(self.source))
+
+    def test_remote_inventory_labels_escape_controls(self):
+        self.settings["repos"] = {"id:destination\x85label": str(self.repo)}
+        result = self.pick("q\n")
+        self.assertIn(b"destination\\u{85}label", result.stdout)
+        self.assertNotIn("\x85".encode(), result.stdout)
+
+    def test_remote_diagnostic_cannot_overwrite_the_terminal_line(self):
+        self.server.write_text("#!/bin/sh\nprintf 'first\\rsecond' >&2\nexit 1\n")
+        result = self.pick("", success=False)
+        self.assertIn(b"firstsecond", result.stderr)
+        self.assertNotIn(b"\r", result.stderr)
 
     def test_workspaces_without_agent_terminal_are_summarized(self):
         idle = []

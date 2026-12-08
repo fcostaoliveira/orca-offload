@@ -66,7 +66,8 @@ esac
         self.assertIn("worker", checks["ssh"]["detail"])
         args = (self.root / "ssh-args").read_text().splitlines()
         for opt in ("BatchMode=yes", "StrictHostKeyChecking=yes", "UpdateHostKeys=no",
-                    "ForwardAgent=no", "ClearAllForwardings=yes", "--"):
+                    "ForwardAgent=no", "ClearAllForwardings=yes", "ControlMaster=no",
+                    "ControlPath=none", "ForwardX11=no", "PermitLocalCommand=no", "-T", "--"):
             self.assertIn(opt, args)
         self.assertNotIn("destination_codex", checks)  # Agent is checked after workspace selection.
 

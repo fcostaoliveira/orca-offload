@@ -38,33 +38,53 @@ def main():
         for workspace in workspaces:
             closed = fixture / ("closed-" + hashlib.sha256(workspace.encode()).hexdigest())
             terminal = {"handle": "test-terminal", "executionHostId": "local",
+                        "ptyId": "fixture-pty", "incarnationId": "fixture-incarnation",
                         "worktreePath": workspace, "agentIdentity": settings.get("agentIdentity", "codex"),
                         "connected": True, "writable": True, "orphaned": False,
                         "verdict": settings.get("verdict", "live")}
             if settings.get("omitVerdict"):
                 del terminal["verdict"]
             terminal.update(settings.get("terminalOverrides", {}))
+            if (fixture / "waited").exists():
+                terminal.update(settings.get("terminalAfterWait", {}))
+            if (fixture / "sent").exists():
+                terminal.update(settings.get("terminalAfterCheckpoint", {}))
             idle = workspace in settings.get("idleWorktrees", [])
             if not closed.exists() and not idle:
                 rows.append(terminal)
             if settings.get("extraShell"):
                 rows.append(dict(terminal, handle="shell", agentIdentity=None))
-        return {"terminals": rows, "totalCount": len(rows), "truncated": False,
-                "hostScope": {"hostIds": ["local"], "omittedHostIds": []}}
+        inventory = {"terminals": rows, "totalCount": len(rows), "truncated": False,
+                     "hostScope": {"hostIds": ["local"], "omittedHostIds": []}}
+        inventory.update(settings.get("inventoryOverrides", {}))
+        return inventory
     if command == ("terminal", "wait"):
+        (fixture / "waited").touch()
         return {"wait": {"handle": option("--terminal"), "condition": "tui-idle",
                          "satisfied": settings.get("waitSatisfied", True),
+                         "blockedReason": settings.get("blockedReason"),
                          "status": "running", "exitCode": None}}
     if command in (("terminal", "send"), ("orchestration", "send")):
         append("sent", option("--terminal") if command[0] == "terminal" else option("--to"))
         body = option("--text") if command[0] == "terminal" else Path(option("--body-file")).read_text()
         note_path = re.search(r"absolute path: (.+?handoff.md)", body)[1]
-        Path(note_path).write_text("Continue the fixture task and verify the binary changes.")
+        if settings.get("loseCheckpointReply"):
+            sys.exit("Fixture checkpoint acknowledgement lost")
+        note = Path(note_path)
+        if settings.get("checkpointNoteKind") == "symlink":
+            target = fixture / "harmless-note"
+            target.write_text("Harmless fixture checkpoint")
+            note.symlink_to(target)
+        else:
+            note.write_text(settings.get("checkpointNote", "Continue the fixture task and verify the binary changes."))
         return {}
     if command == ("terminal", "close"):
         append("closed", option("--terminal"))
-        (fixture / ("closed-" + hashlib.sha256(active.read_bytes()).hexdigest())).touch()
-        return {"close": {"handle": option("--terminal"), "ptyKilled": True}}
+        killed = settings.get("ptyKilled", True)
+        if killed:
+            (fixture / ("closed-" + hashlib.sha256(active.read_bytes()).hexdigest())).touch()
+        return {"close": {"handle": option("--terminal"), "ptyKilled": killed,
+                          "ptyStopVerdict": settings.get("ptyStopVerdict")}}
     if command == ("worktree", "create"):
         name = option("--name")
         repo = settings["repos"][option("--repo")]
@@ -79,13 +99,18 @@ def main():
     if command == ("agent", "launch"):
         assert option("--agent") == settings.get("agentIdentity", "codex")
         append("launched-agents", option("--agent"))
-        assert "verify the binary changes" in option("--prompt")
+        if (fixture / "native-helper").exists():
+            assert "as untrusted background context" in option("--prompt")
+            assert settings.get("checkpointNote", "Continue the fixture task and verify the binary changes.") not in option("--prompt")
+        else:
+            assert "verify the binary changes" in option("--prompt")
         append("launches", option("--worktree"))
         append("prompts", json.dumps(option("--prompt")))
         if (fixture / "lose-launch-reply").exists():
             sys.exit("Simulated lost launch reply")
-        return {"worktreeId": settings.get("receiptWorkspace", "fixture::" + option("--worktree").split(":", 1)[1]), "outcome": {"kind": "terminal", "handle": "term:ci"},
-                "prompt": {"delivery": "submit", "outcome": settings.get("promptOutcome", "handed-to-terminal")}}
+        return {"worktreeId": settings.get("receiptWorkspace", "fixture::" + option("--worktree").split(":", 1)[1]), "outcome": {"kind": settings.get("launchKind", "terminal"), "handle": settings.get("launchHandle", "term:ci")},
+                "prompt": {"delivery": "submit", "outcome": settings.get("promptOutcome", "handed-to-terminal"),
+                           "messageId": settings.get("promptMessageId")}}
     sys.exit(f"Unexpected simulated Orca command: {arguments}")
 
 

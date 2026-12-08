@@ -1,4 +1,4 @@
-use crate::{doctor::ssh_check, id, list, lock, orca, save, state, string};
+use crate::{clean, doctor::ssh_check, id, list, lock, orca, save, state, string};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Map, Value};
 use std::{
@@ -10,10 +10,6 @@ use std::{
 
 const MISSING: &str = "My host is missing";
 const PHONE_HELP: &str = "A host paired only with your phone is absent from this computer's list. For pairing without SSH, add it to this source's Remote Orca Servers, load the destination receiver, then run orca-offload pair ENVIRONMENT_ID ABS_RECEIVER_DIRECTORY. For SSH, enter its alias or user@host below; pairing codes and Relay addresses are not SSH targets.";
-
-fn clean(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect()
-}
 
 fn read_mappings(file: &Path) -> Result<Map<String, Value>> {
     match fs::read(file) {
