@@ -40,6 +40,8 @@ mod setup;
 mod submodules;
 #[path = "src/transport.rs"]
 mod transport;
+#[path = "src/executables.rs"]
+mod executables;
 
 // Keep untrusted diagnostic text on one line when rendering it in a terminal.
 fn clean(text: &str) -> String {
@@ -120,7 +122,7 @@ fn output(c: &mut Command) -> Result<Vec<u8>> {
     Ok(r.stdout)
 }
 fn git(root: &Path, args: &[&str]) -> Command {
-    let mut c = Command::new("git");
+    let mut c = executables::command("git");
     c.arg("-C").arg(root).args(args);
     c
 }
@@ -130,7 +132,7 @@ fn g(root: &Path, args: &[&str]) -> Result<String> {
         .to_owned())
 }
 fn orca(args: &[&str]) -> Result<Value> {
-    let mut cmd = Command::new(env::var_os("ORCA_BIN").unwrap_or_else(|| "orca".into()));
+    let mut cmd = executables::command("orca");
     cmd.args(args).arg("--json").stdin(Stdio::null());
     let reply = rpc_output(&mut cmd, 360)?;
     let parsed = serde_json::from_slice::<Value>(&reply.stdout);
@@ -1405,6 +1407,7 @@ fn spawn(batch: &Path) -> Result<()> {
         .append(true)
         .open(batch.join("worker.log"))?;
     let mut cmd = Command::new(env::current_exe()?);
+    executables::worker_prefix(&mut cmd);
     cmd.arg("_worker")
         .arg(batch)
         .stdin(Stdio::null())
@@ -1690,7 +1693,8 @@ fn main_command() -> Result<()> {
     unsafe {
         libc::umask(0o077);
     }
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    executables::enter(&mut args)?;
     let cmd = args.first().map(String::as_str).unwrap_or("--help");
     validate_cli(cmd, args.get(1..).unwrap_or_default())?;
     if cmd == "--version" {

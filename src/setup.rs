@@ -31,6 +31,7 @@ pub fn revision() -> String {
         include_str!("rpc.rs"),
         include_str!("mobile.rs"),
         include_str!("pairing.rs"),
+        include_str!("executables.rs"),
         include_str!("../receiver/bridge.mjs"),
         include_str!("../receiver/runner.mjs"),
         include_str!("../receiver/worker.ts"),
@@ -43,7 +44,7 @@ pub fn revision() -> String {
 }
 
 pub fn install(args: &[String]) -> Result<()> {
-    let mut command = Command::new("python3");
+    let mut command = executables::command("python3");
     command
         .arg("-c")
         .arg(include_str!("../scripts/install_helpers.py"))

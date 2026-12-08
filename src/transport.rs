@@ -24,7 +24,7 @@ pub(crate) const SSH_OPTIONS: &[&str] = &[
 ];
 
 pub(crate) fn ssh() -> Command {
-    let mut command = Command::new("ssh");
+    let mut command = crate::executables::command("ssh");
     command.args(SSH_OPTIONS);
     command
 }
@@ -34,7 +34,8 @@ pub(crate) fn git_ssh_command() -> String {
     // and rejects destinations beginning with '-'. A trailing -- here would
     // incorrectly turn those Git-supplied options into the destination.
     format!(
-        "ssh {} -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3",
+        "{} {} -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3",
+        crate::executables::git_ssh(),
         SSH_OPTIONS.join(" ")
     )
 }

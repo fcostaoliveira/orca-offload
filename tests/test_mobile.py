@@ -77,7 +77,8 @@ class Mobile(unittest.TestCase):
         actions = json.loads(self.cli("mobile-actions", "--json").stdout)
         self.assertEqual([a["label"] for a in actions], ["Preview", "Offload selected", "Status", "Review checkpoints", "Offload this workspace"])
         self.assertEqual([a["command"] for a in actions], [
-            f'"$HOME/.local/bin/orca-offload" {sub}' for sub in ("setup", "start-selected", "status", "review", "offload-here")
+            f"'{self.home}/.local/bin/orca-offload' _quick '{self.home}/.orca-offload/executables.json' {sub}"
+            for sub in ("setup", "start-selected", "status", "review", "offload-here")
         ])
         self.assertTrue(all(a["appendEnter"] for a in actions))
         self.cli("mobile-actions", "--install")

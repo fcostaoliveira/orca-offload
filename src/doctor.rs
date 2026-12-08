@@ -217,7 +217,7 @@ fn runtime_check(
         Ok(r) if r.status.code() == Some(127) => result(
             name,
             "command_missing",
-            "The required executable was not found in the account's PATH.",
+            "The required executable was not found at its configured path or in the account's PATH.",
             next,
         ),
         Err(error)
@@ -261,7 +261,7 @@ fn runtime_check(
 
 pub fn local_checks() -> Vec<Value> {
     let mut checks = Vec::new();
-    let mut git = Command::new("git");
+    let mut git = crate::executables::command("git");
     checks.push(runtime_check(
         "source_git",
         git.arg("--version"),
@@ -269,7 +269,7 @@ pub fn local_checks() -> Vec<Value> {
         "Source Git is at least 2.31.",
         "Install Git 2.31 or later on the source and check git --version.",
     ));
-    let mut orca = Command::new(std::env::var_os("ORCA_BIN").unwrap_or_else(|| "orca".into()));
+    let mut orca = crate::executables::command("orca");
     checks.push(runtime_check(
         "source_orca",
         orca.args(["status", "--json"]),
@@ -300,7 +300,7 @@ pub fn agent_report(agent: &str) -> Result<Value> {
         &["login", "status"]
     };
     let mut check = runtime_check(
-        &format!("destination_{agent}"), Command::new(agent).args(args), |_| true,
+        &format!("destination_{agent}"), crate::executables::command(agent).args(args), |_| true,
         &format!("Destination {agent} reports an authenticated login."),
         &format!("Install {agent} and sign in under the destination Orca account; verify `{agent} {}` there.", args.join(" ")),
     );
