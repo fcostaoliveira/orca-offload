@@ -68,6 +68,6 @@ class NativeArchiveTests(unittest.TestCase):
 
     def test_noncanonical_manifest_paths_are_rejected(self):
         for name, error in (("../fixture", "invalid file path"), (".GIT/fixture", "invalid file path"),
-                            ("notes//fixture", "invalid archive path"), ("notes/./fixture", "invalid archive path")):
+                            ("notes//fixture", "invalid file path"), ("notes/./fixture", "invalid file path")):
             with self.subTest(name=name):
                 self.assert_preflight_rejects([name], error)

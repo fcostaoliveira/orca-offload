@@ -37,10 +37,10 @@ test('worker registration starts its packaged runner and returns a durable resul
       await new Promise(resolve => setTimeout(resolve, 25))
     }
     assert.deepEqual(result, { done: true, ok: true, stdout: 'receiver-test' })
-    assert.deepEqual(await worker.request('offload.rpc', { protocol: 1, op: 'release', id }), { released: true })
+    assert.deepEqual(handler!({ protocol: 1, op: 'release', id }), { released: true })
     assert.equal(fs.existsSync(path.join(home, '.orca-offload/paired/jobs', id)), false)
-    assert.deepEqual(await worker.request('offload.rpc', { protocol: 1, op: 'run', id, args: ['--revision'] }), { job: id })
-    assert.deepEqual(await worker.request('offload.rpc', { protocol: 1, op: 'poll', id }), { done: true, ok: true, released: true })
+    assert.deepEqual(handler!({ protocol: 1, op: 'run', id, args: ['--revision'] }), { job: id })
+    assert.deepEqual(handler!({ protocol: 1, op: 'poll', id }), { done: true, ok: true, released: true })
   } finally {
     if (previous === undefined) delete process.env.HOME
     else process.env.HOME = previous

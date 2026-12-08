@@ -661,17 +661,14 @@ fn open_archive(mut file: File) -> Result<ZipArchive<File>> {
         entry?;
     }
     let archive = ZipArchive::with_config(config, file)?;
-    ensure!(
-        archive.len() == count && !archive.has_duplicate_names(),
-        "duplicate or inconsistent ZIP directory"
-    );
+    ensure!(!archive.has_duplicate_names(), "duplicate ZIP member");
+    ensure!(archive.len() == count, "inconsistent ZIP directory");
     Ok(archive)
 }
 
 fn inspect_archive(z: &mut ZipArchive<File>) -> Result<Value> {
     use std::collections::HashSet;
     // ZipArchive indexes by name, so iteration alone cannot see duplicates.
-    ensure!(!z.has_duplicate_names(), "duplicate ZIP member");
     ensure!(z.len() <= MAX_ARCHIVE_MEMBERS, "too many ZIP members");
     let mut actual = HashSet::new();
     let mut expanded = 0u64;

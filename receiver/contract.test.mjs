@@ -60,8 +60,8 @@ test('same-process upload reservations and ID collisions fail closed without all
     assert.deepEqual(dispatch(begin), { accepted: true })
     assert.throws(() => dispatch({ ...begin, sha256: 'c'.repeat(64) }), /collision/)
     assert.throws(() => dispatch({ ...begin, size: MAX_UPLOAD - 1 }), /collision/)
-    assert.deepEqual(dispatch({ ...begin, id: 'b'.repeat(32) }), { accepted: true })
-    assert.throws(() => dispatch({ ...begin, id: 'c'.repeat(32), size: 1 }), /quota/)
+    assert.deepEqual(dispatch({ ...begin, id: 'b'.repeat(32), size: MAX_UPLOAD / 2 }), { accepted: true })
+    assert.throws(() => dispatch({ ...begin, id: 'c'.repeat(32), size: MAX_UPLOAD / 2 }), /quota/)
     const uploads = path.join(home, '.orca-offload/paired/uploads')
     for (const name of fs.readdirSync(uploads)) {
       assert.equal(fs.statSync(path.join(uploads, name, 'part')).size, 0)
@@ -79,8 +79,8 @@ test('runner rejects bounded output just beyond its 8 MiB limit', () => {
     fs.mkdirSync(path.join(home, '.local/bin'), { recursive: true })
     const helper = path.join(home, '.local/bin/orca-offload')
     fs.writeFileSync(helper, `#!${process.execPath}\nprocess.stdout.write(Buffer.alloc(8 * 1024 * 1024 + 65536, 120))\n`, { mode: 0o700 })
-    const job = path.join(home, 'job')
-    fs.mkdirSync(job)
+    const job = path.join(home, '.orca-offload/paired/jobs', id)
+    fs.mkdirSync(job, { mode: 0o700, recursive: true })
     fs.writeFileSync(path.join(job, 'request.json'), JSON.stringify({ args: ['--revision'], upload: null }))
     const run = spawnSync(process.execPath, [new URL('./runner.mjs', import.meta.url).pathname, job], {
       env: { HOME: home, PATH: process.env.PATH }, encoding: 'utf8', timeout: 10000,
