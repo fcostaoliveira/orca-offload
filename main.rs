@@ -27,6 +27,9 @@ mod pairing;
 mod picker;
 #[path = "src/rehearsal.rs"]
 mod rehearsal;
+#[path = "src/rpc.rs"]
+mod rpc;
+use rpc::rpc_output;
 #[path = "src/setup.rs"]
 mod setup;
 #[path = "src/submodules.rs"]
@@ -111,53 +114,6 @@ fn output(c: &mut Command) -> Result<Vec<u8>> {
         clean(&String::from_utf8_lossy(&r.stderr))
     );
     Ok(r.stdout)
-}
-// Capture RPC output on disk so neither a full pipe nor an inherited writer
-// can hold the caller beyond its deadline. stdin remains a streaming file.
-fn rpc_output(cmd: &mut Command, default_seconds: u64) -> Result<std::process::Output> {
-    use std::io::Seek;
-    let seconds = match env::var("ORCA_OFFLOAD_RPC_TIMEOUT_SECONDS") {
-        Ok(value) => value.parse::<u64>().context("invalid RPC timeout")?,
-        Err(env::VarError::NotPresent) => default_seconds,
-        Err(e) => return Err(e.into()),
-    };
-    ensure!(
-        (1..=3600).contains(&seconds),
-        "RPC timeout must be between 1 and 3600 seconds"
-    );
-    let mut stdout = tempfile::tempfile()?;
-    let mut stderr = tempfile::tempfile()?;
-    let mut child = cmd
-        .process_group(0)
-        .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?)
-        .spawn()?;
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if started.elapsed() >= Duration::from_secs(seconds) {
-            // The group leader remains our unreaped child, so its PID cannot
-            // be recycled between the wait and the group signal.
-            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-            child.wait()?;
-            bail!("RPC deadline exceeded after {seconds}s; verify any remote side effect before retrying");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    let read_reply = |file: &mut File| -> Result<Vec<u8>> {
-        file.rewind()?;
-        let mut bytes = Vec::new();
-        file.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 8 * 1024 * 1024, "RPC output too large");
-        Ok(bytes)
-    };
-    Ok(std::process::Output {
-        status,
-        stdout: read_reply(&mut stdout)?,
-        stderr: read_reply(&mut stderr)?,
-    })
 }
 fn git(root: &Path, args: &[&str]) -> Command {
     let mut c = Command::new("git");
@@ -692,6 +648,26 @@ fn init_submodules(root: &Path, trusted_head: &str, paths: &[String]) -> Option<
     submodules::init(root, trusted_head, paths)
 }
 
+// The iterable reader checks the EOCD and walks entries one at a time.
+// Complete the bounded pass before constructing the in-memory name index.
+fn open_archive(mut file: File) -> Result<ZipArchive<File>> {
+    let config = zip::read::Config {
+        archive_offset: zip::read::ArchiveOffset::Known(0),
+    };
+    let mut directory = zip::unstable::read::ZipIterable::try_new(&mut file, config)?;
+    let count = directory.len();
+    ensure!(count <= MAX_ARCHIVE_MEMBERS, "too many ZIP members");
+    for entry in directory.files()? {
+        entry?;
+    }
+    let archive = ZipArchive::with_config(config, file)?;
+    ensure!(
+        archive.len() == count && !archive.has_duplicate_names(),
+        "duplicate or inconsistent ZIP directory"
+    );
+    Ok(archive)
+}
+
 fn inspect_archive(z: &mut ZipArchive<File>) -> Result<Value> {
     use std::collections::HashSet;
     ensure!(z.len() <= MAX_ARCHIVE_MEMBERS, "too many ZIP members");
@@ -779,7 +755,7 @@ fn check_outgoing(archive: &Path) -> Result<()> {
         archive.metadata()?.len() <= MAX_UPLOAD_BYTES,
         "compressed snapshot exceeds upload limit"
     );
-    inspect_archive(&mut ZipArchive::new(File::open(archive)?)?)?;
+    inspect_archive(&mut open_archive(File::open(archive)?)?)?;
     Ok(())
 }
 fn extract(z: &mut ZipArchive<File>, name: &str, p: &Path) -> Result<()> {
@@ -905,7 +881,7 @@ fn receive(args: &[String]) -> Result<Value> {
         hash(File::open(archive.path())?)? == *checksum,
         "Incomplete or mismatched upload"
     );
-    let mut z = ZipArchive::new(File::open(archive.path())?)?;
+    let mut z = open_archive(File::open(archive.path())?)?;
     let m = inspect_archive(&mut z)?;
     let agent = workspace_agent(&m)?;
     doctor::require_agent(agent)?;
