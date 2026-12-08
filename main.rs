@@ -1164,7 +1164,7 @@ fn wait_for_source_idle(handle: &str) -> Result<()> {
     Ok(())
 }
 
-fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<bool> {
+fn checkpoint(config: &Value, item: &Value, dir: &Path, base: &str) -> Result<bool> {
     use std::os::unix::fs::OpenOptionsExt;
     let handle = string(item, "terminal")?;
     let note = dir.join("handoff.md");
@@ -1183,7 +1183,7 @@ fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<bool> {
                 && source_cleared(&inventory),
             "source has new sessions or its saved close receipt is incomplete; inspect before resuming"
         );
-        review::require_approval(dir)?;
+        review::require_approval(dir, config, item)?;
         return Ok(true);
     }
     let identity = source_agent(item, &inventory)?;
@@ -1204,7 +1204,7 @@ fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<bool> {
         if !dir.join("review-approved.json").exists() {
             return Ok(false);
         }
-        let binding = review::require_approval(dir)?;
+        let binding = review::require_approval(dir, config, item)?;
         ensure!(
             binding["identity"] == identity,
             "source session changed since checkpoint review"
@@ -1212,7 +1212,9 @@ fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<bool> {
         review::unchanged_source(item, dir, base)?;
     } else {
         ensure!(
-            !dir.join("checkpoint-requested.json").exists(),
+            !dir.join("checkpoint-requested.json").exists()
+                && !dir.join("checkpoint-request.txt").exists()
+                && !dir.join("close-requested.json").exists(),
             "Previous checkpoint request result is unknown; inspect the source and abandon this batch before requesting another checkpoint"
         );
         // A new in-worktree directory binds each attempt to a fresh note and permits
@@ -1274,7 +1276,7 @@ fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<bool> {
         snapshot(item, base, &text, staged_archive.path())?;
         check_outgoing(staged_archive.path())?;
         staged_archive.persist(dir.join("snapshot.zip"))?;
-        review::prepare(dir, &identity)?;
+        review::prepare(dir, &identity, config, item)?;
         return Ok(false);
     }
     ensure!(
@@ -1327,6 +1329,19 @@ fn work(batch: &Path) -> Result<()> {
             continue;
         }
         let result = (|| -> Result<()> {
+            review::recover_legacy(&dir, &c, item, &mut s)?;
+            if dir.join("review-binding.json").exists() {
+                review::verify_target(&dir, &c, item)?;
+            }
+            if s["phase"] == "awaiting-review-closed" {
+                if !dir.join("review-approved.json").exists() {
+                    return Ok(());
+                }
+                review::require_approval(&dir, &c, item)?;
+                // The old helper already closed the source. Never recapture its
+                // current files or issue another close during archive recovery.
+                s["phase"] = json!("snapshotted");
+            }
             if s["phase"] == "queued" {
                 s["base"] = json!(base(&c, item)?);
                 s["phase"] = json!("checkpointing");
@@ -1338,7 +1353,7 @@ fn work(batch: &Path) -> Result<()> {
             ) {
                 validate_source(item)?;
                 check_destination_agent(&c, item)?;
-                if !checkpoint(item, &dir, string(&s, "base")?)? {
+                if !checkpoint(&c, item, &dir, string(&s, "base")?)? {
                     s["phase"] = json!("awaiting-review");
                     s["next_step"] = json!(format!("On the source, choose Review checkpoints or run orca-offload review {}. Source remains open; nothing has been transferred.", batch.file_name().unwrap().to_string_lossy()));
                     if let Some(obj) = s.as_object_mut() {
@@ -1370,7 +1385,7 @@ fn work(batch: &Path) -> Result<()> {
                 save(&record, &s)?;
             }
             let started = Instant::now();
-            review::require_approval(&dir)?;
+            review::require_approval(&dir, &c, item)?;
             let r: Value = serde_json::from_slice(&remote(
                 &c,
                 &[

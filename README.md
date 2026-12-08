@@ -116,6 +116,36 @@ When **Status** reports `launched`, switch your phone to the destination server.
 - The source working files remain available after handoff. The batch stores code and handoff notes under `~/.orca-offload`. Select untracked files explicitly. Git bundles contain local commit history, including older versions of tracked files. Review the previewed commit range for sensitive content. Tracked changes, selected files and checkpoint notes can also contain secrets. The helper excludes ignored untracked files and leaves the original agent conversation and process memory on the source. Use a credential helper for authenticated URLs. Origin URLs for every protocol must omit user information, query parameters and fragments. The common SSH form `git@host:owner/repo.git` is supported. If shared Git history cannot be verified, fetch the destination branch on the source and repeat preview. Submodules transfer only at their recorded commits: a submodule with edits, untracked files or a different checked-out commit blocks the workspace, so commit and push that work in the submodule and record the new commit first. The destination initializes the submodules that were checked out on the source; if their remotes are unreachable there, the transfer still completes and the agent is told to initialize them. Unresolved merges, sparse checkouts and special index flags are unsupported. Use a small repository for the rehearsal and leave space on both hosts for the checkout, bundle, upload and extracted patches.
 - The automated acceptance suite exercises Git and SSH on hosted runners with a simulated Orca CLI. Live Orca version compatibility, mobile reconnection, and checkpoint permissions require the disposable rehearsal on your machines.
 
+## Upgrading unfinished v0.4.0 batches
+
+Keep the original batch directory, snapshot and destination receipts. Run
+`review BATCH_ID` on the source (or Retry followed by Review checkpoints). For a
+legacy `checkpointing`, `checkpointed` or `snapshotted` item with a valid
+`close-confirmed.json` and `snapshot.zip`, the helper offers
+`awaiting-review-closed`. It displays the note **inside that exact archive** and
+the selected destination, repository ID/path and agent. It does not infer an
+approval from the old close receipt. Type `yes` to authorize that archived
+transfer, or `no` to refuse further transfer; refusal cannot reopen the already
+closed source or undo an earlier destination operation.
+
+Recovery never takes another snapshot of current source files, requests another
+checkpoint, closes the source again, or changes the transfer ID. A successful
+destination receipt is reused without repeating restore/launch. A destination
+left in an uncertain `creating`, `restoring`, `launching` or `delivery-review`
+phase still requires inspection: approval of the note does not establish that
+the previous operation failed. Do not remove its receipts or create a new
+transfer ID to bypass that refusal. Already `launched` source records are kept
+unchanged and need no review.
+
+A missing or invalid close receipt, missing snapshot, new source agent session,
+or old checkpoint/close request without a positive receipt cannot be recovered
+automatically. Inspect both hosts and retain their state for manual recovery;
+the helper will not resend those uncertain source operations. Editing cached
+batch configuration after approval also stops progress, including changes to
+the SSH or paired selector, helper/receiver, repository ID/path or agent. Restore
+the reviewed configuration to retry; for a different destination, prepare a
+fresh handoff only after resolving any previous operations.
+
 ## POC operating limits
 
 - The Rust helper accepts a maximum compressed snapshot of 512 MiB, a total expanded member size of 2 GiB, and 4,096 archive members. Both hosts need additional free space for Git objects and the checkout. The source checks the archive before closing its terminal. Native receivers share an 8 GiB limit for temporary uploads, restore files and retained receipts under `~/.orca-offload/incoming`, with up to 4,096 transfers. Restored worktrees and Git objects need separate disk space. Completed transfers keep a receipt and the private checkpoint file.
