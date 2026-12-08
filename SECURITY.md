@@ -16,6 +16,20 @@ For the SSH transport, verify the destination host key independently before conn
 
 Install the native Rust executable for handoffs. The historical Python reference is for isolated test fixtures. It lacks the native receiver's resource limits and conservative recovery guarantees. Use disposable sessions for the first live test.
 
+Both helpers check each selected filename on the source and each manifest path
+on the destination for protected Git metadata names. Linux and macOS apply the
+same rule so that a selection made on Linux can be restored safely on macOS.
+The comparison follows Git’s HFS rule for `.git` and runs independently of the
+local Git configuration. Accepted paths keep their original spelling, including
+ordinary international filenames, `.gitignore` and `.gitmodules`.
+[Git implementation](https://github.com/git/git/blob/9a2fb147f2c61d0cab52c883e7e26f5b7948e3ed/utf8.c#L651)
+and [Git configuration](https://git-scm.com/docs/git-config#Documentation/git-config.txt-coreprotectHFS).
+
+The manifest uses UTF-8 filenames. A destination volume can treat differently
+cased names or composed and decomposed accents as the same file. Hosted tests
+exercise ordinary Unicode filenames on Linux and macOS. Other filesystem
+configurations can have different collision rules.
+
 SSH transfers, diagnostic probes and the helper installer require host-key verification on a fresh connection, disable connection sharing, forwarding, TTY allocation and local commands, and retain ordinary SSH aliases, identities, ports and jump-host settings. Submodule Git commands use the same SSH policy. Custom `GIT_SSH`, `GIT_SSH_COMMAND` or `core.sshCommand` overrides defer automatic submodule initialization for manual review.
 
 Automatic submodule initialization requires `.gitmodules` to match the destination worktree's saved initial commit. Nested modules are checked against the parent's trusted gitlink before their own URLs are used. New or changed metadata leaves a warning for destination review; the superproject can still be restored and launched. Only HTTP, HTTPS and SSH Git transports are enabled, regardless of inherited Git protocol allowances. Submodule downloads have deadlines and initialization has recursion limits, but clones are not subject to the upload/archive byte limits: full history remains supported for dumb HTTP and trusted baseline inspection. Reserve disk space for trusted submodule repositories.

@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from zipfile import ZipFile
+from fixture_lifecycle import cleanup_fixture
 
 SCRIPT = Path(__file__).resolve().parents[1] / "offload.py"
 FAKE_ORCA = Path(__file__).with_name("fake_orca.py")
@@ -27,9 +28,8 @@ def setUpModule():
 
 class OffloadTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="offload fixture ")
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name).resolve()
+        self.root = Path(tempfile.mkdtemp(prefix="offload fixture ")).resolve()
+        self.addCleanup(cleanup_fixture, self.root)
         self.client_home = self.root / "client-home"
         self.server_home = self.root / "server-home"
         self.client_home.mkdir()

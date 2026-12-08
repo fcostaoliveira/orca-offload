@@ -94,6 +94,7 @@ class CheckpointReviewTests(unittest.TestCase):
         self.assertEqual(json.loads((transfer / "state.json").read_text())["phase"], "review-declined")
         self.cli("review", batch.name, payload=b"yes\n")
         self.assert_source_open()
+        self.finished_worker(batch)
         self.cli("abandon", batch.name)
 
     def test_note_or_archive_changes_invalidate_review(self):
@@ -132,6 +133,7 @@ class CheckpointReviewTests(unittest.TestCase):
         rows = self.wait(batch, lambda rows: any(r.get("error") for r in rows))
         self.assertIn("source changed since checkpoint review", next(iter(rows.values()))["error"])
         self.assert_source_open()
+        self.finished_worker(batch)
         self.cli("abandon", batch.name)
 
     def test_source_incarnation_change_blocks_approved_close(self):

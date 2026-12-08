@@ -1,0 +1,7 @@
+{
+  "hfs_ignored_codepoints": [8204, 8205, 8206, 8207, 8234, 8235, 8236, 8237, 8238, 8298, 8299, 8300, 8301, 8302, 8303, 65279],
+  "non_ignored_codepoints": [8203, 8233, 8239, 8288, 8297, 8304, 65278],
+  "rejected": ["", "/notes", "../notes", "notes/../readme.txt", "notes//readme.txt", "notes/./readme.txt", "notes/", "note\u0000.txt", ".git", ".GIT", ".gIt", "notes/.git/readme.txt", "notes/.GIT/readme.txt"],
+  "allowed": ["notes/café.txt", "notes/cafe\u0301.txt", "資料/日本語.txt", "ملاحظات/ملف.txt", "notes/🦀.txt", ".gitignore", ".gitmodules", "notes/.git-backup/readme.txt", "notes/.ｇｉｔ/readme.txt", "notes/．git/readme.txt", "notes/.gіt/readme.txt", "notes/.gİt/readme.txt", "notes/.git\u0301/readme.txt", "notes/a\u200db.txt"],
+  "distinct_files": ["git.txt", "ｇｉｔ.txt", "gіt.txt", "日本語.txt"]
+}

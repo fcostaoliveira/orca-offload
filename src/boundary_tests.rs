@@ -29,6 +29,80 @@ fn path_components_reject_parent_and_git_but_preserve_literal_unicode() {
     assert!(safe_relative("notes/café.txt").is_ok());
 }
 
+fn unicode_path_cases() -> Value {
+    serde_json::from_str(include_str!("../tests/path_validation_cases.json")).unwrap()
+}
+
+#[test]
+fn canonical_and_unicode_manifest_path_contract() {
+    let cases = unicode_path_cases();
+    for rejected in cases["rejected"].as_array().unwrap() {
+        let name = rejected.as_str().unwrap();
+        assert!(safe_relative(name).is_err(), "{name:?}");
+    }
+    for allowed in cases["allowed"].as_array().unwrap() {
+        let name = allowed.as_str().unwrap();
+        assert!(safe_relative(name).is_ok(), "{name:?}");
+    }
+}
+
+#[test]
+fn git_hfs_equivalent_components_are_rejected_statically() {
+    let cases = unicode_path_cases();
+    let mut ignored = String::new();
+    for codepoint in cases["hfs_ignored_codepoints"].as_array().unwrap() {
+        let c = char::from_u32(codepoint.as_u64().unwrap() as u32).unwrap();
+        ignored.push(c);
+        for position in 0..=4 {
+            let mut component = String::from(".GiT");
+            component.insert(position, c);
+            for name in [component.clone(), format!("notes/{component}/readme.txt")] {
+                assert!(safe_relative(&name).is_err(), "{name:?}");
+            }
+        }
+    }
+    assert!(safe_relative(&format!("{ignored}.git{ignored}")).is_err());
+    for codepoint in cases["non_ignored_codepoints"].as_array().unwrap() {
+        let c = char::from_u32(codepoint.as_u64().unwrap() as u32).unwrap();
+        let name = format!("notes/.g{c}it/readme.txt");
+        assert!(safe_relative(&name).is_ok(), "{name:?}");
+    }
+}
+
+#[test]
+fn positive_unicode_files_round_trip_on_this_filesystem() {
+    // Test ordinary files only. Composed/decomposed names get separate dirs;
+    // their distinct UTF-8 bytes need not identify distinct filesystem objects.
+    for name in [
+        "café.txt",
+        "cafe\u{301}.txt",
+        "日本語.txt",
+        "ملف.txt",
+        "می\u{200c}روم.txt",
+        "🦀.txt",
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        safe_relative(name).unwrap();
+        let file = directory.path().join(name);
+        fs::write(&file, b"harmless unicode fixture").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"harmless unicode fixture");
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let cases = unicode_path_cases();
+    let names = cases["distinct_files"].as_array().unwrap();
+    for (index, name) in names.iter().enumerate() {
+        let name = name.as_str().unwrap();
+        safe_relative(name).unwrap();
+        fs::write(directory.path().join(name), index.to_string()).unwrap();
+    }
+    for (index, name) in names.iter().enumerate() {
+        assert_eq!(
+            fs::read(directory.path().join(name.as_str().unwrap())).unwrap(),
+            index.to_string().as_bytes()
+        );
+    }
+}
+
 #[test]
 fn member_declared_and_actual_sizes_must_match() {
     // Inject ordinary bytes and metadata at the reader boundary. No ZIP header

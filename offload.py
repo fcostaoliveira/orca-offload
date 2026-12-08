@@ -79,9 +79,10 @@ def remote(config, *args, data=None):
 
 
 def read_untracked(root, name, available):
+    relative = safe_relative(name)
     if name not in available:
         raise ValueError(f"Selected file is absent or ignored: {name}")
-    path = root / name
+    path = root / relative
     if path.resolve() != path or not path.is_file():
         raise ValueError(f"Expected a regular file without symlink parents: {name}")
     return path
@@ -181,10 +182,26 @@ def checkpoint(item, directory):
     return content
 
 
-def target_file(root, name):
-    relative = Path(name)
-    if relative.is_absolute() or not relative.parts or set(relative.parts) & {"..", ".git"}:
+def is_git_metadata_component(name):
+    # Git v2.52.0 utf8.c: next_hfs_char/is_hfs_dotgit. This is a narrow
+    # metadata-name check, not Unicode normalization or general case folding.
+    ignored = "\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u206a\u206b\u206c\u206d\u206e\u206f\ufeff"
+    spelling = "".join(c for c in name if c not in ignored)
+    return spelling.isascii() and spelling.lower() == ".git"
+
+
+def safe_relative(name):
+    if not isinstance(name, str) or "\0" in name:
         raise ValueError("Invalid untracked path")
+    relative = Path(name)
+    if (relative.is_absolute() or any(part in ("", ".", "..") or is_git_metadata_component(part)
+                                      for part in name.split("/"))):
+        raise ValueError("Invalid untracked path")
+    return relative
+
+
+def target_file(root, name):
+    relative = safe_relative(name)
     target = root / relative
     if target.resolve() != target:
         raise ValueError("Refusing a symlink destination")
