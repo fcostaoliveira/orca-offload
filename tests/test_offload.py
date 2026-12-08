@@ -1,4 +1,5 @@
 import hashlib
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -123,6 +124,22 @@ class OffloadTests(unittest.TestCase):
                        for path in batch.glob("*/state.json")}
             if condition(records.values()):
                 return records
+            # Existing synthetic transfer tests explicitly approve their harmless
+            # fixture checkpoints. Boundary tests turn this adapter off so they
+            # can exercise missing approval, refusal and changed content.
+            if os.environ.get("OFFLOAD_TEST_BINARY") and getattr(self, "approve_fixture_checkpoints", True):
+                pending = [row for transfer, row in records.items()
+                           if row["phase"] == "awaiting-review" and not row.get("error")
+                           and not (batch / transfer / "review-approved.json").exists()]
+                if pending:
+                    with (batch / "worker.lock").open("a") as lock:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            time.sleep(0.05)
+                            continue
+                    result = self.cli("review", batch.name, payload=b"yes\n" * len(pending))
+                    self.assertIn(b"Approved checkpoints queued", result.stdout)
             time.sleep(0.05)
         self.fail(f"Batch timed out: {records}\n{(batch / 'worker.log').read_text()}")
 

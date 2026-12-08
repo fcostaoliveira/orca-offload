@@ -27,6 +27,8 @@ mod pairing;
 mod picker;
 #[path = "src/rehearsal.rs"]
 mod rehearsal;
+#[path = "src/review.rs"]
+mod review;
 #[path = "src/rpc.rs"]
 mod rpc;
 use rpc::rpc_output;
@@ -968,6 +970,8 @@ fn receive(args: &[String]) -> Result<Value> {
     s["submodule_warning"] = json!(submodule_warning);
     s["phase"] = json!("launching");
     save(&record, &s)?;
+    // Keep checkpoint text out of argv and out of the trusted launch instructions.
+    let note_path = review::destination_note(&dir, string(&m, "note")?)?;
     let outcome = orca(&[
         "agent",
         "launch",
@@ -976,16 +980,7 @@ fn receive(args: &[String]) -> Result<Value> {
         "--agent",
         agent,
         "--prompt",
-        &match &submodule_warning {
-            Some(warning) => format!(
-                "Continue the transferred task from this checkpoint.\n\n{warning}\n\n{}",
-                string(&m, "note")?
-            ),
-            None => format!(
-                "Continue the transferred task from this checkpoint.\n\n{}",
-                string(&m, "note")?
-            ),
-        },
+        &review::launch_prompt(&note_path)?,
     ])?;
     // Orca may open a surface even when the continuation prompt was never delivered.
     let prompt = &outcome["prompt"];
@@ -1126,7 +1121,7 @@ fn wait_for_source_idle(handle: &str) -> Result<()> {
     Ok(())
 }
 
-fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<()> {
+fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<bool> {
     use std::os::unix::fs::OpenOptionsExt;
     let handle = string(item, "terminal")?;
     let note = dir.join("handoff.md");
@@ -1145,7 +1140,8 @@ fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<()> {
                 && source_cleared(&inventory),
             "source has new sessions or its saved close receipt is incomplete; inspect before resuming"
         );
-        return Ok(());
+        review::require_approval(dir)?;
+        return Ok(true);
     }
     let identity = source_agent(item, &inventory)?;
     let intent = dir.join("close-requested.json");
@@ -1161,61 +1157,83 @@ fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<()> {
         "source session changed"
     );
 
-    // A new in-worktree directory binds each attempt to a fresh note and permits
-    // the normal workspace-write sandbox to produce it. Copy the note to durable state.
-    let attempt = tempfile::Builder::new()
-        .prefix(".orca-offload-")
-        .tempdir_in(string(item, "source")?)?;
-    let request = attempt.path().join("handoff.md");
-    let body = dir.join("checkpoint-request.txt");
-    fs::write(&body, format!("At a safe stopping point stop your jobs. Write the goal, constraints, changes, tests, open issues and next action atomically to this exact absolute path: {}. End your turn.", request.display()))?;
-    // Orca's mailbox wakes the selected agent without typing through a prompt
-    // or permission menu. A refused/uncertain delivery is never resent here.
-    orca(&[
-        "orchestration",
-        "send",
-        "--to",
-        handle,
-        "--subject",
-        "Offload checkpoint",
-        "--body-file",
-        path(&body)?,
-    ])?;
-    let deadline = Instant::now() + Duration::from_secs(300);
-    while request.symlink_metadata().is_err() {
+    if dir.join("review-binding.json").exists() {
+        if !dir.join("review-approved.json").exists() {
+            return Ok(false);
+        }
+        let binding = review::require_approval(dir)?;
         ensure!(
-            Instant::now() < deadline,
-            "checkpoint timed out; source terminal was left open"
+            binding["identity"] == identity,
+            "source session changed since checkpoint review"
         );
-        std::thread::sleep(Duration::from_millis(200));
+        review::unchanged_source(item, dir, base)?;
+    } else {
+        ensure!(
+            !dir.join("checkpoint-requested.json").exists(),
+            "Previous checkpoint request result is unknown; inspect the source and abandon this batch before requesting another checkpoint"
+        );
+        // A new in-worktree directory binds each attempt to a fresh note and permits
+        // the normal workspace-write sandbox to produce it. Copy the note to durable state.
+        let attempt = tempfile::Builder::new()
+            .prefix(".orca-offload-")
+            .tempdir_in(string(item, "source")?)?;
+        let request = attempt.path().join("handoff.md");
+        let body = dir.join("checkpoint-request.txt");
+        fs::write(&body, format!("At a safe stopping point stop your jobs. Write the goal, constraints, changes, tests, open issues and next action atomically to this exact absolute path: {}. End your turn.", request.display()))?;
+        // Orca's mailbox wakes the selected agent without typing through a prompt
+        // or permission menu. A refused/uncertain delivery is never resent here.
+        save(
+            &dir.join("checkpoint-requested.json"),
+            &json!({"identity":identity,"path":request}),
+        )?;
+        orca(&[
+            "orchestration",
+            "send",
+            "--to",
+            handle,
+            "--subject",
+            "Offload checkpoint",
+            "--body-file",
+            path(&body)?,
+        ])?;
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while request.symlink_metadata().is_err() {
+            ensure!(
+                Instant::now() < deadline,
+                "checkpoint timed out; source terminal was left open"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        wait_for_source_idle(handle)?;
+        let metadata = request.symlink_metadata()?;
+        ensure!(
+            metadata.is_file() && metadata.len() <= 64000,
+            "expected a regular checkpoint note under 64 KB"
+        );
+        let mut text = String::new();
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&request)?
+            .take(64001)
+            .read_to_string(&mut text)?;
+        ensure!(
+            !text.trim().is_empty() && text.len() <= 64000 && !text.contains('\0'),
+            "invalid checkpoint"
+        );
+        let mut stable = NamedTempFile::new_in(dir)?;
+        std::io::Write::write_all(&mut stable, text.as_bytes())?;
+        stable.as_file().sync_all()?;
+        stable.persist(&note)?;
+        // Finish the exact archive, including quota and integrity checks, while the
+        // source session can still recover from a snapshot or local disk failure.
+        let staged_archive = NamedTempFile::new_in(dir)?;
+        snapshot(item, base, &text, staged_archive.path())?;
+        check_outgoing(staged_archive.path())?;
+        staged_archive.persist(dir.join("snapshot.zip"))?;
+        review::prepare(dir, &identity)?;
+        return Ok(false);
     }
-    wait_for_source_idle(handle)?;
-    let metadata = request.symlink_metadata()?;
-    ensure!(
-        metadata.is_file() && metadata.len() <= 64000,
-        "expected a regular checkpoint note under 64 KB"
-    );
-    let mut text = String::new();
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&request)?
-        .take(64001)
-        .read_to_string(&mut text)?;
-    ensure!(
-        !text.trim().is_empty() && text.len() <= 64000 && !text.contains('\0'),
-        "invalid checkpoint"
-    );
-    let mut stable = NamedTempFile::new_in(dir)?;
-    std::io::Write::write_all(&mut stable, text.as_bytes())?;
-    stable.as_file().sync_all()?;
-    stable.persist(&note)?;
-    // Finish the exact archive, including quota and integrity checks, while the
-    // source session can still recover from a snapshot or local disk failure.
-    let staged_archive = NamedTempFile::new_in(dir)?;
-    snapshot(item, base, &text, staged_archive.path())?;
-    check_outgoing(staged_archive.path())?;
-    staged_archive.persist(dir.join("snapshot.zip"))?;
     ensure!(
         source_agent(item, &source_terminals(item)?)? == identity,
         "source session changed before close"
@@ -1235,7 +1253,7 @@ fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<()> {
         source_cleared(&source_terminals(item)?),
         "source still has the selected terminal or an agent session after close"
     );
-    Ok(())
+    Ok(true)
 }
 fn work(batch: &Path) -> Result<()> {
     let worker_lock = OpenOptions::new()
@@ -1262,7 +1280,7 @@ fn work(batch: &Path) -> Result<()> {
         } else {
             json!({"phase":"queued"})
         };
-        if s["phase"] == "launched" {
+        if matches!(s["phase"].as_str(), Some("launched" | "review-declined")) {
             continue;
         }
         let result = (|| -> Result<()> {
@@ -1271,10 +1289,20 @@ fn work(batch: &Path) -> Result<()> {
                 s["phase"] = json!("checkpointing");
                 save(&record, &s)?;
             }
-            if s["phase"] == "checkpointing" {
+            if matches!(
+                s["phase"].as_str(),
+                Some("checkpointing" | "awaiting-review")
+            ) {
                 validate_source(item)?;
                 check_destination_agent(&c, item)?;
-                checkpoint(item, &dir, string(&s, "base")?)?;
+                if !checkpoint(item, &dir, string(&s, "base")?)? {
+                    s["phase"] = json!("awaiting-review");
+                    s["next_step"] = json!(format!("On the source, choose Review checkpoints or run orca-offload review {}. Source remains open; nothing has been transferred.", batch.file_name().unwrap().to_string_lossy()));
+                    if let Some(obj) = s.as_object_mut() {
+                        obj.remove("error");
+                    }
+                    return Ok(());
+                }
                 s["phase"] = json!("checkpointed");
                 save(&record, &s)?;
             }
@@ -1295,6 +1323,7 @@ fn work(batch: &Path) -> Result<()> {
                 save(&record, &s)?;
             }
             let started = Instant::now();
+            review::require_approval(&dir)?;
             let r: Value = serde_json::from_slice(&remote(
                 &c,
                 &[
@@ -1314,6 +1343,7 @@ fn work(batch: &Path) -> Result<()> {
             s["upload_restore_launch_seconds"] = json!(started.elapsed().as_secs_f64());
             if let Some(obj) = s.as_object_mut() {
                 obj.remove("error");
+                obj.remove("next_step");
             }
             Ok(())
         })();
@@ -1348,6 +1378,7 @@ fn spawn(batch: &Path) -> Result<()> {
     Ok(())
 }
 fn preview(c: &Value) -> Result<()> {
+    println!("Preview does not include the agent's checkpoint. After queuing, choose Review checkpoints on the source to approve the actual note before source close or transfer.");
     let tmp = tempdir()?;
     let probe = tmp.path().join("probe");
     // Paired CLI requests pay a per-chunk process/RPC cost. Four chunks are
@@ -1427,7 +1458,9 @@ fn validate_cli(cmd: &str, values: &[String]) -> Result<()> {
         "_agent-doctor" => values.len() == 1 && matches!(values[0].as_str(), "codex" | "claude"),
         "_receive" => values.len() == 4,
         "abandon" => values.len() == 1 && valid_id(&values[0]).is_ok(),
-        "retry" => values.len() <= 1 && values.iter().all(|value| valid_id(value).is_ok()),
+        "retry" | "review" => {
+            values.len() <= 1 && values.iter().all(|value| valid_id(value).is_ok())
+        }
         "status" => {
             let mut ids = 0;
             let mut flags = 0;
@@ -1579,9 +1612,17 @@ fn queue_or_preview(mut c: Value, dry_run: bool) -> Result<()> {
         }
         for old in list(&load(&config)?, "workspaces")? {
             if paths.contains(Path::new(string(old, "source")?)) {
-                let r = dir.join(valid_id(string(old, "id")?)?).join("state.json");
+                let transfer = dir.join(valid_id(string(old, "id")?)?);
+                let r = transfer.join("state.json");
+                let previous = if r.exists() { load(&r)? } else { Value::Null };
+                // Refusal is terminal for this item, including in a mixed batch.
+                // It cannot strand an open source behind another completed item.
+                let declined = previous["phase"] == "review-declined"
+                    && transfer.join("review-declined.json").is_file()
+                    && !transfer.join("close-requested.json").try_exists()?
+                    && !transfer.join("close-confirmed.json").try_exists()?;
                 ensure!(
-                    r.exists() && load(&r)?["phase"] == "launched",
+                    previous["phase"] == "launched" || declined,
                     "existing batch owns this workspace: {}",
                     dir.display()
                 );
@@ -1596,7 +1637,7 @@ fn queue_or_preview(mut c: Value, dry_run: bool) -> Result<()> {
     save(&state.join("latest.json"), &json!(name))?;
     spawn(&batch)?;
     println!("Queued batch {name}");
-    eprintln!("Check progress with `orca-offload status {name}`. A handoff is complete when every workspace reports launched. An error needs attention.");
+    eprintln!("Check progress with `orca-offload status {name}`. At awaiting-review, choose Review checkpoints on the source or run `orca-offload review {name}`. Only explicit checkpoint approval permits source close and transfer. A handoff is complete when every workspace reports launched. An error needs attention.");
     Ok(())
 }
 
@@ -1620,7 +1661,7 @@ fn main_command() -> Result<()> {
     let batches = state.join("batches");
     match cmd {
         "--help" | "-h" => println!(
-            "orca-offload --version | --revision | pair ENVIRONMENT ABS_RECEIVER_DIRECTORY | pair --clear | setup | offload-here | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | doctor --paired [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] [--agent codex|claude] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | status [ID] [--json] | retry [ID] | abandon ID"
+            "orca-offload --version | --revision | pair ENVIRONMENT ABS_RECEIVER_DIRECTORY | pair --clear | setup | offload-here | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | doctor --paired [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] [--agent codex|claude] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | review [ID] | status [ID] [--json] | retry [ID] | abandon ID"
         ),
         "--revision" => println!("{}", setup::revision()),
         "pair" => pairing::pair(&args[1..])?,
@@ -1668,19 +1709,23 @@ fn main_command() -> Result<()> {
             let worker = OpenOptions::new().create(true).append(true).open(dir.join("worker.lock"))?;
             FileExt::try_lock_exclusive(&worker).context("batch is still running; retry after it finishes")?;
             let config = load(&dir.join("config.json"))?;
+            let mut unfinished = 0;
             for item in list(&config, "workspaces")? {
                 let transfer = dir.join(valid_id(string(item, "id")?)?);
                 let record = load(&transfer.join("state.json"))?;
-                ensure!(matches!(record["phase"].as_str(), Some("queued" | "checkpointing"))
-                    && record["error"].is_string()
+                if record["phase"] == "launched" { continue; }
+                unfinished += 1;
+                ensure!(matches!(record["phase"].as_str(), Some("queued" | "checkpointing" | "awaiting-review" | "review-declined"))
+                    && (record["error"].is_string() || record["phase"] == "awaiting-review")
                     && !transfer.join("close-requested.json").try_exists()?
                     && !transfer.join("close-confirmed.json").try_exists()?,
-                    "abandon requires every item to have failed before any source close request");
+                    "abandon requires every unfinished item to be pending or failed before any source close request");
             }
+            ensure!(unfinished > 0, "batch is already complete");
             save(&dir.join("abandoned.json"), &json!({"batch_id": batch_id}))?;
             println!("Abandoned batch {batch_id}");
         }
-        "retry" | "status" => {
+        "retry" | "status" | "review" => {
             let name = match args[1..].iter().find(|a| a.as_str() != "--json") {
                 Some(x) => x.clone(),
                 None => load(&state.join("latest.json"))?
@@ -1691,6 +1736,9 @@ fn main_command() -> Result<()> {
             let dir = batches.join(valid_id(&name)?);
             let c = load(&dir.join("config.json"))?;
             let abandoned = dir.join("abandoned.json").try_exists()?;
+            if cmd == "review" {
+                return review::run(&dir);
+            }
             if cmd == "retry" {
                 ensure!(!abandoned, "batch has been abandoned");
                 spawn(&dir)?;

@@ -18,6 +18,7 @@ fn actions() -> Vec<Value> {
         ("preview", "Preview", "setup"),
         ("start", "Offload selected", "start-selected"),
         ("status", "Status", "status"),
+        ("review", "Review checkpoints", "review"),
         ("here", "Offload this workspace", "offload-here"),
     ]
     .iter()
@@ -237,7 +238,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         [flag] if flag == "--install" => {
             install(&actions)
                 .context("To add the commands manually, run orca-offload mobile-actions")?;
-            println!("Installed Offload this workspace, Preview, Offload selected and Status. Open Quick Commands on the source host.");
+            println!("Installed Offload this workspace, Preview, Offload selected, Review checkpoints and Status. Open Quick Commands on the source host.");
         }
         _ => bail!("usage: orca-offload mobile-actions [--install|--json]"),
     }

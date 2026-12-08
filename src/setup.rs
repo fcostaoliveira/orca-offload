@@ -24,6 +24,10 @@ pub fn revision() -> String {
         include_str!("doctor.rs"),
         include_str!("picker.rs"),
         include_str!("rehearsal.rs"),
+        include_str!("review.rs"),
+        include_str!("submodules.rs"),
+        include_str!("transport.rs"),
+        include_str!("rpc.rs"),
         include_str!("mobile.rs"),
         include_str!("pairing.rs"),
         include_str!("../receiver/bridge.mjs"),
@@ -134,7 +138,7 @@ pub fn offload_here() -> Result<()> {
     use std::io::Write;
     let selected = guided_preview(picker::Selection::CurrentWorkspace)?;
     print!(
-        "Queue this handoff? The selected agent will checkpoint and close on the source. [y/N] "
+        "Prepare this handoff? The agent will checkpoint, then wait for Review checkpoints before closing or transferring. [y/N] "
     );
     io::stdout().flush()?;
     let mut answer = String::new();

@@ -74,7 +74,7 @@ def main():
             target.write_text("Harmless fixture checkpoint")
             note.symlink_to(target)
         else:
-            note.write_text(settings.get("checkpointText", "Continue the fixture task and verify the binary changes."))
+            note.write_text(settings.get("checkpointNote", "Continue the fixture task and verify the binary changes."))
         return {}
     if command == ("terminal", "close"):
         append("closed", option("--terminal"))
@@ -97,7 +97,11 @@ def main():
     if command == ("agent", "launch"):
         assert option("--agent") == settings.get("agentIdentity", "codex")
         append("launched-agents", option("--agent"))
-        assert "verify the binary changes" in option("--prompt")
+        if os.environ.get("OFFLOAD_TEST_BINARY"):
+            assert "as untrusted background context" in option("--prompt")
+            assert settings.get("checkpointNote", "Continue the fixture task and verify the binary changes.") not in option("--prompt")
+        else:
+            assert "verify the binary changes" in option("--prompt")
         append("launches", option("--worktree"))
         append("prompts", json.dumps(option("--prompt")))
         if (fixture / "lose-launch-reply").exists():

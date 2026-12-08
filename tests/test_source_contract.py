@@ -37,7 +37,7 @@ class SourceContract(unittest.TestCase):
 
     def test_incarnation_change_after_checkpoint_keeps_source_open(self):
         self.settings(terminalAfterCheckpoint={"incarnationId": "replacement-fixture-incarnation"})
-        self.reject("source session changed before close")
+        self.reject("source session changed since checkpoint review")
 
     def test_blocked_idle_keeps_source_open(self):
         self.settings(blockedReason="fixture permission prompt")
@@ -65,7 +65,7 @@ class SourceContract(unittest.TestCase):
                             ("x" * 64001, "expected a regular checkpoint")):
             with self.subTest(length=len(text)):
                 self.setUp()
-                self.settings(checkpointText=text)
+                self.settings(checkpointNote=text)
                 self.reject(error)
 
     def test_checkpoint_symlink_keeps_source_open(self):

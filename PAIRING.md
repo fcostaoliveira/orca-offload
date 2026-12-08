@@ -5,6 +5,15 @@ No SSH login, SSH key exchange, SSH port, custom listener, or copied phone token
 is involved. The existing Git snapshot, preview, checkpoint, restore, and launch
 receipt checks apply to both transports.
 
+**Trust boundary:** granting a source access to the receiver is equivalent to
+granting code execution as the destination OS account. Source checkpoint review
+prevents an ordinary handoff from silently trusting an agent-written note, but
+is not destination-side authorization: a compromised source or another holder
+of its Orca grant can call the receiver directly. Use a dedicated account and
+least-privilege destination agent permissions. Do not share that account with
+untrusted people or agents. See [Security model](SECURITY.md) for the remaining
+paired upload argv exposure and revocation requirements.
+
 ## Current Orca API limitation
 
 The CLI currently exposes worker requests as `orca plugin dev request`, and
@@ -80,7 +89,11 @@ your phone through Orca Relay is not proof of this desktop-to-desktop route.
    For batch selection, keep a separate control workspace open. From it, **Preview** / `setup` uses
    the saved paired destination. Preview uploads a disposable throughput probe
    but does not transfer your workspace or close its agent. Only **Offload
-   selected** starts a handoff saved by **Preview**.
+   selected** prepares a handoff saved by **Preview**. When **Status** reports
+   `awaiting-review`, choose **Review checkpoints** on the source. Read the actual
+   note and type `yes` to permit source close and transfer; `no` refuses and
+   leaves the source open. Enter or disconnecting does not approve. This same
+   review step follows **Offload this workspace**.
 
 `pair --clear` removes Offload's preference and invalidates the previous Preview,
 returning `setup` to SSH selection. It does not revoke the Orca pairing grant or
@@ -92,6 +105,17 @@ For explicit batch configuration, use [config.paired.example.json](config.paired
 with `preview CONFIG` and `start CONFIG`. Paired and SSH fields cannot be mixed.
 
 ## Transfer and recovery
+
+Approval is bound to the exact checkpoint and snapshot digests and source session.
+Neither Preview nor Retry approves a checkpoint. To correct a note, changed
+source files, abandon the batch before any source close request and start a fresh
+one; do not edit an approval file. A declined item is terminal and releases its
+workspace for a fresh handoff even if other items in the batch were approved.
+For a changed source in a partially completed batch, Review checkpoints and
+decline that item before preparing its fresh handoff. Once source approval
+has been recorded, normal transfer retries reuse it only for unchanged content.
+The destination launches with fixed instructions referencing a private checkpoint
+file, rather than putting the note in launch arguments or treating it as authority.
 
 The receiver offers only fixed Offload helper operations, never a caller-chosen
 executable or shell command. Payloads are uploaded in 32 KiB chunks, bounded to

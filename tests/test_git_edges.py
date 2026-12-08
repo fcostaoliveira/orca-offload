@@ -106,7 +106,9 @@ class GitRestoreTests(unittest.TestCase):
         self.add_submodule(destination_can_fetch=False)
         restored = self.restored_worktree()
         self.assertFalse((restored / "lib" / "module.txt").exists())
-        self.assertIn("Submodules lib could not be initialized", self.prompts()[-1])
+        self.assertIn("submodule_warning", self.prompts()[-1])
+        state = next((self.server_home / ".orca-offload/incoming").glob("*/state.json"))
+        self.assertIn("Submodules lib could not be initialized", json.loads(state.read_text())["submodule_warning"])
 
     def test_new_submodule_requires_destination_review(self):
         self.add_submodule(trusted=False)
