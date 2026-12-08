@@ -77,7 +77,8 @@ esac
 
     def test_missing_modified_and_cancelled_previews_cannot_queue(self):
         missing = self.cli("start-selected", success=False)
-        self.assertIn(b"No saved Preview. Run `orca-offload setup`", missing.stderr)
+        self.assertIn(b"No saved Preview. Choose Preview (`orca-offload setup`)", missing.stderr)
+        self.assertIn(b"Offload selected (`orca-offload start-selected`)", missing.stderr)
         self.assertNotIn(b"selected.json", missing.stderr)
         self.assertFalse((self.client_home / ".orca-offload/batches").exists())
         self.preview()
