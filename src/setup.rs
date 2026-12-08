@@ -149,6 +149,10 @@ pub fn run() -> Result<()> {
 
 pub fn start() -> Result<()> {
     let (_lock, approval) = selection_lock()?;
+    ensure!(
+        approval.try_exists()?,
+        "No saved Preview. Run `orca-offload setup`, choose the workspaces, and wait for `Preview complete`. Then run `orca-offload start-selected`."
+    );
     let selected = load(&approval).context(PREREVIEW)?;
     let config = load(&config_path()?).context(PREREVIEW)?;
     ensure!(
