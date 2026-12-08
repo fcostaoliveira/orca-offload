@@ -338,7 +338,7 @@ pub(super) fn select_config(config: &mut Value, selection: Selection<'_>) -> Res
         let missing = parent.strip_prefix(existing)?;
         ensure!(!missing.components().any(|c| matches!(c, Component::ParentDir)), "create the output parent directory or use a config path without unresolved '..' components");
         let physical_parent = existing.canonicalize()?.join(missing);
-        for item in list(&config, "workspaces")? {
+        for item in list(config, "workspaces")? {
             ensure!(
                 !physical_parent.starts_with(string(item, "source")?),
                 "save the configuration outside selected worktrees"

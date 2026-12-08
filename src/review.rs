@@ -178,7 +178,7 @@ pub fn recover_legacy(dir: &Path, config: &Value, item: &Value, state: &mut Valu
     );
     check_outgoing(&archive)?;
     let digest = hash(File::open(&archive)?)?;
-    let manifest = inspect_archive(&mut ZipArchive::new(File::open(&archive)?)?)?;
+    let manifest = inspect_archive(&mut open_archive(File::open(&archive)?)?)?;
     ensure!(
         workspace_agent(&manifest)? == workspace_agent(item)?,
         "legacy snapshot agent differs from configured agent"
