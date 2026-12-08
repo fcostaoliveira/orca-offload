@@ -183,7 +183,7 @@ function helper(f) {
 
 test('runner supports trusted symlinked installations and bounds persistent output', t => {
   const f = fixture(t, { maxResult: 8 })
-  const file = helper(f)
+  const file = fs.realpathSync(helper(f))
   assert.equal(trustedHelper(f.home), file)
   f.request('run', 1, { args: ['--revision'] })
   const result = runJob(f.job(1), { home: f.home, invoke: (_file, _args, options) => {
