@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 pub(super) fn print_repos() -> Result<()> {
@@ -110,25 +110,29 @@ impl std::fmt::Display for NoAgentTerminal {
 
 impl std::error::Error for NoAgentTerminal {}
 
+#[derive(Clone)]
 struct Candidate {
     item: Value,
     repos: Vec<Value>,
 }
 
-fn candidate(source: &Path, repos: &[Value]) -> Result<Candidate> {
+fn candidate(source: &Path, repos: &[Value], terminals: &[Value]) -> Result<Candidate> {
     let mut item = json!({"source": source, "include_untracked":[]});
-    let terminals = source_terminals(&item)?;
-    let terminal = match terminals.as_slice() {
+    let agents: Vec<_> = terminals
+        .iter()
+        .filter(|t| !t["agentIdentity"].is_null())
+        .collect();
+    let terminal = match agents.as_slice() {
         [] => return Err(NoAgentTerminal.into()),
         [terminal] => terminal,
         _ => bail!(
-            "has {} Claude or Codex terminals; close all but the one to transfer",
-            terminals.len()
+            "has {} agent terminals; choose a workspace with a single agent to transfer",
+            agents.len()
         ),
     };
     item["terminal"] = json!(string(terminal, "handle")?);
     item["agent"] = terminal["agentIdentity"].clone();
-    source_agent(&item, &terminals)?;
+    source_agent(&item, terminals)?;
     validate_source(&item)?;
     let origin = transfer_origin(source)?;
     let matches: Vec<_> = repos
@@ -175,23 +179,30 @@ pub(super) fn select(host: &str, binary: &str, config_path: &Path) -> Result<Val
         "specify the absolute destination helper path"
     );
     let mut config = json!({"ssh_host":host,"remote_binary":binary, "workspaces":[]});
-    select_config(&mut config, config_path)
+    select_config(&mut config, Selection::OtherWorkspaces(config_path))
 }
 
-pub(super) fn select_config(config: &mut Value, config_path: &Path) -> Result<Value> {
-    let repos: Vec<Value> = serde_json::from_slice(&remote(config, &["_repos"], None).context(
-        "check the destination helper path and install the matching revision on both hosts",
-    )?)?;
-    let current = orca(&["worktree", "current"])
-        .context("open the picker from a separate Orca control workspace")?;
-    let control = Path::new(string(&current["worktree"], "path")?).canonicalize()?;
+pub(super) enum Selection<'a> {
+    OtherWorkspaces(&'a Path),
+    CurrentWorkspace,
+}
+
+fn select_others(control: &Path, repos: &[Value]) -> Result<Vec<Candidate>> {
     let listing = orca(&["worktree", "list", "--limit", "10000"])?;
     ensure!(
         listing["truncated"] == false
             && listing["totalCount"].as_u64() == Some(list(&listing, "worktrees")?.len() as u64),
         "Orca returned a partial workspace list"
     );
-    let mut seen = HashSet::from([control]);
+    let mut by_path: HashMap<PathBuf, Vec<Value>> = HashMap::new();
+    for terminal in terminal_inventory(&["terminal", "list", "--limit", "10000"])? {
+        if terminal["executionHostId"] == "local" && !terminal["agentIdentity"].is_null() {
+            if let Ok(path) = Path::new(string(&terminal, "worktreePath")?).canonicalize() {
+                by_path.entry(path).or_default().push(terminal);
+            }
+        }
+    }
+    let mut seen = HashSet::from([control.to_owned()]);
     let mut candidates = Vec::new();
     let mut without_agent = 0usize;
     for row in list(&listing, "worktrees")? {
@@ -204,7 +215,11 @@ pub(super) fn select_config(config: &mut Value, config_path: &Path) -> Result<Va
         if !seen.insert(source.clone()) {
             continue;
         }
-        match candidate(&source, &repos) {
+        match candidate(
+            &source,
+            repos,
+            by_path.get(&source).map(Vec::as_slice).unwrap_or_default(),
+        ) {
             Ok(c) => {
                 println!(
                     "{}. {:?} ({} terminal {})",
@@ -235,9 +250,37 @@ pub(super) fn select_config(config: &mut Value, config_path: &Path) -> Result<Va
         false,
         false,
     )?;
+    Ok(indices.into_iter().map(|i| candidates[i].clone()).collect())
+}
+
+pub(super) fn select_config(config: &mut Value, selection: Selection<'_>) -> Result<Value> {
+    let current = orca(&["worktree", "current"])?;
+    ensure!(
+        current["worktree"]["hostId"]
+            .as_str()
+            .is_none_or(|id| id == "local"),
+        "open a local Orca workspace to offload it"
+    );
+    let control = Path::new(string(&current["worktree"], "path")?).canonicalize()?;
+    let repos: Vec<Value> = serde_json::from_slice(&remote(config, &["_repos"], None).context(
+        "check the destination helper path and install the matching revision on both hosts",
+    )?)?;
+    let candidates = match selection {
+        Selection::OtherWorkspaces(_) => select_others(&control, &repos)?,
+        Selection::CurrentWorkspace => {
+            let terminals = source_terminals(&json!({"source":control}))?;
+            let candidate = candidate(&control, &repos, &terminals).with_context(|| {
+                format!("Cannot offload current workspace {}", control.display())
+            })?;
+            println!(
+                "Current workspace {:?}, {} terminal {}",
+                control, candidate.item["agent"], candidate.item["terminal"]
+            );
+            vec![candidate]
+        }
+    };
     let mut selected = Vec::new();
-    for i in indices {
-        let c = &candidates[i];
+    for c in candidates {
         let mut item = c.item.clone();
         let index = if c.repos.len() == 1 {
             0
@@ -275,26 +318,31 @@ pub(super) fn select_config(config: &mut Value, config_path: &Path) -> Result<Va
     }
     config["workspaces"] = json!(selected);
     validate_config(config)?;
-    let dest = std::path::absolute(config_path)?;
-    // The generated config could otherwise create or change a file after its own preview.
-    let parent = dest.parent().context("expected a config filename")?;
-    let mut existing = parent;
-    while !existing.exists() {
-        existing = existing.parent().context("missing output directory")?;
+    if let Selection::OtherWorkspaces(config_path) = selection {
+        let dest = std::path::absolute(config_path)?;
+        // The generated config could otherwise create or change a file after its own preview.
+        let parent = dest.parent().context("expected a config filename")?;
+        let mut existing = parent;
+        while !existing.exists() {
+            existing = existing.parent().context("missing output directory")?;
+        }
+        let missing = parent.strip_prefix(existing)?;
+        ensure!(!missing.components().any(|c| matches!(c, Component::ParentDir)), "create the output parent directory or use a config path without unresolved '..' components");
+        let physical_parent = existing.canonicalize()?.join(missing);
+        for item in list(&config, "workspaces")? {
+            ensure!(
+                !physical_parent.starts_with(string(item, "source")?),
+                "save the configuration outside selected worktrees"
+            );
+        }
+        preview(config).context(
+            "preview failed; resolve the reported prerequisite and run the picker again",
+        )?;
+        fs::create_dir_all(parent)?;
+        save(&dest, config)?;
+        println!("Preview passed. Saved configuration to {dest:?}.");
+    } else {
+        preview(config)?;
     }
-    let missing = parent.strip_prefix(existing)?;
-    ensure!(!missing.components().any(|c| matches!(c, Component::ParentDir)), "create the output parent directory or use a config path without unresolved '..' components");
-    let physical_parent = existing.canonicalize()?.join(missing);
-    for item in list(&config, "workspaces")? {
-        ensure!(
-            !physical_parent.starts_with(string(item, "source")?),
-            "save the configuration outside selected worktrees"
-        );
-    }
-    preview(&config)
-        .context("preview failed; resolve the reported prerequisite and run the picker again")?;
-    fs::create_dir_all(parent)?;
-    save(&dest, &config)?;
-    println!("Preview passed. Saved configuration to {dest:?}.");
     Ok(config.clone())
 }

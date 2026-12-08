@@ -118,7 +118,30 @@ pub fn run() -> Result<()> {
     if approval.try_exists()? {
         fs::remove_file(&approval)?;
     }
-    if let Some(mut destination) = pairing::saved()? {
+    let config = config_path()?;
+    let selected = guided_preview(picker::Selection::OtherWorkspaces(&config))?;
+    save(&approval, &selected)?;
+    println!("Preview complete. Use Offload selected to queue this selection.");
+    Ok(())
+}
+
+pub fn offload_here() -> Result<()> {
+    use std::io::Write;
+    let selected = guided_preview(picker::Selection::CurrentWorkspace)?;
+    print!(
+        "Queue this handoff? The selected agent will checkpoint and close on the source. [y/N] "
+    );
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        return Err(Cancelled.into());
+    }
+    queue_or_preview(selected, false)
+}
+
+fn guided_preview(selection: picker::Selection<'_>) -> Result<Value> {
+    let mut destination = if let Some(destination) = pairing::saved()? {
         println!(
             "Using paired Orca destination {}. Use pair --clear to return to SSH selection.",
             destination["orca_environment"]
@@ -128,23 +151,15 @@ pub fn run() -> Result<()> {
             report["ready"] == true,
             "Paired prerequisites failed: {report}"
         );
-        let config = config_path()?;
-        fs::create_dir_all(config.parent().context("missing configuration directory")?)?;
-        let selected = picker::select_config(&mut destination, &config)?;
-        save(&approval, &selected)?;
-        println!("Preview complete. Use Offload selected to queue this selection.");
-        return Ok(());
-    }
-    let host = hosts::pick()?;
-    let home = checked_home(&host)?;
-    let binary = Path::new(&home).join(".local/bin/orca-offload");
-    verify_helper(&host, path(&binary)?)?;
-    let config = config_path()?;
-    fs::create_dir_all(config.parent().context("missing configuration directory")?)?;
-    let selected = picker::select(&host, path(&binary)?, &config)?;
-    save(&approval, &selected)?;
-    println!("Preview complete. Use Offload selected to queue this selection.");
-    Ok(())
+        destination
+    } else {
+        let host = hosts::pick()?;
+        let home = checked_home(&host)?;
+        let binary = Path::new(&home).join(".local/bin/orca-offload");
+        verify_helper(&host, path(&binary)?)?;
+        json!({"ssh_host": host, "remote_binary": path(&binary)?})
+    };
+    picker::select_config(&mut destination, selection)
 }
 
 pub fn start() -> Result<()> {

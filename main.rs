@@ -1029,12 +1029,16 @@ fn receive(args: &[String]) -> Result<Value> {
     Ok(s)
 }
 fn source_terminals(item: &Value) -> Result<Vec<Value>> {
-    let listing = orca(&[
+    terminal_inventory(&[
         "terminal",
         "list",
         "--worktree",
         &format!("path:{}", string(item, "source")?),
-    ])?;
+    ])
+}
+
+fn terminal_inventory(args: &[&str]) -> Result<Vec<Value>> {
+    let listing = orca(args)?;
     let scope = &listing["hostScope"];
     let terminals = list(&listing, "terminals")?;
     ensure!(
@@ -1078,7 +1082,8 @@ fn check_destination_agent(config: &Value, item: &Value) -> Result<()> {
 fn source_agent(item: &Value, terminals: &[Value]) -> Result<Value> {
     let handle = string(item, "terminal")?;
     let source = Path::new(string(item, "source")?);
-    let [terminal] = terminals else {
+    let mut agents = terminals.iter().filter(|t| !t["agentIdentity"].is_null());
+    let (Some(terminal), None) = (agents.next(), agents.next()) else {
         bail!(
             "expected one local Claude or Codex terminal in {}",
             source.display()
@@ -1116,7 +1121,7 @@ fn wait_for_source_idle(handle: &str) -> Result<()> {
         "tui-idle",
         "--timeout-ms",
         "300000",
-    ])?;
+    ]).with_context(|| format!("Waiting for source terminal {handle} to become idle failed. Check its active tasks or permission prompt before retrying the batch"))?;
     let wait = &result["wait"];
     ensure!(
         wait["handle"] == handle
@@ -1136,11 +1141,17 @@ fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<()> {
     let note = dir.join("handoff.md");
     let receipt = dir.join("close-confirmed.json");
     let inventory = source_terminals(item)?;
+    let source_cleared = |rows: &[Value]| {
+        rows.iter().all(|row| {
+            row["handle"].as_str().is_some_and(|found| found != handle)
+                && row["agentIdentity"].is_null()
+        })
+    };
     if receipt.exists() {
         let closed = load(&receipt)?;
         ensure!(
             closed["handle"] == handle && closed["ptyKilled"] == true && note.is_file()
-                && inventory.is_empty(),
+                && source_cleared(&inventory),
             "source has new sessions or its saved close receipt is incomplete; inspect before resuming"
         );
         return Ok(());
@@ -1230,8 +1241,8 @@ fn checkpoint(item: &Value, dir: &Path, base: &str) -> Result<()> {
     );
     save(&receipt, close)?;
     ensure!(
-        source_terminals(item)?.is_empty(),
-        "source still has terminal sessions after close"
+        source_cleared(&source_terminals(item)?),
+        "source still has the selected terminal or an agent session after close"
     );
     Ok(())
 }
@@ -1418,8 +1429,8 @@ fn validate_cli(cmd: &str, values: &[String]) -> Result<()> {
         | "pair" => true,
         "pick" => values.len() == 3,
         "install-helpers" => values.len() == 1 || (values.len() == 3 && values[1] == "--revision"),
-        "setup" | "start-selected" | "_repos" | "--revision" | "--version" | "--help" | "-h"
-        | "_probe" | "_paired-doctor" => values.is_empty(),
+        "setup" | "offload-here" | "start-selected" | "_repos" | "--revision" | "--version"
+        | "--help" | "-h" | "_probe" | "_paired-doctor" => values.is_empty(),
         "preview" | "start" | "_worker" => values.len() == 1 && !values[0].starts_with('-'),
         "_base" => values.len() == 3,
         "_agent-doctor" => values.len() == 1 && matches!(values[0].as_str(), "codex" | "claude"),
@@ -1589,6 +1600,7 @@ fn queue_or_preview(mut c: Value, dry_run: bool) -> Result<()> {
     save(&state.join("latest.json"), &json!(name))?;
     spawn(&batch)?;
     println!("Queued batch {name}");
+    eprintln!("Check progress with `orca-offload status {name}`. A handoff is complete when every workspace reports launched. An error needs attention.");
     Ok(())
 }
 
@@ -1612,7 +1624,7 @@ fn main_command() -> Result<()> {
     let batches = state.join("batches");
     match cmd {
         "--help" | "-h" => println!(
-            "orca-offload --version | --revision | pair ENVIRONMENT ABS_RECEIVER_DIRECTORY | pair --clear | setup | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | doctor --paired [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] [--agent codex|claude] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | status [ID] [--json] | retry [ID] | abandon ID"
+            "orca-offload --version | --revision | pair ENVIRONMENT ABS_RECEIVER_DIRECTORY | pair --clear | setup | offload-here | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | doctor --paired [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] [--agent codex|claude] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | status [ID] [--json] | retry [ID] | abandon ID"
         ),
         "--revision" => println!("{}", setup::revision()),
         "pair" => pairing::pair(&args[1..])?,
@@ -1624,6 +1636,7 @@ fn main_command() -> Result<()> {
         "doctor" => doctor::cli(&args[1..])?,
         "install-helpers" => setup::install(&args[1..])?,
         "setup" => setup::run()?,
+        "offload-here" => setup::offload_here()?,
         "start-selected" => setup::start()?,
         "pick" => picker::run(&args[1..])?,
         "_repos" => picker::print_repos()?,

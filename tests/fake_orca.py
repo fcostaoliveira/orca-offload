@@ -29,18 +29,26 @@ def main():
         selector = option("--repo")
         return {"repo": {"id": selector.split(":", 1)[1], "path": settings["repos"][selector]}}
     if command == ("terminal", "list"):
-        workspace = option("--worktree").split(":", 1)[1]
-        active.write_text(workspace)
-        closed = fixture / ("closed-" + hashlib.sha256(workspace.encode()).hexdigest())
-        terminal = {"handle": "test-terminal", "executionHostId": "local",
-                    "worktreePath": workspace, "agentIdentity": settings.get("agentIdentity", "codex"),
-                    "connected": True, "writable": True, "orphaned": False,
-                    "verdict": settings.get("verdict", "live")}
-        if settings.get("omitVerdict"):
-            del terminal["verdict"]
-        terminal.update(settings.get("terminalOverrides", {}))
-        idle = workspace in settings.get("idleWorktrees", [])
-        rows = [] if closed.exists() or idle else [terminal]
+        if "--worktree" in arguments:
+            workspaces = [option("--worktree").split(":", 1)[1]]
+            active.write_text(workspaces[0])
+        else:
+            workspaces = settings["worktrees"]
+        rows = []
+        for workspace in workspaces:
+            closed = fixture / ("closed-" + hashlib.sha256(workspace.encode()).hexdigest())
+            terminal = {"handle": "test-terminal", "executionHostId": "local",
+                        "worktreePath": workspace, "agentIdentity": settings.get("agentIdentity", "codex"),
+                        "connected": True, "writable": True, "orphaned": False,
+                        "verdict": settings.get("verdict", "live")}
+            if settings.get("omitVerdict"):
+                del terminal["verdict"]
+            terminal.update(settings.get("terminalOverrides", {}))
+            idle = workspace in settings.get("idleWorktrees", [])
+            if not closed.exists() and not idle:
+                rows.append(terminal)
+            if settings.get("extraShell"):
+                rows.append(dict(terminal, handle="shell", agentIdentity=None))
         return {"terminals": rows, "totalCount": len(rows), "truncated": False,
                 "hostScope": {"hostIds": ["local"], "omittedHostIds": []}}
     if command == ("terminal", "wait"):

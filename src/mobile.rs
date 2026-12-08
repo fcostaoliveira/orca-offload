@@ -18,6 +18,7 @@ fn actions() -> Vec<Value> {
         ("preview", "Preview", "setup"),
         ("start", "Offload selected", "start-selected"),
         ("status", "Status", "status"),
+        ("here", "Offload this workspace", "offload-here"),
     ]
     .iter()
     .map(|(id, label, cmd)| {
@@ -226,7 +227,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let actions = actions();
     match args {
         [] => {
-            println!("On the source machine, run orca-offload mobile-actions --install to add all three Quick Commands.");
+            println!("On the source machine, run orca-offload mobile-actions --install to add the Offload Quick Commands.");
             println!("For manual setup in Orca Mobile, open your source control workspace → Quick Commands → Add → Terminal Command. Enable Run in new terminal.");
             for a in actions {
                 println!("{}\n{}", string(&a, "label")?, string(&a, "command")?);
@@ -236,7 +237,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         [flag] if flag == "--install" => {
             install(&actions)
                 .context("To add the commands manually, run orca-offload mobile-actions")?;
-            println!("Installed Preview, Offload selected and Status. Open Quick Commands in the control workspace on the source host.");
+            println!("Installed Offload this workspace, Preview, Offload selected and Status. Open Quick Commands on the source host.");
         }
         _ => bail!("usage: orca-offload mobile-actions [--install|--json]"),
     }
