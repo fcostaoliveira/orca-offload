@@ -119,6 +119,23 @@ When **Status** reports `launched`, switch your phone to the destination server.
 - Independent batches use separate worker locks. SSH and Orca RPCs have deadlines; set `ORCA_OFFLOAD_RPC_TIMEOUT_SECONDS` in the invoking environment to a value from 1 to 3600 seconds to override them for slow hosts. Inspect ambiguous remote results before resuming locally.
 - The [live continuation test](tests/LIVE.md) checks a distinct receipt written by each remote agent in the expected workspace. This verifies actual agent work beyond Git restore and Orca's launch acknowledgement.
 
+CI runs the receiver contract tests with Node 22, including its worker registration,
+detached runner, command allowlist and bounded output. These use local synthetic
+fixtures; they do not prove a real Orca SDK mount or a two-host agent continuation.
+The live continuation test remains an explicit, manually authorized check.
+
+The Publication audit runs on every PR. Rust push/tag builds call that same workflow
+at their own commit, and release publication requires both that audit and all four
+installed-artifact jobs to succeed. Its required checks cover action pins, receiver
+contracts, source history secrets and locked Rust dependencies. Historical GitHub
+records/logs/artifacts are a separate manual, bounded snapshot: only completed runs
+are inspected, the current run is excluded, and no workflow waits for another run.
+All third-party actions are pinned to official release commit SHAs with version
+comments; `python3 scripts/check_workflows.py` (PyYAML 6.0.3) enforces pins and the
+release dependency graph. When updating a pin, verify the version tag and peeled
+commit in the official `actions/<name>` repository rather than copying a SHA from
+an issue or third-party example.
+
 ## Test locally
 
 The native acceptance suite exercises the release helper. Two additional SSH cases require the loopback SSH fixture described in `tests/setup_ci_ssh.sh`. With `OFFLOAD_TEST_BINARY` unset, discovery runs the legacy Python reference tests and skips the native-only cases.

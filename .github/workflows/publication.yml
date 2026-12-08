@@ -1,19 +1,41 @@
 name: Publication audit
 on:
   workflow_dispatch:
-  push:
-    paths: ['.github/workflows/publication.yml', 'Cargo.toml', 'Cargo.lock']
+  workflow_call:
+  pull_request:
 permissions:
   contents: read
-  actions: read
-  pull-requests: read
-  issues: read
 jobs:
+  policy:
+    name: Workflow policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install PyYAML==6.0.3
+      - run: python3 scripts/check_workflows.py
+      - run: python3 -m unittest discover -s scripts/tests -v
+
+  receiver:
+    name: Receiver contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - run: node --experimental-strip-types --test receiver/worker.test.ts receiver/contract.test.mjs
+
   disclosure:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -22,19 +44,42 @@ jobs:
       - name: Inspect reachable history
         run: |
           "$(go env GOPATH)/bin/gitleaks" git --redact --no-banner --log-opts="--all --full-history -m" .
+
+  retained-output:
+    # Historical records are a separate manual, bounded snapshot. They must
+    # never wait on this run, its caller, or other in-flight workflows.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      issues: read
+    steps:
+      - name: Install pinned secret scanner
+        run: go install github.com/zricethezav/gitleaks/v8@v8.24.3
       - name: Inspect collaboration records and retained Actions output
         env:
           GH_TOKEN: ${{ github.token }}
         shell: python
         run: |
-          import io, json, os, pathlib, subprocess, tarfile, tempfile, time, zipfile
+          import io, json, os, pathlib, subprocess, tarfile, tempfile, zipfile
           root = pathlib.Path(tempfile.mkdtemp())
           repo = "repos/" + os.environ["GITHUB_REPOSITORY"]
           def api(endpoint):
-              return subprocess.check_output(["gh", "api", repo + endpoint])
+              # Bound download size in memory; kill a producer at the boundary.
+              with subprocess.Popen(["gh", "api", repo + endpoint], stdout=subprocess.PIPE) as process:
+                  try:
+                      data = process.stdout.read(128*1024*1024 + 1)
+                      if len(data) > 128*1024*1024: raise ValueError("oversize audit download")
+                      if process.wait(timeout=60): raise subprocess.CalledProcessError(process.returncode, "gh api")
+                      return data
+                  finally:
+                      if process.poll() is None: process.kill()
           def rows(endpoint, key=None):
-              pages = json.loads(subprocess.check_output(["gh","api","--paginate","--slurp",repo + endpoint]))
-              return [row for page in pages for row in (page[key] if key else page)]
+              page = json.loads(api(endpoint))
+              return page[key] if key else page
           for name in ("issues", "issues/comments", "pulls/comments", "comments", "releases"):
               endpoint = "/" + name + ("?state=all&per_page=100" if name=="issues" else "?per_page=100")
               content = rows(endpoint)
@@ -42,11 +87,15 @@ jobs:
           from threading import Lock
           guard=Lock()
           counter = 0
+          expanded = 0
           def store(data):
-              global counter
+              global counter, expanded
               if len(data) > 128*1024*1024: raise ValueError("oversize audit member")
               with guard:
+                  expanded += len(data)
+                  if expanded > 512*1024*1024: raise ValueError("audit expanded-byte budget exceeded")
                   counter += 1
+                  if counter > 10000: raise ValueError("audit member budget exceeded")
                   target = root / str(counter)
               target.write_bytes(data)
               if b"\x00" in data[:8192]:
@@ -69,13 +118,10 @@ jobs:
           from concurrent.futures import ThreadPoolExecutor
           def scan_run(run):
               rid = run["id"]
-              if int(rid)>=int(os.environ["GITHUB_RUN_ID"]): return (0,0)
+              if str(rid) == os.environ["GITHUB_RUN_ID"] or run["status"] != "completed": return (0,0)
               ep = "/actions/runs/" + str(rid)
-              while run["status"] != "completed":
-                  time.sleep(5)
-                  run=json.loads(api(ep))
               scanned = empty = 0
-              for attempt in range(1,run["run_attempt"]+1):
+              for attempt in range(max(1,run["run_attempt"]-2),run["run_attempt"]+1):
                   prefix=ep + "/attempts/" + str(attempt)
                   try:
                       unpack(api(prefix+"/logs"))
@@ -86,21 +132,21 @@ jobs:
                       empty += 1
               return scanned,empty
           with ThreadPoolExecutor(max_workers=4) as pool:
-              counts=list(pool.map(scan_run,runs))
+              counts=list(pool.map(scan_run,runs[:20]))
           audited=sum(pair[0] for pair in counts)
           empty=sum(pair[1] for pair in counts)
           artifacts=rows("/actions/artifacts?per_page=100", "artifacts")
-          kept=[a for a in artifacts if not a["expired"]]
+          kept=[a for a in artifacts if not a["expired"] and str(a.get("workflow_run",{}).get("id")) != os.environ["GITHUB_RUN_ID"]][:20]
           for artifact in kept:
               unpack(api("/actions/artifacts/"+str(artifact["id"])+"/zip"),True)
-          print(f"Scanned {audited} run archives, {empty} runs without steps, {len(kept)} retained artifacts and {counter} expanded members.")
+          print(f"Bounded snapshot (first API page, up to 20 runs/20 artifacts): {audited} run archives, {empty} runs without steps, {len(kept)} retained artifacts and {counter} expanded members; this is not a complete historical audit.")
           scanner=pathlib.Path.home()/"go/bin/gitleaks"
           subprocess.run([scanner,"dir","--redact","--no-banner",root],check=True)
   dependencies:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - name: Compare locked crates with the RustSec advisory database

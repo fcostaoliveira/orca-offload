@@ -65,3 +65,9 @@ class NativeArchiveTests(unittest.TestCase):
 
     def test_archive_member_count_limit(self):
         self.assert_preflight_rejects([], "too many ZIP members", extra_members=4096)
+
+    def test_noncanonical_manifest_paths_are_rejected(self):
+        for name, error in (("../fixture", "invalid file path"), (".GIT/fixture", "invalid file path"),
+                            ("notes//fixture", "invalid archive path"), ("notes/./fixture", "invalid archive path")):
+            with self.subTest(name=name):
+                self.assert_preflight_rejects([name], error)

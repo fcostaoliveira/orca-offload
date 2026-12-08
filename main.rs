@@ -670,6 +670,8 @@ fn open_archive(mut file: File) -> Result<ZipArchive<File>> {
 
 fn inspect_archive(z: &mut ZipArchive<File>) -> Result<Value> {
     use std::collections::HashSet;
+    // ZipArchive indexes by name, so iteration alone cannot see duplicates.
+    ensure!(!z.has_duplicate_names(), "duplicate ZIP member");
     ensure!(z.len() <= MAX_ARCHIVE_MEMBERS, "too many ZIP members");
     let mut actual = HashSet::new();
     let mut expanded = 0u64;
@@ -1733,6 +1735,10 @@ impl std::fmt::Display for Cancelled {
 }
 
 impl std::error::Error for Cancelled {}
+
+#[cfg(test)]
+#[path = "src/boundary_tests.rs"]
+mod boundary_tests;
 
 fn main() {
     if let Err(e) = main_command() {
