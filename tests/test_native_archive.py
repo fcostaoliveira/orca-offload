@@ -46,6 +46,11 @@ class NativeArchiveTests(unittest.TestCase):
         self.assertFalse((self.server_home / ".orca-offload" / "incoming" / transfer / "state.json").exists())
         self.assertFalse((self.root / "launches").exists())
 
+    def test_disallows_empty_and_dot_path_segments(self):
+        for name in ("notes//today.md", "notes/./today.md"):
+            with self.subTest(name=name):
+                self.assert_preflight_rejects([name], "invalid file path")
+
     def test_file_directory_collision_preflight(self):
         self.assert_preflight_rejects(["notes/today.md", "notes"], "file/directory collision")
 

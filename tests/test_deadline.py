@@ -15,6 +15,11 @@ class RpcDeadlineTests(unittest.TestCase):
     start = test_offload.OffloadTests.start
     wait = test_offload.OffloadTests.wait
 
+    def test_unbounded_timeout_is_rejected_before_launching_rpc(self):
+        self.env["ORCA_OFFLOAD_RPC_TIMEOUT_SECONDS"] = "3601"
+        result = self.cli("preview", self.config, success=False)
+        self.assertIn(b"between 1 and 3600", result.stderr)
+
     def test_stalled_remote_base_leaves_session_open_and_next_item_launches(self):
         self.env["ORCA_OFFLOAD_RPC_TIMEOUT_SECONDS"] = "5"
         stalled = self.root / "stalled source"

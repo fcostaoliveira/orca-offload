@@ -86,8 +86,8 @@ fi
 if "$offload_orca" plugin dev load "$offload_share/receiver" --json > "$offload_tmp/load.json" 2>&1; then
     :
 else
-    cat "$offload_tmp/load.json"
-    offload_approval=$(awk 'match($0,/ap1-[a-zA-Z0-9_-]+/) { print substr($0,RSTART,RLENGTH) }' "$offload_tmp/load.json" | sort -u)
+    awk '{ gsub(/ap1-[a-zA-Z0-9_-]+/, "[approval fingerprint]"); print }' "$offload_tmp/load.json"
+    offload_approval=$(awk '{ while (match($0,/ap1-[a-zA-Z0-9_-]+/)) { print substr($0,RSTART,RLENGTH); $0=substr($0,RSTART+RLENGTH) } }' "$offload_tmp/load.json" | sort -u)
     [ -n "$offload_approval" ] && [ "$(printf '%s\n' "$offload_approval" | wc -l | tr -d ' ')" -eq 1 ] || {
         echo 'Files installed, but Orca could not load the receiver. Run this installer from an Orca terminal after resolving the error above.' >&2; exit 1;
     }

@@ -68,6 +68,12 @@ class PickerTests(unittest.TestCase):
         self.assertIn('Selected untracked: "selected file"', output)
         self.assertNotIn("ignored-secret", output)
 
+    def test_non_http_userinfo_is_rejected_without_printing_it(self):
+        self.git(self.source, "remote", "set-url", "origin", "ftp://fixture-user@example.invalid/repo")
+        r = self.pick("", success=False)
+        self.assertIn(b"remove embedded credentials", r.stderr)
+        self.assertNotIn(b"fixture-user", r.stderr)
+
     def test_unmatched_origin_explains_missing_prerequisite(self):
         self.git(self.repo, "remote", "set-url", "origin", "unmatched")
         r = self.pick("", success=False)

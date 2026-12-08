@@ -104,6 +104,17 @@ class ReleaseInstall(unittest.TestCase):
         self.assertIn("non-regular", self.run_install(success=False).stderr)
         self.assertFalse((self.home / ".local/bin/orca-offload").exists())
 
+    def test_two_distinct_fingerprints_on_one_line_stop_install(self):
+        orca = self.bin / "fake-orca"
+        orca.write_text("#!/bin/sh\necho 'ap1-fixtureA and ap1-fixtureB'\nexit 3\n")
+        orca.chmod(0o755)
+        result = subprocess.run(["sh", str(self.assets / "install.sh")],
+                                env=dict(self.env, ORCA_CLI_COMMAND=str(orca)),
+                                capture_output=True, text=True, timeout=15, start_new_session=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not load the receiver", result.stderr)
+        self.assertNotIn("ap1-fixture", result.stdout + result.stderr)
+
     def test_setup_never_approves_receiver_without_person(self):
         orca = self.bin / "fake-orca"
         orca.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/orca-calls"\n'

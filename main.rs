@@ -59,7 +59,29 @@ fn save(p: &Path, v: &Value) -> Result<()> {
     Ok(())
 }
 fn state() -> Result<PathBuf> {
-    Ok(PathBuf::from(env::var("HOME")?).join(".orca-offload"))
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let dir = PathBuf::from(env::var("HOME")?).join(".orca-offload");
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&dir)
+    {
+        Ok(file) => {
+            let metadata = file.metadata()?;
+            ensure!(
+                metadata.uid() == unsafe { libc::geteuid() },
+                "offload state directory belongs to another account"
+            );
+            if metadata.mode() & 0o777 != 0o700 {
+                file.set_permissions(fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("opening private state directory {dir:?}"))
+        }
+    }
+    Ok(dir)
 }
 fn lock(p: &Path) -> Result<File> {
     let f = OpenOptions::new().create(true).append(true).open(p)?;
@@ -95,7 +117,10 @@ fn rpc_output(cmd: &mut Command, default_seconds: u64) -> Result<std::process::O
         Err(env::VarError::NotPresent) => default_seconds,
         Err(e) => return Err(e.into()),
     };
-    ensure!(seconds > 0, "RPC timeout must be positive");
+    ensure!(
+        (1..=3600).contains(&seconds),
+        "RPC timeout must be between 1 and 3600 seconds"
+    );
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
     let mut child = cmd
@@ -232,16 +257,26 @@ fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> {
 }
 fn transfer_origin(root: &Path) -> Result<String> {
     let origin = g(root, &["remote", "get-url", "origin"])?;
-    if let Some((scheme, address)) = origin.split_once("://") {
-        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-            let authority = address.split('/').next().unwrap_or_default();
-            ensure!(
-                !authority.contains('@') && !address.contains(['?', '#']),
-                "remove embedded HTTP credentials, query or fragment from the Git origin before transfer"
-            );
-        }
+    if let Some((_, address)) = origin.split_once("://") {
+        let authority = address.split('/').next().unwrap_or_default();
+        ensure!(
+            !authority.contains('@') && !address.contains(['?', '#']),
+            "remove embedded credentials, query or fragment from the Git origin before transfer"
+        );
     }
     Ok(origin)
+}
+
+fn valid_repo_id(id: &str) -> Result<()> {
+    ensure!(
+        id.len() <= 256
+            && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+        "invalid destination repository ID"
+    );
+    Ok(())
 }
 
 fn valid_commit_id(value: &str) -> bool {
@@ -318,7 +353,10 @@ fn diff(root: &Path, staged: bool, to: &Path) -> Result<()> {
 fn safe_relative(name: &str) -> Result<()> {
     let p = Path::new(name);
     ensure!(
-        !name.is_empty()
+        !name.contains('\0')
+            && name
+                .split('/')
+                .all(|segment| !segment.is_empty() && segment != ".")
             && p.components()
                 .all(|x| matches!(x,Component::Normal(s) if !s.eq_ignore_ascii_case(".git"))),
         "invalid file path"
@@ -734,10 +772,6 @@ fn inspect_archive(z: &mut ZipArchive<File>) -> Result<Value> {
     for (index, entry) in list(&manifest, "untracked")?.iter().enumerate() {
         let name = string(entry, "name")?;
         safe_relative(name)?;
-        ensure!(
-            !name.contains('\0') && name.split('/').all(|s| !s.is_empty() && s != "."),
-            "invalid archive path"
-        );
         ensure!(paths.insert(name), "duplicate untracked path");
         let mode = entry["mode"].as_u64().context("invalid file mode")?;
         ensure!(mode <= 0o777, "invalid file mode");
@@ -865,6 +899,7 @@ fn receive(args: &[String]) -> Result<Value> {
         "expected transfer, repo id, path and checksum"
     );
     let (transfer, repo, repo_path, checksum) = (&args[0], &args[1], Path::new(&args[2]), &args[3]);
+    valid_repo_id(repo)?;
     let dir = state()?.join("incoming").join(valid_id(transfer)?);
     fs::create_dir_all(&dir)?;
     let _lock = lock(&dir.join("lock"))?;
@@ -1511,7 +1546,7 @@ fn validate_config(c: &Value) -> Result<()> {
         "config",
     )?;
     if c.get("orca_environment").is_some() {
-        pairing::validate(c)?;
+        pairing::validate_saved_host(c)?;
     } else {
         ensure!(
             c.get("orca_receiver").is_none(),
@@ -1544,6 +1579,7 @@ fn validate_config(c: &Value) -> Result<()> {
         for key in ["source", "terminal", "remote_repo_id", "remote_repo_path"] {
             config_string(item, key)?;
         }
+        valid_repo_id(string(item, "remote_repo_id")?)?;
         if item.get("include_untracked").is_some() {
             let mut seen = std::collections::HashSet::new();
             for entry in list(item, "include_untracked")? {

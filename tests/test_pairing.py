@@ -90,6 +90,15 @@ class PairingTests(unittest.TestCase):
         self.request(dict(op="seal", id=uid))
         return uid
 
+    def test_only_saved_host_ids_can_be_queued(self):
+        config = self.paired(workspaces=[self.item])
+        config["orca_environment"] = "fixture-unsaved-value"
+        self.config.write_text(json.dumps(config))
+        result = self.cli("start", self.config, success=False)
+        self.assertIn(b"saved Orca environment ID", result.stderr)
+        self.assertNotIn(b"fixture-unsaved-value", result.stderr)
+        self.assertFalse((self.client_home / ".orca-offload/batches").exists())
+
     def test_pair_pins_id_checks_revision_and_invalidates_selection(self):
         state = self.client_home / ".orca-offload"
         state.mkdir()

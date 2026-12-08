@@ -33,6 +33,26 @@ class InputReviewTests(unittest.TestCase):
         self.assertIn(message, result.stderr)
         self.assertFalse((self.home / ".orca-offload").exists())
 
+    def test_existing_state_directory_repaired_but_symlink_untouched(self):
+        state = self.home / ".orca-offload"
+        state.mkdir()
+        state.chmod(0o755)
+        def status():
+            return subprocess.run([os.environ["OFFLOAD_TEST_BINARY"], "status"],
+                                  env=dict(os.environ, HOME=str(self.home)), capture_output=True)
+        status()
+        self.assertEqual(state.stat().st_mode & 0o777, 0o700)
+        target = self.home / "other"
+        state.rename(target)
+        target.chmod(0o755)
+        state.symlink_to(target)
+        self.assertIn(b"opening private state directory", status().stderr)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+
+    def test_repository_selector_rejects_a_path(self):
+        self.batch["workspaces"][0]["remote_repo_id"] = "invalid/path"
+        self.rejected("start", self.config, message="invalid destination repository ID")
+
     def test_terminal_errors_strip_control_characters(self):
         r = subprocess.run([os.environ["OFFLOAD_TEST_BINARY"], "unknown\rsubcommand"], env=dict(os.environ, HOME=str(self.home)), capture_output=True)
         self.assertNotEqual(r.returncode, 0)
