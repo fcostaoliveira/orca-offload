@@ -22,7 +22,9 @@ For access between networks, see [Minimal Tailscale setup](TAILSCALE.md). It cov
 
 ## Start from your phone
 
-Open a separate **control workspace** on the source computer in Orca Mobile. Run these commands in its terminal. Keep the control workspace open throughout the rehearsal.
+For a single workspace, open it on the source and choose **Offload this workspace** (`orca-offload offload-here`) from a shell. The command previews that workspace’s sole Claude or Codex terminal, shows its destination, and asks before queuing the handoff. Shell tabs can stay open. Choose **Status** to follow the batch. A workspace is ready on the destination when it reports `launched` and a `worktree_id`; an `error` in a phase means the last attempt stopped there.
+
+For a batch or a rehearsal, open a separate **control workspace** on the source computer in Orca Mobile. Run the following commands in its terminal.
 
 1. Install a source helper from a successful Rust build for this revision, or build the checked-out revision with the commands below. Install the Mobile actions once:
 
@@ -30,7 +32,7 @@ Open a separate **control workspace** on the source computer in Orca Mobile. Run
    "$HOME/.local/bin/orca-offload" mobile-actions --install
    ```
 
-   If your Orca version cannot install Quick Commands programmatically, run `mobile-actions` without flags for the three entries to copy into **Quick Commands → Terminal Command**.
+   If your Orca version cannot install Quick Commands programmatically, run `mobile-actions` without flags for the entries to copy into **Quick Commands → Terminal Command**.
 
 2. For a disposable rehearsal in the current repository, run:
 

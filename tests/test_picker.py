@@ -128,6 +128,15 @@ class PickerTests(unittest.TestCase):
         self.assertNotIn("idle 0", errors + result.stdout.decode())
         self.assertNotIn("Skipping", errors)
 
+    def test_workspace_discovery_uses_one_global_terminal_inventory(self):
+        self.orca.write_text(self.orca.read_text().replace(
+            'if command == ("terminal", "list"):',
+            'if command == ("terminal", "list"):\n        append("terminal-lookups", "scoped" if "--worktree" in arguments else "global")'
+        ))
+        result = self.pick("q\n")
+        self.assertIn(b"Select workspace numbers", result.stdout)
+        self.assertEqual((self.root / "terminal-lookups").read_text().splitlines(), ["global"])
+
     def test_control_is_never_offered_even_through_symlink(self):
         self.settings["worktrees"] = [str(self.root / "control-link")]
         self.pick("", success=False)

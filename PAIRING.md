@@ -76,10 +76,11 @@ your phone through Orca Relay is not proof of this desktop-to-desktop route.
    ```
 
    Run one of these commands, inspect the reported agent terminal, and answer its trust prompt yourself.
-   Keep a separate control workspace open. From it, **Preview** / `setup` uses
+   For a single workspace, open **Offload this workspace** (`orca-offload offload-here`) there, review the agent and destination, and confirm to queue it.
+   For batch selection, keep a separate control workspace open. From it, **Preview** / `setup` uses
    the saved paired destination. Preview uploads a disposable throughput probe
    but does not transfer your workspace or close its agent. Only **Offload
-   selected** starts the selected handoff.
+   selected** starts a handoff saved by **Preview**.
 
 `pair --clear` removes Offload's preference and invalidates the previous Preview,
 returning `setup` to SSH selection. It does not revoke the Orca pairing grant or

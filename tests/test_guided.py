@@ -63,6 +63,22 @@ esac
                     self.assertEqual(approval.read_text(), "{}")
         self.preview()
 
+    def test_offload_here_confirms_current_agent_with_shell_open(self):
+        self.settings.update(control=str(self.source), extraShell=True, worktrees=[])
+        (self.root / "orca.json").write_text(json.dumps(self.settings))
+        host = b"m\nLinux builder\nbuilder@ci\n"
+        self.cli("offload-here", payload=host + b"\nno\n")
+        batches = self.client_home / ".orca-offload/batches"
+        self.assertFalse(batches.exists())
+        self.assertFalse(self.saved.exists())
+        result = self.cli("offload-here", payload=host + b"\nyes\n")
+        self.assertIn(b"Current workspace", result.stdout)
+        batch = batches / result.stdout.decode().split()[-1]
+        rows = self.wait(batch, lambda rows: any(r.get("error") or r["phase"] == "launched" for r in rows))
+        row, = rows.values()
+        self.assertEqual(row["phase"], "launched", row)
+        self.assertEqual((self.root / "closed").read_text().splitlines(), ["test-terminal"])
+
     def test_phone_only_host_through_launch_and_status(self):
         self.preview()
         self.assertEqual(json.loads(self.saved.read_text())["workspaces"][0]["include_untracked"], [])
