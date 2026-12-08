@@ -34,14 +34,14 @@ mod review;
 #[path = "src/rpc.rs"]
 mod rpc;
 use rpc::rpc_output;
+#[path = "src/executables.rs"]
+mod executables;
 #[path = "src/setup.rs"]
 mod setup;
 #[path = "src/submodules.rs"]
 mod submodules;
 #[path = "src/transport.rs"]
 mod transport;
-#[path = "src/executables.rs"]
-mod executables;
 
 // Keep untrusted diagnostic text on one line when rendering it in a terminal.
 fn clean(text: &str) -> String {

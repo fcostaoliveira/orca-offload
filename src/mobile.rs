@@ -15,9 +15,13 @@ use std::{
 
 fn actions() -> Result<Vec<Value>> {
     let profile = crate::executables::profile_path()?;
-    let helper = PathBuf::from(env::var_os("HOME").context("missing HOME")?).join(".local/bin/orca-offload");
-    let prefix = format!("{} _quick {}", crate::executables::quote(crate::path(&helper)?),
-        crate::executables::quote(crate::path(&profile)?));
+    let helper =
+        PathBuf::from(env::var_os("HOME").context("missing HOME")?).join(".local/bin/orca-offload");
+    let prefix = format!(
+        "{} _quick {}",
+        crate::executables::quote(crate::path(&helper)?),
+        crate::executables::quote(crate::path(&profile)?)
+    );
     Ok([
         ("preview", "Preview", "setup"),
         ("start", "Offload selected", "start-selected"),
@@ -250,7 +254,9 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             let p = crate::executables::prepare(flag == "--refresh-executables")?;
             println!("Pinned Quick Command executables in {}", p.display());
         }
-        _ => bail!("usage: orca-offload mobile-actions [--install|--json|--prepare|--refresh-executables]"),
+        _ => bail!(
+            "usage: orca-offload mobile-actions [--install|--json|--prepare|--refresh-executables]"
+        ),
     }
     Ok(())
 }
