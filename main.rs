@@ -337,15 +337,27 @@ fn diff_hash(root: &Path, staged: bool, limit: u64) -> Result<String> {
     ensure!(status.success(), "git diff verification failed ({status})");
     Ok(format!("{:x}", checksum.finalize()))
 }
+fn is_git_metadata_component(name: &str) -> bool {
+    // Match Git's is_hfs_dotgit/next_hfs_char, not general Unicode folding.
+    // Apply on both hosts so a Linux selection remains safe to send to macOS.
+    // Git v2.52.0, utf8.c (9a2fb147f2c61d0cab52c883e7e26f5b7948e3ed).
+    name.chars()
+        .filter(|c| {
+            !matches!(*c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' |
+                '\u{206a}'..='\u{206f}' | '\u{feff}')
+        })
+        .map(|c| c.to_ascii_lowercase())
+        .eq(".git".chars())
+}
+
 fn safe_relative(name: &str) -> Result<()> {
     let p = Path::new(name);
     ensure!(
         !name.contains('\0')
-            && name
-                .split('/')
-                .all(|segment| !segment.is_empty() && segment != ".")
-            && p.components()
-                .all(|x| matches!(x,Component::Normal(s) if !s.eq_ignore_ascii_case(".git"))),
+            && name.split('/').all(|segment| {
+                !segment.is_empty() && segment != "." && !is_git_metadata_component(segment)
+            })
+            && p.components().all(|x| matches!(x, Component::Normal(_))),
         "invalid file path"
     );
     Ok(())
