@@ -1303,6 +1303,10 @@ fn work(batch: &Path) -> Result<()> {
                     }
                     return Ok(());
                 }
+                if let Some(record) = s.as_object_mut() {
+                    record.remove("next_step");
+                    record.remove("error");
+                }
                 s["phase"] = json!("checkpointed");
                 save(&record, &s)?;
             }

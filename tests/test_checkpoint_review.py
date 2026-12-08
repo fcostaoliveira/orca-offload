@@ -143,9 +143,7 @@ class CheckpointReviewTests(unittest.TestCase):
         self.assert_source_open()
 
     def test_uncertain_checkpoint_request_is_not_sent_again_on_retry(self):
-        self.orca.write_text(self.orca.read_text().replace(
-            'Path(note_path).write_text(settings.get(',
-            'sys.exit("Fixture checkpoint acknowledgement lost")\n        Path(note_path).write_text(settings.get('))
+        self.settings(loseCheckpointReply=True)
         batch = self.start()
         self.wait(batch, lambda rows: any(r.get("error") for r in rows))
         self.finished_worker(batch)

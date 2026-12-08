@@ -92,6 +92,10 @@ class GitRestoreTests(unittest.TestCase):
     def prompts(self):
         return [json.loads(line) for line in (self.root / "prompts").read_text().splitlines()]
 
+    def submodule_warning(self):
+        state, = (self.server_home / ".orca-offload/incoming").glob("*/state.json")
+        return json.loads(state.read_text())["submodule_warning"]
+
     def test_clean_submodule_transfers_at_recorded_commit(self):
         self.add_submodule()
         preview = self.cli("preview", self.config).stdout.decode()
@@ -100,21 +104,20 @@ class GitRestoreTests(unittest.TestCase):
         self.assertEqual((restored / "lib" / "module.txt").read_text(), "submodule content\n")
         self.assertEqual(self.git(restored, "submodule", "status").decode()[:1], " ")
         self.assertEqual(self.git(restored, "show", ":story"), b"staged\n")
-        self.assertNotIn("could not be initialized", self.prompts()[-1])
+        self.assertIsNone(self.submodule_warning())
 
     def test_unreachable_submodule_remote_still_launches_with_instructions(self):
         self.add_submodule(destination_can_fetch=False)
         restored = self.restored_worktree()
         self.assertFalse((restored / "lib" / "module.txt").exists())
         self.assertIn("submodule_warning", self.prompts()[-1])
-        state = next((self.server_home / ".orca-offload/incoming").glob("*/state.json"))
-        self.assertIn("Submodules lib could not be initialized", json.loads(state.read_text())["submodule_warning"])
+        self.assertIn("Submodules lib could not be initialized", self.submodule_warning())
 
     def test_new_submodule_requires_destination_review(self):
         self.add_submodule(trusted=False)
         restored = self.restored_worktree()
         self.assertFalse((restored / "lib" / "module.txt").exists())
-        self.assertIn("trusted commit", self.prompts()[-1])
+        self.assertIn("trusted commit", self.submodule_warning())
 
     def test_git_config_cannot_enable_local_file_submodule_transport(self):
         self.add_submodule(destination_can_fetch=False)
@@ -125,14 +128,14 @@ class GitRestoreTests(unittest.TestCase):
             "GIT_ALLOW_PROTOCOL='file')")))
         restored = self.restored_worktree()
         self.assertFalse((restored / "lib" / "module.txt").exists())
-        self.assertIn("could not be initialized", self.prompts()[-1])
+        self.assertIn("could not be initialized", self.submodule_warning())
 
     def test_custom_ssh_command_defers_initialization_without_running_it(self):
         self.add_submodule()
         self.git(self.repo, "config", "core.sshCommand", "fixture-custom-ssh")
         restored = self.restored_worktree()
         self.assertFalse((restored / "lib" / "module.txt").exists())
-        self.assertIn("custom Git SSH commands require manual", self.prompts()[-1])
+        self.assertIn("custom Git SSH commands require manual", self.submodule_warning())
 
     def test_submodule_ssh_keeps_git_port_arguments_and_pins_policy(self):
         from test_transport_policy import POLICY
@@ -142,6 +145,11 @@ class GitRestoreTests(unittest.TestCase):
                  "ssh://fixture-user@fixture.invalid:2222/library")
         self.git(self.source, "commit", "-m", "Trusted SSH fixture", "--", ".gitmodules")
         self.trust_source_commit()
+        # Exercise only Git's SSH command here. The other handoff tests use
+        # the configured loopback SSH daemon in the hosted transport suite.
+        config = json.loads(self.config.read_text())
+        config["ssh_host"] = "local-test"
+        self.config.write_text(json.dumps(config))
         # Record argv only. This substitute never opens a connection.
         ssh = self.root / "ssh"
         ssh.write_text("#!/usr/bin/env python3\nimport json, os, sys\nfrom pathlib import Path\n"
@@ -161,7 +169,7 @@ class GitRestoreTests(unittest.TestCase):
             metadata.write("\n# source-only metadata change\n")
         restored = self.restored_worktree()
         self.assertFalse((restored / "lib" / "module.txt").exists())
-        self.assertIn(".gitmodules differs", self.prompts()[-1])
+        self.assertIn(".gitmodules differs", self.submodule_warning())
 
     def test_trusted_http_submodule_initializes_without_file_opt_in(self):
         import functools
@@ -221,7 +229,7 @@ class GitRestoreTests(unittest.TestCase):
         restored = self.restored_worktree()
         self.assertEqual((restored / "lib" / "module.txt").read_text(), "submodule content\n")
         self.assertFalse((restored / "lib" / "nested" / "nested.txt").exists())
-        self.assertIn(".gitmodules differs", self.prompts()[-1])
+        self.assertIn(".gitmodules differs", self.submodule_warning())
 
     def test_uninitialized_submodule_is_not_required_on_destination(self):
         self.add_submodule()

@@ -49,6 +49,8 @@ class OffloadTests(unittest.TestCase):
             executable.chmod(0o700)
         self.server = self.root / "server entry.py"
         binary = os.environ.get("OFFLOAD_TEST_BINARY")
+        if binary:
+            (self.root / "native-helper").touch()
         self.program = [str(Path(binary).resolve())] if binary else [sys.executable, str(SCRIPT)]
         self.server.write_text(
             "#!/usr/bin/env python3\nimport os, runpy, sys\n"

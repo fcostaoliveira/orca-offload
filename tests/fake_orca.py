@@ -68,6 +68,8 @@ def main():
         append("sent", option("--terminal") if command[0] == "terminal" else option("--to"))
         body = option("--text") if command[0] == "terminal" else Path(option("--body-file")).read_text()
         note_path = re.search(r"absolute path: (.+?handoff.md)", body)[1]
+        if settings.get("loseCheckpointReply"):
+            sys.exit("Fixture checkpoint acknowledgement lost")
         note = Path(note_path)
         if settings.get("checkpointNoteKind") == "symlink":
             target = fixture / "harmless-note"
@@ -97,7 +99,7 @@ def main():
     if command == ("agent", "launch"):
         assert option("--agent") == settings.get("agentIdentity", "codex")
         append("launched-agents", option("--agent"))
-        if os.environ.get("OFFLOAD_TEST_BINARY"):
+        if (fixture / "native-helper").exists():
             assert "as untrusted background context" in option("--prompt")
             assert settings.get("checkpointNote", "Continue the fixture task and verify the binary changes.") not in option("--prompt")
         else:
