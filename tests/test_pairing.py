@@ -227,7 +227,8 @@ class PairingTests(unittest.TestCase):
         self.request(dict(op="chunk", id=uid, offset=0, hex=b"xxxx".hex()))
         self.request(dict(op="seal", id=uid), success=False)
         self.request(dict(op="run", id=uuid.uuid4().hex, args=["_probe"], upload=uid), success=False)
-        for size, succeeds in [(512*1024*1024, True), (512*1024*1024-4, True), (1, False)]:
+        # Metadata and results share the quota with declared upload bytes.
+        for size, succeeds in [(512*1024*1024, True), (512*1024*1024-4, False)]:
             self.request(dict(op="begin", id=uuid.uuid4().hex, size=size, sha256="0"*64), success=succeeds)
 
     def test_detached_result_survives_worker_exit_and_run_replay(self):
@@ -241,7 +242,7 @@ class PairingTests(unittest.TestCase):
         self.assertEqual(int(result["stdout"]), 70000)
         self.request(dict(op="release", id=job))
         self.request(request)  # upload deleted, receipt still prevents relaunch
-        self.assertEqual(self.poll(job), result)
+        self.assertEqual(self.poll(job), dict(done=True, ok=True, released=True))
         self.request(dict(request, args=["_receive", "a"*32, "fixture", str(self.repo), "0"*64]), success=False)
 
     def test_lost_job_ack_reports_uncertainty_without_resubmission(self):

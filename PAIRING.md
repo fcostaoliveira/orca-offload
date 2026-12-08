@@ -111,13 +111,43 @@ before using batch retry. A runner or machine crash can leave an unresolved job;
 it is not automatically restarted. The existing receiver refuses to repeat an
 uncertain workspace creation/agent launch.
 
-Successful jobs release their uploaded blobs and retain receipts. Failed or
-interrupted uploads stay for inspection. Upload reservations are limited to
-1 GiB and jobs to 1,024. After checking that no transfer/runner is active, remove
-obsolete job and upload directories manually to reclaim capacity. Removing a
-receipt also removes its job-ID replay protection; do not do so while requests
-may still be in flight. Both endpoints must remain running for a transfer;
+Successful jobs release their uploaded blobs and full job directories after
+committing compact request-hash receipts in `paired/receipts/ID`. Repeated `run`
+and `release` requests remain safe; polling a released job returns
+`{done:true,ok:true,released:true}` without its discarded stdout. Release only
+after consuming the result. Receipts are never automatically evicted.
+
+Failed or interrupted jobs/uploads stay for inspection. The 1 GiB quota includes
+state files, declared upload bytes, bounded result reservations, receipts, and a
+4 KiB charge per filesystem entry. Results allow at most 8 MiB of output; each
+unreleased job conservatively reserves six times that for JSON escaping plus
+bookkeeping, including after completion. There are at most 1,024 unreleased jobs
+and 1,024 uploads; releasing successful jobs frees those slots. Empty metadata
+directories and interrupted temporary writes recover on retry with the same ID.
+A committed job request is never relaunched, including a crash before runner
+startup; inspect uncertain jobs manually. After checking that no transfer/runner
+is active, remove obsolete failed/uncertain job and upload directories manually.
+Receipts consume quota over time; deleting one removes its replay protection, so
+never remove it while requests may still be in flight. Both endpoints must remain
+running for a transfer;
 the phone does not carry file data and can disconnect after queuing it.
+
+Runner/helper environments use an explicit destination-account allowlist:
+`HOME`, `PATH`, `USER`, `LOGNAME`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`,
+`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_RUNTIME_DIR`, `SSH_AUTH_SOCK`, `CODEX_HOME`,
+`CLAUDE_CONFIG_DIR`, `ORCA_CLI_COMMAND`, and `ORCA_USER_DATA_PATH`. `ORCA_BIN` is
+derived from the session CLI command, then the destination's explicit `ORCA_BIN`,
+then `orca-ide` on Linux or `orca` on macOS. The runner alone receives
+`ELECTRON_RUN_AS_NODE=1`. Remote routing, caller-session, interpreter, loader,
+and Git override variables are removed. RPC data cannot supply environment keys.
+Trusted custom PATH entries and local profile directories remain supported, as
+do symlinked helper installs whose resolved executable is account/root-owned and
+not group/other writable. This is not a sandbox against the destination account:
+its approved paths and profiles remain trusted, and executable replacement by
+that account between validation and execution is outside this boundary.
+Custom installations requiring additional environment variables need explicit
+allowlist review. The bridge expects one active receiver worker for this state
+directory; do not load multiple copies against the same HOME.
 
 ## Validation
 

@@ -30,6 +30,10 @@ test('compiled worker starts its packaged runner and returns a durable result', 
       await new Promise(resolve => setTimeout(resolve, 25))
     }
     assert.deepEqual(result, { done: true, ok: true, stdout: 'receiver-test' })
+    assert.deepEqual(await worker.request('offload.rpc', { protocol: 1, op: 'release', id }), { released: true })
+    assert.equal(fs.existsSync(path.join(home, '.orca-offload/paired/jobs', id)), false)
+    assert.deepEqual(await worker.request('offload.rpc', { protocol: 1, op: 'run', id, args: ['--revision'] }), { job: id })
+    assert.deepEqual(await worker.request('offload.rpc', { protocol: 1, op: 'poll', id }), { done: true, ok: true, released: true })
   } finally {
     await worker.deactivate()
     if (previous === undefined) delete process.env.HOME
