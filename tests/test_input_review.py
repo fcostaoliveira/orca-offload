@@ -33,6 +33,12 @@ class InputReviewTests(unittest.TestCase):
         self.assertIn(message, result.stderr)
         self.assertFalse((self.home / ".orca-offload").exists())
 
+    def test_terminal_errors_strip_control_characters(self):
+        r = subprocess.run([os.environ["OFFLOAD_TEST_BINARY"], "unknown\rsubcommand"], env=dict(os.environ, HOME=str(self.home)), capture_output=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(b"unknownsubcommand", r.stderr)
+        self.assertNotIn(b"\r", r.stderr)
+
     def test_dry_run_flag_cannot_queue_a_live_transfer(self):
         self.rejected("start", self.config, "--dry-run", message="invalid arguments")
 

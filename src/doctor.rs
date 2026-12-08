@@ -401,12 +401,12 @@ pub fn cli(args: &[String]) -> Result<()> {
         for check in checks {
             println!(
                 "{} [{}] {}",
-                check["check"].as_str().unwrap_or(""),
-                check["status"].as_str().unwrap_or(""),
-                check["detail"].as_str().unwrap_or("")
+                crate::clean(check["check"].as_str().unwrap_or("")),
+                crate::clean(check["status"].as_str().unwrap_or("")),
+                crate::clean(check["detail"].as_str().unwrap_or(""))
             );
             if let Some(next) = check["next_step"].as_str().filter(|s| !s.is_empty()) {
-                println!("  {next}");
+                println!("  {}", crate::clean(next));
             }
         }
     }

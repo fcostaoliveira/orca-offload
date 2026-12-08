@@ -30,6 +30,10 @@ mod rehearsal;
 #[path = "src/setup.rs"]
 mod setup;
 
+// Keep untrusted diagnostic text on one line when rendering it in a terminal.
+fn clean(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_control()).collect()
+}
 fn string<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str()
         .with_context(|| format!("missing string: {k}"))
@@ -78,7 +82,7 @@ fn output(c: &mut Command) -> Result<Vec<u8>> {
         r.status.success(),
         "command failed ({}): {}",
         r.status,
-        String::from_utf8_lossy(&r.stderr)
+        clean(&String::from_utf8_lossy(&r.stderr))
     );
     Ok(r.stdout)
 }
@@ -151,7 +155,7 @@ fn orca(args: &[&str]) -> Result<Value> {
             "Orca {} failed ({}): {}",
             args[0],
             reply.status,
-            message.unwrap_or(stderr.trim())
+            clean(message.unwrap_or(stderr.trim()))
         );
     }
     let mut envelope = parsed.context("invalid Orca CLI JSON response")?;
@@ -222,7 +226,7 @@ fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> {
         reply.status.success(),
         "remote command failed ({}): {}",
         reply.status,
-        String::from_utf8_lossy(&reply.stderr)
+        clean(&String::from_utf8_lossy(&reply.stderr))
     );
     Ok(reply.stdout)
 }
@@ -1327,7 +1331,7 @@ fn work(batch: &Path) -> Result<()> {
             Ok(())
         })();
         if let Err(e) = result {
-            s["error"] = json!(format!("{e:#}"));
+            s["error"] = json!(clean(&format!("{e:#}")));
         }
         save(&record, &s)?;
     }
@@ -1374,7 +1378,7 @@ fn preview(c: &Value) -> Result<()> {
     let count = String::from_utf8(remote(c, &["_probe"], Some(File::open(probe)?))?)?;
     ensure!(count.trim() == n.to_string(), "invalid probe reply");
     let speed = n as f64 / start.elapsed().as_secs_f64();
-    println!("Destination: {}", destination(c)?);
+    println!("Destination: {}", clean(destination(c)?));
     let mut total = 0;
     for item in list(c, "workspaces")? {
         source_agent(item, &source_terminals(item)?)?;
@@ -1382,7 +1386,7 @@ fn preview(c: &Value) -> Result<()> {
         println!("Agent: {}", workspace_agent(item)?);
         println!(
             "Registered server repository: {}",
-            string(item, "remote_repo_path")?
+            clean(string(item, "remote_repo_path")?)
         );
         let p = tmp.path().join("preview.zip");
         let known = base(c, item)?;
@@ -1399,7 +1403,7 @@ fn preview(c: &Value) -> Result<()> {
         total += size;
         println!(
             "{}: {size} bytes, ~{:.2}s transfer",
-            string(item, "source")?,
+            clean(string(item, "source")?),
             size as f64 / speed
         );
         if !excluded.is_empty() {
@@ -1743,7 +1747,7 @@ fn main() {
             eprintln!("{e}");
             return;
         }
-        eprintln!("{e:#}");
+        eprintln!("{}", clean(&format!("{e:#}")));
         std::process::exit(1);
     }
 }

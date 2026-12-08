@@ -117,7 +117,10 @@ pub fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> 
             // Losing cleanup acknowledgement must not turn a successful receive
             // into a failed handoff. The durable receiver receipt remains.
             if let Err(error) = rpc(c, json!({"op":"release","id":job})) {
-                eprintln!("Paired job {job} succeeded; upload cleanup needs attention: {error}");
+                eprintln!(
+                    "Paired job {job} succeeded; upload cleanup needs attention: {}",
+                    clean(&error.to_string())
+                );
             }
             return Ok(stdout);
         }

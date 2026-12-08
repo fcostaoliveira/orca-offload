@@ -114,6 +114,18 @@ class PickerTests(unittest.TestCase):
         item, = json.loads(self.output.read_text())["workspaces"]
         self.assertEqual(item["source"], str(self.source))
 
+    def test_remote_inventory_labels_escape_controls(self):
+        self.settings["repos"] = {"id:destination\x85label": str(self.repo)}
+        result = self.pick("q\n")
+        self.assertIn(b"destination\\u{85}label", result.stdout)
+        self.assertNotIn("\x85".encode(), result.stdout)
+
+    def test_remote_diagnostic_cannot_overwrite_the_terminal_line(self):
+        self.server.write_text("#!/bin/sh\nprintf 'first\\rsecond' >&2\nexit 1\n")
+        result = self.pick("", success=False)
+        self.assertIn(b"firstsecond", result.stderr)
+        self.assertNotIn(b"\r", result.stderr)
+
     def test_workspaces_without_agent_terminal_are_summarized(self):
         idle = []
         for n in range(3):

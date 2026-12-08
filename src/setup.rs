@@ -84,7 +84,12 @@ fn checked_home(host: &str) -> Result<String> {
     if report["ready"] != true {
         for check in list(&report, "checks")? {
             if let Some(next) = check["next_step"].as_str().filter(|s| !s.is_empty()) {
-                println!("{}: {}. {}", check["check"], check["detail"], next);
+                println!(
+                    "{}: {}. {}",
+                    clean(string(check, "check")?),
+                    clean(string(check, "detail")?),
+                    clean(next)
+                );
             }
         }
         bail!("Connection check incomplete. Resolve the reported prerequisites and retry Preview.");
