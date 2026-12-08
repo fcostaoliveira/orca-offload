@@ -1418,8 +1418,8 @@ fn validate_cli(cmd: &str, values: &[String]) -> Result<()> {
         | "pair" => true,
         "pick" => values.len() == 3,
         "install-helpers" => values.len() == 1 || (values.len() == 3 && values[1] == "--revision"),
-        "setup" | "start-selected" | "_repos" | "--revision" | "--help" | "-h" | "_probe"
-        | "_paired-doctor" => values.is_empty(),
+        "setup" | "start-selected" | "_repos" | "--revision" | "--version" | "--help" | "-h"
+        | "_probe" | "_paired-doctor" => values.is_empty(),
         "preview" | "start" | "_worker" => values.len() == 1 && !values[0].starts_with('-'),
         "_base" => values.len() == 3,
         "_agent-doctor" => values.len() == 1 && matches!(values[0].as_str(), "codex" | "claude"),
@@ -1599,12 +1599,20 @@ fn main_command() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("--help");
     validate_cli(cmd, args.get(1..).unwrap_or_default())?;
+    if cmd == "--version" {
+        let revision = setup::revision();
+        match option_env!("ORCA_OFFLOAD_RELEASE_TAG").filter(|tag| !tag.is_empty()) {
+            Some(tag) => println!("orca-offload {tag} ({revision})"),
+            None => println!("orca-offload {revision}"),
+        }
+        return Ok(());
+    }
     let arg = || args.get(1).map(String::as_str).context("missing argument");
     let state = state()?;
     let batches = state.join("batches");
     match cmd {
         "--help" | "-h" => println!(
-            "orca-offload pair ENVIRONMENT ABS_RECEIVER_DIRECTORY | pair --clear | setup | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | doctor --paired [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] [--agent codex|claude] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | status [ID] [--json] | retry [ID] | abandon ID"
+            "orca-offload --version | --revision | pair ENVIRONMENT ABS_RECEIVER_DIRECTORY | pair --clear | setup | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | doctor --paired [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] [--agent codex|claude] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | status [ID] [--json] | retry [ID] | abandon ID"
         ),
         "--revision" => println!("{}", setup::revision()),
         "pair" => pairing::pair(&args[1..])?,

@@ -97,13 +97,20 @@ fn checked_home(host: &str) -> Result<String> {
     Ok(home.into())
 }
 
-fn selection_lock() -> Result<(File, PathBuf)> {
+pub(super) fn selection_lock() -> Result<(File, PathBuf)> {
     let dir = state()?;
     fs::create_dir_all(&dir)?;
-    Ok((
-        lock(&dir.join("selection.lock"))?,
-        dir.join("selected.json"),
-    ))
+    let path = dir.join("selection.lock");
+    let file = OpenOptions::new().create(true).append(true).open(&path)?;
+    if let Err(error) = FileExt::try_lock_exclusive(&file) {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            bail!("Another orca-offload setup, start-selected, or pair command holds the selection lock. \
+                   Let it finish, or press Ctrl-C in its terminal if setup was left open, then retry. \
+                   To find the terminal, run: ps -Ao pid,tty,args | grep '[o]rca-offload'");
+        }
+        return Err(error).with_context(|| format!("locking {}", path.display()));
+    }
+    Ok((file, dir.join("selected.json")))
 }
 
 pub fn run() -> Result<()> {

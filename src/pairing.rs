@@ -160,9 +160,7 @@ pub fn saved() -> Result<Option<Value>> {
 
 pub fn pair(args: &[String]) -> Result<()> {
     if args == ["--clear"] {
-        fs::create_dir_all(state()?)?;
-        let _lock = lock(&state()?.join("selection.lock"))?;
-        let approval = state()?.join("selected.json");
+        let (_lock, approval) = setup::selection_lock()?;
         if approval.try_exists()? {
             fs::remove_file(approval)?;
         }
@@ -191,10 +189,8 @@ pub fn pair(args: &[String]) -> Result<()> {
         report["ready"] == true,
         "resolve paired destination checks before selecting it"
     );
-    fs::create_dir_all(state()?)?;
     // Invalidates any earlier Mobile selection, including an SSH selection.
-    let _lock = lock(&state()?.join("selection.lock"))?;
-    let approval = state()?.join("selected.json");
+    let (_lock, approval) = setup::selection_lock()?;
     if approval.try_exists()? {
         fs::remove_file(approval)?;
     }

@@ -1,4 +1,5 @@
 """Exercise the phone's Preview -> Offload selected -> Status flow with real Git."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -47,6 +48,20 @@ esac
         r = self.cli("setup", payload=b"m\nLinux builder\nbuilder@ci\n1\n\n")
         self.assertIn(b"Preview complete", r.stdout)
         self.assertFalse((self.root / "closed").exists())
+
+    def test_busy_selection_preserves_preview_and_allows_retry(self):
+        state = self.client_home / ".orca-offload"
+        state.mkdir()
+        approval = state / "selected.json"
+        approval.write_text("{}")
+        with (state / "selection.lock").open("a") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            for args in [("setup",), ("start-selected",), ("pair", "--clear")]:
+                with self.subTest(args=args):
+                    result = self.cli(*args, success=False)
+                    self.assertIn(b"holds the selection lock", result.stderr)
+                    self.assertEqual(approval.read_text(), "{}")
+        self.preview()
 
     def test_phone_only_host_through_launch_and_status(self):
         self.preview()
