@@ -14,6 +14,16 @@ SCRIPT = Path(__file__).resolve().parents[1] / "offload.py"
 FAKE_ORCA = Path(__file__).with_name("fake_orca.py")
 
 
+def setUpModule():
+    if not os.environ.get("OFFLOAD_TEST_BINARY"):
+        print(
+            "Running the legacy Python suite. To enable the native helper tests, run "
+            "cargo build --locked --release && OFFLOAD_TEST_BINARY=$PWD/target/release/orca-offload "
+            "python3 -m unittest discover -s tests",
+            file=sys.stderr,
+        )
+
+
 class OffloadTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="offload fixture ")

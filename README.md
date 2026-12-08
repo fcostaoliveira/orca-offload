@@ -121,6 +121,8 @@ When **Status** reports `launched`, switch your phone to the destination server.
 
 ## Test locally
 
+The native acceptance suite exercises the release helper. Two additional SSH cases require the loopback SSH fixture described in `tests/setup_ci_ssh.sh`. With `OFFLOAD_TEST_BINARY` unset, discovery runs the legacy Python reference tests and skips the native-only cases.
+
 ```sh
 cargo build --locked --release
 export OFFLOAD_TEST_BINARY="$PWD/target/release/orca-offload"
