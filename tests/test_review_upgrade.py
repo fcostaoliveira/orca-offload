@@ -155,15 +155,16 @@ class ReviewUpgradeTests(unittest.TestCase):
 
     def test_edited_destination_fields_after_approval_stop_before_any_remote_call(self):
         batch, transfer = self.prepared()
-        # A regression must still stay entirely inside the synthetic fixture.
-        ssh = self.root / "ssh"
-        ssh.write_text('#!/bin/sh\nprintf attempted > "$OFFLOAD_FIXTURE/remote-attempt"\nexit 99\n')
-        ssh.chmod(0o700)
         (self.root / "codex").write_text("#!/bin/sh\nexit 1\n")
         self.cli("review", batch.name, payload=b"yes\n")
         self.wait(batch, lambda rows: any(r.get("error") for r in rows))
         self.finished_worker(batch)
         (self.root / "codex").write_text("#!/bin/sh\nexit 0\n")
+        # Install the recorder after the expected prerequisite check. In
+        # loopback CI that check itself legitimately uses SSH.
+        ssh = self.root / "ssh"
+        ssh.write_text('#!/bin/sh\nprintf attempted > "$OFFLOAD_FIXTURE/remote-attempt"\nexit 99\n')
+        ssh.chmod(0o700)
         config_path = batch / "config.json"
         original = config_path.read_text()
         edits = [(False, "ssh_host", "uncontacted-fixture"),
