@@ -19,6 +19,8 @@ use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 mod doctor;
 #[path = "src/hosts.rs"]
 mod hosts;
+#[path = "src/incoming.rs"]
+mod incoming;
 #[path = "src/mobile.rs"]
 mod mobile;
 #[path = "src/pairing.rs"]
@@ -277,7 +279,7 @@ fn base(c: &Value, item: &Value) -> Result<String> {
     shared_history(source, &head, base)?;
     Ok(base.to_owned())
 }
-fn diff(root: &Path, staged: bool, to: &Path) -> Result<()> {
+fn diff_command(root: &Path, staged: bool) -> Command {
     let mut cmd = git(
         root,
         &[
@@ -306,9 +308,32 @@ fn diff(root: &Path, staged: bool, to: &Path) -> Result<()> {
     if staged {
         cmd.args(["--cached", "HEAD"]);
     }
-    cmd.stdout(File::create(to)?);
-    output(&mut cmd)?;
+    cmd
+}
+fn diff(root: &Path, staged: bool, to: &Path) -> Result<()> {
+    output(diff_command(root, staged).stdout(File::create(to)?))?;
     Ok(())
+}
+fn diff_hash(root: &Path, staged: bool, limit: u64) -> Result<String> {
+    let mut child = diff_command(root, staged)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut checksum = Sha256::new();
+    let copied = copy_limited(
+        child.stdout.take().context("missing diff output")?,
+        &mut checksum,
+        limit,
+    );
+    if copied.is_err() {
+        unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    }
+    let status = child.wait()?;
+    copied?;
+    ensure!(status.success(), "git diff verification failed ({status})");
+    Ok(format!("{:x}", checksum.finalize()))
 }
 fn safe_relative(name: &str) -> Result<()> {
     let p = Path::new(name);
@@ -763,6 +788,12 @@ fn extract(z: &mut ZipArchive<File>, name: &str, p: &Path) -> Result<()> {
     copy_member(z, name, &mut File::create(p)?)
 }
 fn restore(root: &Path, dir: &Path, z: &mut ZipArchive<File>, m: &Value) -> Result<()> {
+    // Remove extracted members on success AND error. Crash leftovers remain
+    // visible to incoming admission and are cleaned on a later locked retry.
+    let scratch = tempfile::Builder::new()
+        .prefix("restore-")
+        .tempdir_in(dir)?;
+    let dir = scratch.path();
     let head = string(m, "head")?;
     ensure!(
         [40, 64].contains(&head.len()) && head.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -790,10 +821,9 @@ fn restore(root: &Path, dir: &Path, z: &mut ZipArchive<File>, m: &Value) -> Resu
         }
     }
     for (name, staged) in [("staged.patch", true), ("unstaged.patch", false)] {
-        let p = dir.join("verify");
-        diff(root, staged, &p)?;
+        let patch = dir.join(name);
         ensure!(
-            hash(File::open(p)?)? == hash(File::open(dir.join(name))?)?,
+            diff_hash(root, staged, patch.metadata()?.len())? == hash(File::open(patch)?)?,
             "patch verification failed"
         );
     }
@@ -850,9 +880,9 @@ fn receive(args: &[String]) -> Result<Value> {
     );
     let (transfer, repo, repo_path, checksum) = (&args[0], &args[1], Path::new(&args[2]), &args[3]);
     valid_repo_id(repo)?;
-    let dir = state()?.join("incoming").join(valid_id(transfer)?);
-    fs::create_dir_all(&dir)?;
-    let _lock = lock(&dir.join("lock"))?;
+    let admission =
+        incoming::Admission::acquire(&state()?, valid_id(transfer)?, incoming::Limits::default())?;
+    let dir = admission.dir.clone();
     let record = dir.join("state.json");
     let mut s = if record.exists() {
         load(&record)?
@@ -876,7 +906,9 @@ fn receive(args: &[String]) -> Result<Value> {
             string(&s, "phase")?
         );
     }
-    let mut archive = NamedTempFile::new_in(&dir)?;
+    let mut archive = tempfile::Builder::new()
+        .prefix("incoming-upload-")
+        .tempfile_in(&dir)?;
     copy_limited(io::stdin().lock(), &mut archive, MAX_UPLOAD_BYTES)?;
     ensure!(
         hash(File::open(archive.path())?)? == *checksum,

@@ -21,6 +21,7 @@ pub fn revision() -> String {
         include_str!("../main.rs"),
         include_str!("setup.rs"),
         include_str!("hosts.rs"),
+        include_str!("incoming.rs"),
         include_str!("doctor.rs"),
         include_str!("picker.rs"),
         include_str!("rehearsal.rs"),
