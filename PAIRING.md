@@ -170,8 +170,12 @@ not group/other writable. This is not a sandbox against the destination account:
 its approved paths and profiles remain trusted, and executable replacement by
 that account between validation and execution is outside this boundary.
 Custom installations requiring additional environment variables need explicit
-allowlist review. The bridge expects one active receiver worker for this state
-directory; do not load multiple copies against the same HOME.
+allowlist review. Receiver requests sharing HOME serialize admission and state
+changes through private filesystem tickets, including across Orca profiles.
+Detached helpers still run concurrently after admission. Dead owners are cleaned
+up automatically; live or reused PIDs are never evicted on a timeout, which instead
+returns a busy message so the caller can retry later. Profiles share quotas and job identities, not
+isolated receiver storage. See [the exercised concurrency boundary](receiver/CONCURRENCY.md).
 
 ## Validation
 

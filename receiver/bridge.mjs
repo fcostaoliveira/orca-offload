@@ -3,7 +3,7 @@
 import * as fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
@@ -88,6 +88,62 @@ export const MAX_RESULT = 8 * 1024 * 1024
 const JOB_OVERHEAD = 64 * 1024
 const fingerprint = spec => createHash('sha256').update(JSON.stringify({ args: spec.args, upload: spec.upload || null })).digest('hex')
 
+// Filesystem form of Lamport's bakery lock: each contender announces itself
+// before choosing a ticket, then waits for earlier (ticket, unique name) pairs.
+// Unique owner directories avoid the stale-unlink race of a shared PID lock:
+// cleanup can never unlink a successor's lock. No external lock utility needed
+// on Linux or macOS. A reused PID is treated as live, conservatively failing busy.
+export function acquireAdmission(root, timeoutMs = 10000) {
+  const locks = directory(path.join(root, '.admission'))
+  const owner = `${process.pid}-${randomUUID()}`, mine = path.join(locks, owner)
+  const started = performance.now(), sleeper = new Int32Array(new SharedArrayBuffer(4))
+  const pause = () => {
+    assert(performance.now() - started < timeoutMs, 'Receiver admission busy; retry after the active request finishes')
+    Atomics.wait(sleeper, 0, 0, 5)
+  }
+  function peer(name) {
+    assert(/^[1-9][0-9]*-[a-f0-9-]{36}$/.test(name), 'Invalid receiver admission state; inspect lock directory')
+    const dir = path.join(locks, name)
+    try {
+      try { process.kill(Number(name.split('-')[0]), 0) }
+      catch (error) {
+        if (error.code !== 'ESRCH') throw error
+        fs.rmSync(dir, { recursive: true, force: true })
+        return null
+      }
+      // The directory itself announces "choosing" before ticket publication.
+      if (!fs.existsSync(dir)) return null
+      const file = path.join(dir, 'ticket.json')
+      if (!fs.existsSync(file)) return 0
+      const ticket = read(file)
+      assert(Number.isSafeInteger(ticket) && ticket > 0, 'Invalid receiver admission ticket')
+      return ticket
+    } catch (error) {
+      if (error.code === 'ENOENT') return null // contender finished meanwhile
+      throw error
+    }
+  }
+  fs.mkdirSync(mine, { mode: 0o700 })
+  const release = () => { fs.rmSync(mine, { recursive: true, force: true }); syncDirectory(locks) }
+  try {
+    let ticket = 1
+    for (const name of fs.readdirSync(locks)) {
+      if (name !== owner) ticket = Math.max(ticket, (peer(name) || 0) + 1)
+    }
+    assert(Number.isSafeInteger(ticket), 'Receiver admission ticket overflow')
+    write(path.join(mine, 'ticket.json'), ticket)
+    for (const name of fs.readdirSync(locks)) {
+      if (name === owner) continue
+      for (;;) {
+        const other = peer(name)
+        if (other === null || (other > 0 && (other > ticket || (other === ticket && name > owner)))) break
+        pause()
+      }
+    }
+    return release
+  } catch (error) { release(); throw error }
+}
+
 // Test limits and launch injection are local construction options, not protocol
 // fields or inherited environment variables.
 export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 1024,
@@ -138,7 +194,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
     syncDirectory(path.dirname(dir))
     syncDirectory(directory(path.join(root(), 'uploads')))
   }
-  return function dispatch(request) {
+  function dispatch(request) {
     assert(request && typeof request === 'object' && request.protocol === 1, 'Unsupported pairing protocol')
     const { op, id } = request
     if (op === 'begin') {
@@ -285,6 +341,10 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       return { released: true }
     }
     throw new Error('Unknown receiver operation')
+  }
+  return request => {
+    const release = acquireAdmission(root())
+    try { return dispatch(request) } finally { release() }
   }
 }
 export function dispatch(request) { return createReceiver()(request) }
