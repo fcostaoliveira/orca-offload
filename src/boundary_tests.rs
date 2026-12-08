@@ -71,3 +71,22 @@ fn expanded_member_sizes_accumulate_to_an_injected_limit() {
         .to_string()
         .contains("ZIP size overflow"));
 }
+
+#[test]
+fn archive_directory_budget_is_independent_of_payload_size() {
+    use std::io::Write;
+    let file = tempfile::tempfile().unwrap();
+    let mut writer = ZipWriter::new(file);
+    writer
+        .start_file("fixture.txt", SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(b"ordinary content").unwrap();
+    let archive = writer.finish().unwrap();
+    let zip = open_archive(archive.try_clone().unwrap()).unwrap();
+    let directory_bytes = archive.metadata().unwrap().len() - zip.central_directory_start();
+    assert!(bounded_archive(archive.try_clone().unwrap(), directory_bytes).is_ok());
+    let error = bounded_archive(archive, directory_bytes - 1).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("ZIP directory exceeds byte limit"));
+}

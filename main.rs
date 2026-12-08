@@ -629,6 +629,7 @@ fn snapshot(item: &Value, base: &str, note: &str, to: &Path) -> Result<Vec<Strin
 const MAX_UPLOAD_BYTES: u64 = 512 << 20;
 const MAX_EXPANDED_BYTES: u64 = 2 << 30;
 const MAX_ARCHIVE_MEMBERS: usize = 4096;
+const MAX_ZIP_DIRECTORY_BYTES: u64 = 8 << 20;
 const MAX_MANIFEST_BYTES: u64 = 8 << 20;
 
 fn copy_limited(input: impl Read, target: &mut impl io::Write, limit: u64) -> Result<u64> {
@@ -694,14 +695,29 @@ fn init_submodules(root: &Path, trusted_head: &str, paths: &[String]) -> Option<
 
 // The iterable reader checks the EOCD and walks entries one at a time.
 // Complete the bounded pass before constructing the in-memory name index.
-fn open_archive(mut file: File) -> Result<ZipArchive<File>> {
+fn open_archive(file: File) -> Result<ZipArchive<File>> {
+    bounded_archive(file, MAX_ZIP_DIRECTORY_BYTES)
+}
+fn bounded_archive(mut file: File, directory_limit: u64) -> Result<ZipArchive<File>> {
+    let length = file.metadata()?.len();
     let config = zip::read::Config {
         archive_offset: zip::read::ArchiveOffset::Known(0),
     };
     let mut directory = zip::unstable::read::ZipIterable::try_new(&mut file, config)?;
     let count = directory.len();
     ensure!(count <= MAX_ARCHIVE_MEMBERS, "too many ZIP members");
-    for entry in directory.files()? {
+    let entries = directory.files()?;
+    let first = entries.next().context("empty ZIP directory")??;
+    // The index retains names, extra fields and comments for all members.
+    // Bound the complete directory and trailer before materializing that index.
+    let directory_bytes = length
+        .checked_sub(first.central_header_start())
+        .context("invalid ZIP directory offset")?;
+    ensure!(
+        directory_bytes <= directory_limit,
+        "ZIP directory exceeds byte limit"
+    );
+    for entry in entries {
         entry?;
     }
     let archive = ZipArchive::with_config(config, file)?;
