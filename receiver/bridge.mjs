@@ -53,8 +53,14 @@ function usage(p) {
     // Charge metadata/inode overhead too: compact receipts and empty uploads
     // must not evade the byte quota by creating millions of tiny files.
     total += 4096
-    if (e.isDirectory()) total += usage(f)
-    else if (e.isFile()) total += fs.statSync(f).size
+    try {
+      if (e.isDirectory()) total += usage(f)
+      else if (e.isFile()) total += fs.lstatSync(f).size
+    } catch (error) {
+      // Detached results and other contenders' ticket files can be renamed
+      // between readdir and stat. Their reservations cover in-progress writes.
+      if (error.code !== 'ENOENT') throw error
+    }
   }
   return total
 }

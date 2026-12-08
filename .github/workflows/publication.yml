@@ -29,7 +29,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
-      - run: node --experimental-strip-types --test receiver/worker.test.ts receiver/contract.test.mjs receiver/bridge.test.mjs
+      - run: node --experimental-strip-types --test receiver/worker.test.ts receiver/contract.test.mjs receiver/bridge.test.mjs receiver/admission.test.mjs
 
   disclosure:
     runs-on: ubuntu-24.04

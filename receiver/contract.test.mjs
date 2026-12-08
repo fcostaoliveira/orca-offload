@@ -5,7 +5,7 @@ import * as fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { dispatch, validateCall, MAX_UPLOAD } from './bridge.mjs'
+import { createReceiver, dispatch, validateCall, MAX_UPLOAD } from './bridge.mjs'
 
 const id = 'a'.repeat(32)
 const hash = 'b'.repeat(64)
@@ -16,7 +16,10 @@ const calls = [
 ]
 const input = args => ['_probe', '_receive'].includes(args[0]) ? id : undefined
 
-test('receiver allowlist rejects every other native CLI command before dispatch', () => {
+test('receiver allowlist rejects every other native CLI command before dispatch', t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'receiver-allowlist-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const receive = createReceiver({ home })
   const source = fs.readFileSync(new URL('../main.rs', import.meta.url), 'utf8')
   const validation = source.split('fn validate_cli(')[1].split('fn check_keys(')[0]
   const commands = [...validation.matchAll(/"([-_a-z]+)"/g)].map(match => match[1])
@@ -24,7 +27,7 @@ test('receiver allowlist rejects every other native CLI command before dispatch'
   assert.ok(commands.includes('start') && commands.includes('_worker'))
   for (const command of new Set(commands)) {
     if (allowed.has(command)) continue
-    assert.throws(() => dispatch({ protocol: 1, op: 'run', id, args: [command] }), /not allowed/)
+    assert.throws(() => receive({ protocol: 1, op: 'run', id, args: [command] }), /not allowed/)
   }
   assert.throws(() => validateCall(['unknown-fixture-command']), /not allowed/)
 })

@@ -49,7 +49,7 @@ jobs:
       - name: Test receiver and native command contract
         env:
           OFFLOAD_TEST_BINARY: ${{ github.workspace }}/target/release/orca-offload
-        run: node --experimental-strip-types --test receiver/worker.test.ts receiver/contract.test.mjs receiver/bridge.test.mjs
+        run: node --experimental-strip-types --test receiver/worker.test.ts receiver/contract.test.mjs receiver/bridge.test.mjs receiver/admission.test.mjs
       - name: Run CLI acceptance suite
         env:
           OFFLOAD_TEST_BINARY: ${{ github.workspace }}/target/release/orca-offload
