@@ -130,9 +130,13 @@ fixtures. Run `orca plugin test receiver --json` with the installed Orca CLI to 
 The Publication audit runs on every PR. Rust push/tag builds call that same workflow
 at their own commit, and release publication requires both that audit and all four
 installed-artifact jobs to succeed. Its required checks cover action pins, receiver
-contracts, source history secrets and locked Rust dependencies. Historical GitHub
-records/logs/artifacts are a separate manual, bounded snapshot: only completed runs
-are inspected, the current run is excluded, and no workflow waits for another run.
+contracts, source history secrets and locked Rust dependencies. Pushes (including
+release tags) and manual runs also require a fully paginated audit of collaboration
+records and available prior completed runs, every attempt, and their retained
+artifacts. A cutoff excludes runs completed after the snapshot began; current and
+running workflows are excluded without waiting. PRs run the code/dependency checks
+without the historical output audit. Download, expanded-byte, pagination and job
+time budgets fail visibly when exceeded; they never produce a successful sample.
 All third-party actions are pinned to official release commit SHAs with version
 comments; `python3 scripts/check_workflows.py` (PyYAML 6.0.3) enforces pins and the
 release dependency graph. When updating a pin, verify the version tag and peeled

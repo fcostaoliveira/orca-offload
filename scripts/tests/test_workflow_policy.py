@@ -38,3 +38,23 @@ class WorkflowPolicy(unittest.TestCase):
         errors = check(self.workflows)
         self.assertTrue(any("filters" in e for e in errors))
         self.assertTrue(any("unexpected write" in e for e in errors))
+
+    def test_manual_only_history_audit_is_rejected(self):
+        self.workflows["publication.yml"]["jobs"]["retained-output"]["if"] = "github.event_name == 'workflow_dispatch'"
+        self.assertTrue(any("must gate pushes" in e for e in check(self.workflows)))
+
+    def test_bridge_suite_is_required_in_both_node_commands(self):
+        for name, job in (("publication.yml", "receiver"), ("rust.yml", "native")):
+            with self.subTest(workflow=name):
+                workflows = copy.deepcopy(self.workflows)
+                for step in workflows[name]["jobs"][job]["steps"]:
+                    if "run" in step:
+                        step["run"] = step["run"].replace("receiver/bridge.test.mjs", "")
+                self.assertTrue(any("bridge tests must run" in e for e in check(workflows)))
+
+    def test_historical_audit_errors_cannot_be_ignored(self):
+        steps = self.workflows["publication.yml"]["jobs"]["retained-output"]["steps"]
+        for step in steps:
+            if step.get("run") == "python3 scripts/audit_retained.py":
+                step["continue-on-error"] = "true"
+        self.assertTrue(any("propagate failures" in e for e in check(self.workflows)))

@@ -69,8 +69,19 @@ def check(workflows):
     require(not (audit["on"].get("pull_request") or {}), "PR audit must not have path or branch filters")
     for name in ("policy", "receiver", "disclosure", "dependencies"):
         require(name in audit["jobs"] and "if" not in audit["jobs"][name], f"audit/{name} must always run")
-    require(audit["jobs"]["retained-output"].get("if") == "github.event_name == 'workflow_dispatch'",
-            "historical output scan must be manual only")
+    require(audit["jobs"]["retained-output"].get("if") == "github.event_name != 'pull_request'",
+            "historical output scan must gate pushes, tags and manual runs")
+    retained = audit["jobs"]["retained-output"]
+    require(any(step.get("run") == "python3 scripts/audit_retained.py"
+                and step.get("continue-on-error", "false") == "false"
+                for step in retained.get("steps", []))
+            and retained.get("continue-on-error", "false") == "false",
+            "historical audit must execute and propagate failures")
+    require({"push", "workflow_dispatch"} <= set(workflows["rust.yml"]["on"]),
+            "Rust must call the audit on pushes and manual runs")
+    for label, job in (("publication", audit["jobs"]["receiver"]), ("native", rust["native"])):
+        commands = "\n".join(step.get("run", "") for step in job.get("steps", []))
+        require("receiver/bridge.test.mjs" in commands, f"{label}: receiver bridge tests must run")
     return errors
 
 

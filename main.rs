@@ -638,13 +638,28 @@ fn copy_limited(input: impl Read, target: &mut impl io::Write, limit: u64) -> Re
 fn copy_member(z: &mut ZipArchive<File>, name: &str, target: &mut impl io::Write) -> Result<()> {
     let member = z.by_name(name)?;
     let declared = member.size();
-    ensure!(
-        declared <= MAX_EXPANDED_BYTES,
-        "ZIP member exceeds size limit"
-    );
-    let actual = copy_limited(member, target, declared)?;
+    copy_declared_member(member, target, name, declared, MAX_EXPANDED_BYTES)
+}
+
+fn copy_declared_member(
+    input: impl Read,
+    target: &mut impl io::Write,
+    name: &str,
+    declared: u64,
+    limit: u64,
+) -> Result<()> {
+    ensure!(declared <= limit, "ZIP member exceeds size limit");
+    let actual = copy_limited(input, target, declared)?;
     ensure!(actual == declared, "ZIP member size mismatch: {name}");
     Ok(())
+}
+
+fn checked_expanded_size(total: u64, member_size: u64, limit: u64) -> Result<u64> {
+    let expanded = total
+        .checked_add(member_size)
+        .context("ZIP size overflow")?;
+    ensure!(expanded <= limit, "expanded snapshot exceeds limit");
+    Ok(expanded)
 }
 
 /// Optional for archives from helpers that predate submodule support.
@@ -705,13 +720,7 @@ fn inspect_archive(z: &mut ZipArchive<File>) -> Result<Value> {
             actual.insert(entry.name()?.into_owned()),
             "duplicate ZIP member"
         );
-        expanded = expanded
-            .checked_add(entry.size())
-            .context("ZIP size overflow")?;
-        ensure!(
-            expanded <= MAX_EXPANDED_BYTES,
-            "expanded snapshot exceeds limit"
-        );
+        expanded = checked_expanded_size(expanded, entry.size(), MAX_EXPANDED_BYTES)?;
     }
 
     ensure!(

@@ -8,7 +8,7 @@ jobs:
     # PRs get the same required checks from publication.yml directly.
     if: github.event_name != 'pull_request'
     # Reusable jobs cannot request permissions absent from their caller. These
-    # read scopes serve only the optional workflow_dispatch history snapshot.
+    # read scopes serve the required completed-history snapshot on pushes/tags.
     permissions:
       contents: read
       actions: read
@@ -49,7 +49,7 @@ jobs:
       - name: Test receiver and native command contract
         env:
           OFFLOAD_TEST_BINARY: ${{ github.workspace }}/target/release/orca-offload
-        run: node --experimental-strip-types --test receiver/worker.test.ts receiver/contract.test.mjs
+        run: node --experimental-strip-types --test receiver/worker.test.ts receiver/contract.test.mjs receiver/bridge.test.mjs
       - name: Run CLI acceptance suite
         env:
           OFFLOAD_TEST_BINARY: ${{ github.workspace }}/target/release/orca-offload

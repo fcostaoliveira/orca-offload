@@ -28,3 +28,46 @@ fn path_components_reject_parent_and_git_but_preserve_literal_unicode() {
     assert!(safe_relative("notes/ｇｉｔ.txt").is_ok());
     assert!(safe_relative("notes/café.txt").is_ok());
 }
+
+#[test]
+fn member_declared_and_actual_sizes_must_match() {
+    // Inject ordinary bytes and metadata at the reader boundary. No ZIP header
+    // manipulation or large compressed payload is needed to exercise the guard.
+    let mut exact = Vec::new();
+    copy_declared_member(io::Cursor::new(b"abc"), &mut exact, "fixture", 3, 5).unwrap();
+    assert_eq!(exact, b"abc");
+
+    let short = copy_declared_member(io::Cursor::new(b"abc"), &mut io::sink(), "fixture", 4, 5)
+        .unwrap_err();
+    assert!(short.to_string().contains("ZIP member size mismatch"));
+
+    let mut longer = io::Cursor::new(b"abcdef");
+    let long = copy_declared_member(&mut longer, &mut io::sink(), "fixture", 2, 5).unwrap_err();
+    assert!(long.to_string().contains("snapshot exceeds byte limit"));
+    assert_eq!(longer.position(), 3); // Stops at the first excess byte.
+
+    let mut unread = io::Cursor::new(b"abc");
+    let oversized =
+        copy_declared_member(&mut unread, &mut io::sink(), "fixture", 6, 5).unwrap_err();
+    assert!(oversized
+        .to_string()
+        .contains("ZIP member exceeds size limit"));
+    assert_eq!(unread.position(), 0);
+}
+
+#[test]
+fn expanded_member_sizes_accumulate_to_an_injected_limit() {
+    let mut total = 0;
+    for member_size in [2, 0, 3] {
+        total = checked_expanded_size(total, member_size, 5).unwrap();
+    }
+    assert_eq!(total, 5);
+    assert!(checked_expanded_size(total, 1, 5)
+        .unwrap_err()
+        .to_string()
+        .contains("expanded snapshot exceeds limit"));
+    assert!(checked_expanded_size(u64::MAX, 1, u64::MAX)
+        .unwrap_err()
+        .to_string()
+        .contains("ZIP size overflow"));
+}
