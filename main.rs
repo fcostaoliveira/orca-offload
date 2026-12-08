@@ -1316,16 +1316,35 @@ fn checkpoint(config: &Value, item: &Value, dir: &Path, base: &str) -> Result<bo
     );
     Ok(true)
 }
-fn work(batch: &Path) -> Result<()> {
+fn work(batch: &Path, queued: bool) -> Result<()> {
     let worker_lock = OpenOptions::new()
         .create(true)
         .append(true)
         .open(batch.join("worker.lock"))?;
-    match FileExt::try_lock_exclusive(&worker_lock) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-        Err(error) => return Err(error.into()),
-    }
+    let request = if queued {
+        // Only detached workers wait. The interactive caller has already saved
+        // its request and returned; independent batches use different locks.
+        worker_lock.lock_exclusive()?;
+        let _requests = lock(&batch.join("worker-request.lock"))?;
+        let requested = load(&batch.join("worker-request.json"))?;
+        valid_id(string(&requested, "id")?)?;
+        let claimed = batch.join("worker-claimed.json");
+        if claimed.exists() && load(&claimed)?["id"] == requested["id"] {
+            return Ok(());
+        }
+        // Claim before any work, not after: surviving waiters must not replay
+        // a pass whose effects became uncertain when its worker died.
+        save(&claimed, &json!({"id":requested["id"],"finished":false}))?;
+        Some(requested)
+    } else {
+        // Keep the internal one-pass diagnostic entry point nonblocking.
+        match FileExt::try_lock_exclusive(&worker_lock) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        None
+    };
     ensure!(
         !batch.join("abandoned.json").exists(),
         "batch has been abandoned"
@@ -1430,16 +1449,28 @@ fn work(batch: &Path) -> Result<()> {
         }
         save(&record, &s)?;
     }
+    if let Some(request) = request {
+        save(
+            &batch.join("worker-claimed.json"),
+            &json!({"id":request["id"],"finished":true}),
+        )?;
+    }
     Ok(())
 }
 fn spawn(batch: &Path) -> Result<()> {
+    // This short lock never spans a batch pass. Requests arriving during an
+    // active pass remain newer than its claim, including at the exit boundary.
+    {
+        let _requests = lock(&batch.join("worker-request.lock"))?;
+        save(&batch.join("worker-request.json"), &json!({"id":id()}))?;
+    }
     let log = OpenOptions::new()
         .create(true)
         .append(true)
         .open(batch.join("worker.log"))?;
     let mut cmd = Command::new(env::current_exe()?);
     executables::worker_prefix(&mut cmd);
-    cmd.arg("_worker")
+    cmd.arg("_worker-queued")
         .arg(batch)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
@@ -1453,7 +1484,7 @@ fn spawn(batch: &Path) -> Result<()> {
             }
         });
     }
-    cmd.spawn()?;
+    cmd.spawn().context("worker request was saved but could not be started; inspect batch status and explicitly retry")?;
     Ok(())
 }
 fn preview(c: &Value) -> Result<()> {
@@ -1532,7 +1563,9 @@ fn validate_cli(cmd: &str, values: &[String]) -> Result<()> {
         "install-helpers" => values.len() == 1 || (values.len() == 3 && values[1] == "--revision"),
         "setup" | "offload-here" | "start-selected" | "_repos" | "--revision" | "--version"
         | "--help" | "-h" | "_probe" | "_paired-doctor" => values.is_empty(),
-        "preview" | "start" | "_worker" => values.len() == 1 && !values[0].starts_with('-'),
+        "preview" | "start" | "_worker" | "_worker-queued" => {
+            values.len() == 1 && !values[0].starts_with('-')
+        }
         "_base" => values.len() == 3,
         "_agent-doctor" => values.len() == 1 && matches!(values[0].as_str(), "codex" | "claude"),
         "_receive" => values.len() == 4,
@@ -1777,7 +1810,8 @@ fn main_command() -> Result<()> {
             );
         }
         "_receive" => println!("{}", receive(&args[1..])?),
-        "_worker" => work(Path::new(arg()?))?,
+        "_worker" => work(Path::new(arg()?), false)?,
+        "_worker-queued" => work(Path::new(arg()?), true)?,
         "preview" | "start" => {
             let c = load(Path::new(arg()?))?;
             queue_or_preview(c, cmd == "preview")?;
