@@ -29,6 +29,10 @@ mod picker;
 mod rehearsal;
 #[path = "src/setup.rs"]
 mod setup;
+#[path = "src/submodules.rs"]
+mod submodules;
+#[path = "src/transport.rs"]
+mod transport;
 
 // Keep untrusted diagnostic text on one line when rendering it in a terminal.
 fn clean(text: &str) -> String {
@@ -204,6 +208,10 @@ fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> {
         return pairing::remote(c, args, input);
     }
     let host = string(c, "ssh_host")?;
+    ensure!(
+        host == "local-test" || doctor::valid_target(host),
+        "invalid ssh_host"
+    );
     let bin = c["remote_binary"]
         .as_str()
         .or(c["remote_script"].as_str())
@@ -218,14 +226,8 @@ fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> {
             .map(|s| format!("'{}'", s.replace('\'', "'\"'\"'")))
             .collect::<Vec<_>>()
             .join(" ");
-        let mut cmd = Command::new("ssh");
+        let mut cmd = transport::ssh();
         cmd.args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            "ForwardAgent=no",
             "-o",
             "ConnectTimeout=10",
             "-o",
@@ -686,37 +688,8 @@ fn manifest_submodules(manifest: &Value) -> Result<Vec<String>> {
 /// commits. Failure (for example, no credentials for the submodule remote on
 /// this host) leaves them uninitialized and is reported to the agent instead
 /// of failing a transfer whose superproject state is already restored.
-fn init_submodules(root: &Path, paths: &[String]) -> Option<String> {
-    if paths.is_empty() {
-        return None;
-    }
-    let mut cmd = git(
-        root,
-        &["submodule", "update", "--init", "--recursive", "--"],
-    );
-    cmd.args(paths)
-        .stdin(Stdio::null())
-        .env("GIT_TERMINAL_PROMPT", "0");
-    let custom_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
-        || std::env::var_os("GIT_SSH").is_some()
-        || g(root, &["config", "core.sshCommand"]).is_ok();
-    if !custom_ssh {
-        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
-    }
-    match output(&mut cmd) {
-        Ok(_) => None,
-        Err(error) => Some(format!(
-            "Submodules {} could not be initialized on this host ({}). Run `git submodule update --init --recursive -- {}` once the submodule remotes are reachable.",
-            paths.join(", "),
-            format!("{error:#}")
-                .lines()
-                .rev()
-                .find(|line| !line.trim().is_empty())
-                .unwrap_or_default()
-                .trim(),
-            paths.join(" ")
-        )),
-    }
+fn init_submodules(root: &Path, trusted_head: &str, paths: &[String]) -> Option<String> {
+    submodules::init(root, trusted_head, paths)
 }
 
 fn inspect_archive(z: &mut ZipArchive<File>) -> Result<Value> {
@@ -1012,7 +985,11 @@ fn receive(args: &[String]) -> Result<Value> {
     s["phase"] = json!("restoring");
     save(&record, &s)?;
     restore(&root, &dir, &mut z, &m)?;
-    let submodule_warning = init_submodules(&root, &manifest_submodules(&m)?);
+    let submodule_warning = init_submodules(
+        &root,
+        string(&s, "initial_head")?,
+        &manifest_submodules(&m)?,
+    );
     s["submodule_warning"] = json!(submodule_warning);
     s["phase"] = json!("launching");
     save(&record, &s)?;
@@ -1552,7 +1529,11 @@ fn validate_config(c: &Value) -> Result<()> {
             c.get("orca_receiver").is_none(),
             "orca_receiver needs orca_environment"
         );
-        config_string(c, "ssh_host")?;
+        let host = config_string(c, "ssh_host")?;
+        ensure!(
+            host == "local-test" || doctor::valid_target(host),
+            "invalid ssh_host"
+        );
         let binary_key = match (c.get("remote_binary"), c.get("remote_script")) {
             (Some(_), None) => "remote_binary",
             (None, Some(_)) => "remote_script",

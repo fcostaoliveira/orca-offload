@@ -116,6 +116,9 @@ class InstallerTests(unittest.TestCase):
             self.assertIn("StrictHostKeyChecking=yes", args)
             self.assertIn("BatchMode=yes", args)
             self.assertIn("ForwardAgent=no", args)
+            for option in ("ControlMaster=no", "ControlPath=none", "UpdateHostKeys=no",
+                           "ClearAllForwardings=yes", "ForwardX11=no", "PermitLocalCommand=no", "-T"):
+                self.assertIn(option, args)
             if args[-1] == "uname -s && uname -m":
                 return subprocess.CompletedProcess(args, 0, f"Linux\n{remote_arch}\n")
             if failure == "checksum":

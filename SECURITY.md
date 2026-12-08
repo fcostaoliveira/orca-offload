@@ -8,4 +8,10 @@ For the SSH transport, verify the destination host key independently before conn
 
 Install the native Rust executable for handoffs. The historical Python reference is for isolated test fixtures. It lacks the native receiver's resource limits and conservative recovery guarantees. Use disposable sessions for the first live test.
 
+SSH transfers, diagnostic probes and the helper installer require host-key verification on a fresh connection, disable connection sharing, forwarding, TTY allocation and local commands, and retain ordinary SSH aliases, identities, ports and jump-host settings. Submodule Git commands use the same SSH policy. Custom `GIT_SSH`, `GIT_SSH_COMMAND` or `core.sshCommand` overrides defer automatic submodule initialization for manual review.
+
+Automatic submodule initialization requires `.gitmodules` to match the destination worktree's saved initial commit. Nested modules are checked against the parent's trusted gitlink before their own URLs are used. New or changed metadata leaves a warning for destination review; the superproject can still be restored and launched. Only HTTP, HTTPS and SSH Git transports are enabled, regardless of inherited Git protocol allowances. Submodule downloads have deadlines and initialization has recursion limits, but clones are not subject to the upload/archive byte limits: full history remains supported for dumb HTTP and trusted baseline inspection. Reserve disk space for trusted submodule repositories.
+
+The disposable local test receiver may explicitly set `ORCA_OFFLOAD_TEST_ALLOW_FILE_SUBMODULES=1` to exercise local-file repositories. This exception is not a transferred configuration or manifest setting and must not be enabled for real handoffs. `ssh_host: "local-test"` continues to run a fixture receiver directly without SSH.
+
 Please report a suspected security issue privately to the maintainer before opening a public issue. Include the helper version, operating system and affected command. Remove personal paths, handoff notes, archive contents and credentials from diagnostic material.

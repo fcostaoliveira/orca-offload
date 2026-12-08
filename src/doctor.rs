@@ -40,23 +40,10 @@ pub(crate) fn valid_target(target: &str) -> bool {
 }
 
 fn remote_command(target: &str, probe: &str) -> Command {
-    let mut cmd = Command::new("ssh");
+    let mut cmd = crate::transport::ssh();
     cmd.env("LC_ALL", "C").args([
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "-o",
-        "UpdateHostKeys=no",
-        "-o",
-        "ControlPath=none",
         "-o",
         "LogLevel=DEBUG1",
-        "-o",
-        "ForwardAgent=no",
-        "-o",
-        "ClearAllForwardings=yes",
         "-o",
         "ConnectTimeout=5",
         "--",

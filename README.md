@@ -130,4 +130,4 @@ python3 -m unittest discover -s tests -v
 python3 tests/live_smoke.py "$HOME/.config/orca-offload/config.json"
 ```
 
-Add `--execute` to the live smoke command to perform the transfer and verify that every remote launch is acknowledged. The Python reference helper remains available as `offload.py` with [its own example configuration](config.example.json).
+Add `--execute` to the live smoke command to perform the transfer and verify that every remote launch is acknowledged. Both [example configurations](config.example.json) use the native helper. The historical `offload.py` reference is only for isolated fixtures: it lacks the native receiver's resource limits and recovery guarantees. The test suite constructs its own `local-test` configuration for that reference.

@@ -61,7 +61,7 @@ class GitRestoreTests(unittest.TestCase):
         self.assertEqual((restored / literal).read_text(), "untracked literal")
         self.assertEqual(self.git(restored, "--literal-pathspecs", "ls-files", "-z", "--", literal), b"")
 
-    def add_submodule(self, destination_can_fetch=True):
+    def add_submodule(self, destination_can_fetch=True, trusted=True):
         library = self.root / "library"
         self.git(self.root, "init", str(library))
         self.git(library, "config", "user.name", "Test fixture")
@@ -73,17 +73,21 @@ class GitRestoreTests(unittest.TestCase):
                  str(library), "lib")
         # Commit only the submodule; the fixture's staged and unstaged edits stay pending.
         self.git(self.source, "commit", "-m", "Add submodule", "--", ".gitmodules", "lib")
+        if trusted:
+            self.trust_source_commit()
         if destination_can_fetch:
-            # Submodule clones ignore the superproject's config; local file
-            # remotes stand in for a reachable network remote here. The server
-            # wrapper sets the destination environment, since SSH drops ours.
+            # Only this disposable receiver opts into local file fixtures;
+            # ordinary Git protocol configuration cannot loosen production policy.
             wrapper = self.server.read_text()
             marker = "GIT_CONFIG_NOSYSTEM='1')"
             self.assertIn(marker, wrapper)
             self.server.write_text(wrapper.replace(marker, (
-                "GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_COUNT='1', "
-                "GIT_CONFIG_KEY_0='protocol.file.allow', GIT_CONFIG_VALUE_0='always')")))
+                "GIT_CONFIG_NOSYSTEM='1', ORCA_OFFLOAD_TEST_ALLOW_FILE_SUBMODULES='1')")))
         return library
+
+    def trust_source_commit(self):
+        self.git(self.repo, "fetch", "origin")
+        self.git(self.repo, "reset", "--hard", self.git(self.source, "rev-parse", "HEAD").decode().strip())
 
     def prompts(self):
         return [json.loads(line) for line in (self.root / "prompts").read_text().splitlines()]
@@ -103,6 +107,119 @@ class GitRestoreTests(unittest.TestCase):
         restored = self.restored_worktree()
         self.assertFalse((restored / "lib" / "module.txt").exists())
         self.assertIn("Submodules lib could not be initialized", self.prompts()[-1])
+
+    def test_new_submodule_requires_destination_review(self):
+        self.add_submodule(trusted=False)
+        restored = self.restored_worktree()
+        self.assertFalse((restored / "lib" / "module.txt").exists())
+        self.assertIn("trusted commit", self.prompts()[-1])
+
+    def test_git_config_cannot_enable_local_file_submodule_transport(self):
+        self.add_submodule(destination_can_fetch=False)
+        wrapper = self.server.read_text()
+        self.server.write_text(wrapper.replace("GIT_CONFIG_NOSYSTEM='1')", (
+            "GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_COUNT='1', "
+            "GIT_CONFIG_KEY_0='protocol.file.allow', GIT_CONFIG_VALUE_0='always', "
+            "GIT_ALLOW_PROTOCOL='file')")))
+        restored = self.restored_worktree()
+        self.assertFalse((restored / "lib" / "module.txt").exists())
+        self.assertIn("could not be initialized", self.prompts()[-1])
+
+    def test_custom_ssh_command_defers_initialization_without_running_it(self):
+        self.add_submodule()
+        self.git(self.repo, "config", "core.sshCommand", "fixture-custom-ssh")
+        restored = self.restored_worktree()
+        self.assertFalse((restored / "lib" / "module.txt").exists())
+        self.assertIn("custom Git SSH commands require manual", self.prompts()[-1])
+
+    def test_submodule_ssh_keeps_git_port_arguments_and_pins_policy(self):
+        from test_transport_policy import POLICY
+
+        self.add_submodule(destination_can_fetch=False)
+        self.git(self.source, "config", "-f", ".gitmodules", "submodule.lib.url",
+                 "ssh://fixture-user@fixture.invalid:2222/library")
+        self.git(self.source, "commit", "-m", "Trusted SSH fixture", "--", ".gitmodules")
+        self.trust_source_commit()
+        # Record argv only. This substitute never opens a connection.
+        ssh = self.root / "ssh"
+        ssh.write_text("#!/usr/bin/env python3\nimport json, os, sys\nfrom pathlib import Path\n"
+                       "Path(os.environ['OFFLOAD_FIXTURE'], 'git-ssh-args').write_text(json.dumps(sys.argv[1:]))\n"
+                       "sys.exit(1)\n")
+        ssh.chmod(0o700)
+        self.restored_worktree()
+        args = json.loads((self.root / "git-ssh-args").read_text())
+        for option in POLICY:
+            self.assertIn(option, args)
+        self.assertEqual(args[args.index("-p") + 1], "2222")
+        self.assertIn("fixture-user@fixture.invalid", args)
+
+    def test_changed_gitmodules_requires_review_before_initialization(self):
+        self.add_submodule()
+        with (self.source / ".gitmodules").open("a") as metadata:
+            metadata.write("\n# source-only metadata change\n")
+        restored = self.restored_worktree()
+        self.assertFalse((restored / "lib" / "module.txt").exists())
+        self.assertIn(".gitmodules differs", self.prompts()[-1])
+
+    def test_trusted_http_submodule_initializes_without_file_opt_in(self):
+        import functools
+        import http.server
+        import threading
+
+        library = self.add_submodule(destination_can_fetch=False)
+        self.git(library, "update-server-info")
+        class QuietHandler(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0),
+            functools.partial(QuietHandler, directory=str(library / ".git")))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.git(self.source, "config", "-f", ".gitmodules", "submodule.lib.url",
+                 f"http://127.0.0.1:{server.server_port}/")
+        self.git(self.source, "commit", "-m", "Trusted HTTP fixture", "--", ".gitmodules")
+        self.trust_source_commit()
+        restored = self.restored_worktree()
+        self.assertEqual((restored / "lib" / "module.txt").read_text(), "submodule content\n")
+
+    def add_nested_submodule(self):
+        library = self.add_submodule()
+        nested = self.root / "nested library"
+        self.git(self.root, "init", str(nested))
+        self.git(nested, "config", "user.name", "Test fixture")
+        self.git(nested, "config", "user.email", "fixture@example.test")
+        (nested / "nested.txt").write_text("nested content\n")
+        self.git(nested, "add", ".")
+        self.git(nested, "commit", "-m", "Nested fixture")
+        self.git(library, "-c", "protocol.file.allow=always", "submodule", "add", str(nested), "nested")
+        self.git(library, "commit", "-am", "Record nested fixture")
+        checkout = self.source / "lib"
+        self.git(checkout, "fetch", "origin")
+        self.git(checkout, "reset", "--hard", self.git(library, "rev-parse", "HEAD").decode().strip())
+        self.git(self.source, "commit", "-m", "Record library update", "--", "lib")
+        self.trust_source_commit()
+        return library
+
+    def test_nested_submodule_metadata_is_checked_at_each_level(self):
+        self.add_nested_submodule()
+        restored = self.restored_worktree()
+        self.assertEqual((restored / "lib" / "nested" / "nested.txt").read_text(), "nested content\n")
+
+    def test_changed_nested_metadata_defers_only_nested_initialization(self):
+        library = self.add_nested_submodule()
+        with (library / ".gitmodules").open("a") as metadata:
+            metadata.write("\n# source-only nested metadata change\n")
+        self.git(library, "commit", "-am", "Update nested metadata")
+        checkout = self.source / "lib"
+        self.git(checkout, "fetch", "origin")
+        self.git(checkout, "reset", "--hard", self.git(library, "rev-parse", "HEAD").decode().strip())
+        self.git(self.source, "commit", "-m", "Update library reference", "--", "lib")
+        restored = self.restored_worktree()
+        self.assertEqual((restored / "lib" / "module.txt").read_text(), "submodule content\n")
+        self.assertFalse((restored / "lib" / "nested" / "nested.txt").exists())
+        self.assertIn(".gitmodules differs", self.prompts()[-1])
 
     def test_uninitialized_submodule_is_not_required_on_destination(self):
         self.add_submodule()

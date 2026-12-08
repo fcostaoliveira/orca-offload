@@ -115,7 +115,9 @@ def install(host, revision=None):
         raise ValueError("Provide an SSH alias or user@host. Configure custom ports in SSH config.")
     run_id, sha = select_run(revision)
     ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-           "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=8", "--", host]
+           "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ForwardX11=no",
+           "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "UpdateHostKeys=no",
+           "-o", "PermitLocalCommand=no", "-o", "ConnectTimeout=8", "--", host]
     local = platform_id(platform.system(), platform.machine())
     machine = run([*ssh, "uname -s && uname -m"],
                   stdout=subprocess.PIPE, text=True).stdout.splitlines()
