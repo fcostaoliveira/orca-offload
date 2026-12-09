@@ -39,6 +39,13 @@ class SourceContract(unittest.TestCase):
         self.settings(terminalAfterCheckpoint={"incarnationId": "replacement-fixture-incarnation"})
         self.reject("source session changed since checkpoint review")
 
+    def test_closed_pane_without_process_is_not_checkpointed(self):
+        # Orca lists a closed pane's handle as connected without a process; input
+        # would start a replacement session.
+        self.settings(terminalOverrides={"ptyId": None, "incarnationId": None})
+        self.reject("has no running process")
+        self.assertFalse((self.root / "sent").exists())
+
     def test_blocked_idle_keeps_source_open(self):
         self.settings(blockedReason="fixture permission prompt")
         self.reject("source agent is not ready")

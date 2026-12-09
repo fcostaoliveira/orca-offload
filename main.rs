@@ -142,11 +142,16 @@ fn orca(args: &[&str]) -> Result<Value> {
             .as_ref()
             .ok()
             .and_then(|v| v["error"]["message"].as_str());
+        let detail = clean(message.unwrap_or(stderr.trim()));
         bail!(
             "Orca {} failed ({}): {}",
             args[0],
             reply.status,
-            clean(message.unwrap_or(stderr.trim()))
+            if detail.is_empty() {
+                "no error message; check that Orca is running, then retry".to_owned()
+            } else {
+                detail
+            }
         );
     }
     let mut envelope = parsed.context("invalid Orca CLI JSON response")?;
@@ -1160,6 +1165,16 @@ fn source_agent(item: &Value, terminals: &[Value]) -> Result<Value> {
             && Path::new(string(terminal, "worktreePath")?).canonicalize()?
                 == source.canonicalize()?,
         "selected terminal is not a verified live, writable {agent} session in {}",
+        source.display()
+    );
+    // Orca can still list a closed pane's handle as connected and writable. Input
+    // sent to it makes Orca start a new process, so a checkpoint or approval
+    // would bind to a session that no longer exists.
+    ensure!(
+        ["ptyId", "incarnationId"]
+            .iter()
+            .all(|key| terminal[*key].as_str().is_some_and(|v| !v.is_empty())),
+        "selected {agent} terminal in {} has no running process; reopen the agent there and retry",
         source.display()
     );
     // An observed incarnation change means the pane now holds another process.
