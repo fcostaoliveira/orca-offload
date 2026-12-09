@@ -64,12 +64,17 @@ def main():
                          "satisfied": settings.get("waitSatisfied", True),
                          "blockedReason": settings.get("blockedReason"),
                          "status": "running", "exitCode": None}}
-    if command in (("terminal", "send"), ("orchestration", "send")):
-        append("sent", option("--terminal") if command[0] == "terminal" else option("--to"))
-        body = option("--text") if command[0] == "terminal" else Path(option("--body-file")).read_text()
+    if command == ("terminal", "send"):
+        # Checkpoint requests are submitted as the user's prompt, never mailed:
+        # agents refuse instructions that arrive only in a tool result.
+        assert "--enter" in arguments
+        append("sent", option("--terminal"))
+        body = option("--text")
         note_path = re.search(r"absolute path: (.+?handoff.md)", body)[1]
         if settings.get("loseCheckpointReply"):
             sys.exit("Fixture checkpoint acknowledgement lost")
+        if settings.get("rejectCheckpointPrompt"):
+            return {"send": {"handle": option("--terminal"), "accepted": False}}
         note = Path(note_path)
         if settings.get("checkpointNoteKind") == "symlink":
             target = fixture / "harmless-note"
@@ -77,7 +82,7 @@ def main():
             note.symlink_to(target)
         else:
             note.write_text(settings.get("checkpointNote", "Continue the fixture task and verify the binary changes."))
-        return {}
+        return {"send": {"handle": option("--terminal"), "accepted": True}}
     if command == ("terminal", "close"):
         append("closed", option("--terminal"))
         killed = settings.get("ptyKilled", True)

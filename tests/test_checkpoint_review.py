@@ -154,6 +154,17 @@ class CheckpointReviewTests(unittest.TestCase):
         self.assertEqual(len((self.root / "sent").read_text().splitlines()), 1)
         self.assert_source_open()
 
+    def test_rejected_checkpoint_prompt_leaves_source_open_and_is_not_resent(self):
+        self.settings(rejectCheckpointPrompt=True)
+        batch = self.start()
+        rows = self.wait(batch, lambda rows: any(r.get("error") for r in rows))
+        self.assertIn("did not accept the checkpoint request", next(iter(rows.values()))["error"])
+        self.finished_worker(batch)
+        self.cli("_worker", batch)
+        self.wait(batch, lambda rows: any("Previous checkpoint request" in r.get("error", "") for r in rows))
+        self.assertEqual(len((self.root / "sent").read_text().splitlines()), 1)
+        self.assert_source_open()
+
     def test_approval_is_rechecked_after_prerequisite_failure(self):
         batch, transfer = self.prepared()
         (self.root / "codex").write_text("#!/bin/sh\nexit 1\n")
