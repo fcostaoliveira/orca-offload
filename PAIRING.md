@@ -144,8 +144,10 @@ after consuming the result. Receipts are never automatically evicted.
 Failed or interrupted jobs/uploads stay for inspection. The 1 GiB quota includes
 state files, declared upload bytes, bounded result reservations, receipts, and a
 4 KiB charge per filesystem entry. Results allow at most 8 MiB of output; each
-unreleased job conservatively reserves six times that for JSON escaping plus
-bookkeeping, including after completion. There are at most 1,024 unreleased jobs
+running job conservatively reserves six times that for JSON escaping plus
+bookkeeping. Once its result is committed, a job is charged that result's
+actual size instead, so retained completed jobs, including those kept by
+receivers before v0.5.2, do not exhaust the quota. There are at most 1,024 unreleased jobs
 and 1,024 uploads; releasing successful jobs frees those slots. Empty metadata
 directories and interrupted temporary writes recover on retry with the same ID.
 A committed job request is never relaunched, including a crash before runner
