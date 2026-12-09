@@ -125,6 +125,29 @@ test('quota reserves upload bytes, bounded output and accounts existing results 
     protocol: 1, op: 'run', id: id(3), args: ['--revision'] }), /quota/)
 })
 
+test('completed and pre-receipt released jobs charge their committed result, not a running reservation', t => {
+  const f = fixture(t, { quota: 300000, maxResult: 1024 })
+  // Receivers before release receipts kept each released job directory, and
+  // their requests had no maxResult, so a running reservation would be 48 MiB.
+  for (const n of [1, 2, 3]) {
+    fs.mkdirSync(f.job(n), { recursive: true, mode: 0o700 })
+    write(path.join(f.job(n), 'request.json'), { args: ['_paired-doctor'] })
+    f.done(n)
+  }
+  fs.mkdirSync(f.job(4), { mode: 0o700 })
+  write(path.join(f.job(4), 'request.json'), { args: ['--revision'] })
+  write(path.join(f.job(4), 'result.json'), { ok: false, error: 'retained for inspection' })
+  f.request('run', 5, { args: ['--revision'] })
+  f.request('run', 6, { args: ['--revision'] })
+  // Jobs without a committed result keep their full running reservation.
+  assert.throws(() => f.request('run', 7, { args: ['--revision'] }), /quota/)
+  f.done(5); f.done(6)
+  f.request('run', 7, { args: ['--revision'] })
+  assert.equal(f.launches.length, 3)
+  assert.equal(f.request('release', 1).released, true)
+  assert.equal(f.request('poll', 1).released, true)
+})
+
 test('metadata crash windows and stale temporary files recover', t => {
   const f = fixture(t)
   const dir = path.join(f.root, 'uploads', id(100))

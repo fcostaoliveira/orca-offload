@@ -182,11 +182,21 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
           const bytes = ['part', 'blob'].reduce((n, file) => n + (fs.existsSync(path.join(dir, file)) ? fs.lstatSync(path.join(dir, file)).size : 0), 0)
           total += Math.max(0, meta.size - bytes)
         } else if (kind === 'jobs') {
-          const spec = fs.existsSync(path.join(dir, 'request.json')) ? read(path.join(dir, 'request.json')) : {}
-          // Keep the reservation until release, even for completed jobs. This
-          // also avoids undercounting a result committed by the detached runner
-          // between the usage scan and this request scan.
-          total += JOB_OVERHEAD + 6 * (spec.maxResult || MAX_RESULT)
+          let committed = null
+          try { committed = fs.lstatSync(path.join(dir, 'result.json')).size }
+          catch (error) { if (error.code !== 'ENOENT') throw error }
+          if (committed !== null) {
+            // The runner commits result.json once, last, by rename, so its size
+            // is final. Charge those bytes again rather than the running
+            // reservation: this still covers a result committed between the
+            // usage scan and this scan, and lets retained completed jobs
+            // (failed, unreleased, or released by receivers before receipts,
+            // which kept the job directory) cost what they store.
+            total += committed
+          } else {
+            const spec = fs.existsSync(path.join(dir, 'request.json')) ? read(path.join(dir, 'request.json')) : {}
+            total += JOB_OVERHEAD + 6 * (spec.maxResult || MAX_RESULT)
+          }
         }
       }
     }
