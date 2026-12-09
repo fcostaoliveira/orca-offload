@@ -1253,22 +1253,29 @@ fn checkpoint(config: &Value, item: &Value, dir: &Path, base: &str) -> Result<bo
         let request = attempt.path().join("handoff.md");
         let body = dir.join("checkpoint-request.txt");
         fs::write(&body, format!("At a safe stopping point stop your jobs. Write the goal, constraints, changes, tests, open issues and next action atomically to this exact absolute path: {}. End your turn.", request.display()))?;
-        // Orca's mailbox wakes the selected agent without typing through a prompt
-        // or permission menu. A refused/uncertain delivery is never resent here.
+        // Submit the request as the user's own prompt. Agents rightly refuse
+        // instructions that arrive only inside a tool result, as an Orca mailbox
+        // body does. The tui-idle wait above confirmed no prompt or permission
+        // menu is pending, and Orca bracket-pastes agent prompts with Escape
+        // bytes made inert. A refused/uncertain delivery is never resent here.
         save(
             &dir.join("checkpoint-requested.json"),
             &json!({"identity":identity,"path":request}),
         )?;
-        orca(&[
-            "orchestration",
+        let text = fs::read_to_string(&body)?;
+        let sent = orca(&[
+            "terminal",
             "send",
-            "--to",
+            "--terminal",
             handle,
-            "--subject",
-            "Offload checkpoint",
-            "--body-file",
-            path(&body)?,
+            "--text",
+            &text,
+            "--enter",
         ])?;
+        ensure!(
+            sent["send"]["handle"] == handle && sent["send"]["accepted"] == true,
+            "source agent did not accept the checkpoint request; inspect its terminal before retrying"
+        );
         let deadline = Instant::now() + Duration::from_secs(300);
         while request.symlink_metadata().is_err() {
             ensure!(
