@@ -23,6 +23,7 @@ class Hosts(unittest.TestCase):
         ssh.write_text(
             '#!/bin/sh\nprintf "%s\\n" "$@" >> "$HOME/ssh.log"\n'
             'case " $* " in *" denied "*) echo "Permission denied" >&2; exit 255;; esac\n'
+            'test -e "$HOME/ssh-down" && { echo "Connection refused" >&2; exit 255; }\n'
             'echo builder\n'
         )
         ssh.chmod(0o755)
@@ -113,3 +114,71 @@ class Hosts(unittest.TestCase):
         self.cli("add", "Invalid", "-oProxyCommand=false", success=False)
         self.assertFalse((self.home / "ssh.log").exists())
         self.assertFalse((self.home / ".orca-offload" / "hosts.json").exists())
+
+    def saved(self):
+        return json.loads((self.home / ".orca-offload" / "hosts.json").read_text())
+
+    def test_failed_map_leaves_saved_mappings_unchanged(self):
+        failed = self.cli("map", "environment:a", "denied", success=False)
+        self.assertIn("not saved", failed.stderr)
+        self.assertFalse((self.home / ".orca-offload" / "hosts.json").exists())
+        self.cli("map", "environment:a", "working")
+        before = self.saved()
+        self.assertEqual(before["environment:a"], {"name": "Lab", "ssh_host": "working", "verified": True})
+        self.cli("map", "environment:a", "denied", success=False)
+        self.assertEqual(self.saved(), before)
+
+    def test_target_saved_while_unreachable_is_never_picked_without_confirmation(self):
+        down = self.home / "ssh-down"
+        down.touch()
+        added = self.cli("add", "Home Linux", "builder@typo", success=False)
+        self.assertIn("unverified", added.stderr)
+        reply = json.loads(added.stdout)
+        self.assertEqual((reply["saved"], reply["verified"]), (True, False))
+        self.assertEqual(self.saved()[reply["id"]]["verified"], False)
+        # The mistyped target now resolves to some reachable, authorized host.
+        down.unlink()
+        row = self.rows()[2]
+        self.assertEqual((row["ssh"]["code"], row["verified"]), ("ok", False))
+        listing = self.cli()
+        self.assertIn("saved without a passing check", listing.stderr)
+        unconfirmed = self.cli("pick", input_text="3\n", success=False)
+        self.assertEqual(unconfirmed.stdout, "")
+        self.assertIn("Confirm SSH target for Home Linux", unconfirmed.stderr)
+        self.assertEqual(self.saved()[reply["id"]]["verified"], False)
+        confirmed = self.cli("pick", input_text="3\n\n")
+        self.assertEqual(confirmed.stdout.strip(), "builder@typo")
+        self.assertEqual(self.saved()[reply["id"]]["verified"], True)
+        self.assertEqual(self.cli("pick", input_text="3\n").stdout.strip(), "builder@typo")
+
+    def test_failed_retry_in_picker_keeps_a_verified_target(self):
+        self.cli("map", "environment:a", "working")
+        (self.home / "ssh-down").touch()
+        retry = self.cli("pick", input_text="2\nreplacement\n", success=False)
+        self.assertNotIn("Saved as unverified", retry.stderr)
+        self.assertEqual(self.saved(), {"environment:a": {"name": "Lab", "ssh_host": "working", "verified": True}})
+        # With nothing verified to protect, the entry is kept for a retry.
+        retry = self.cli("pick", input_text="m\nPhone\nbuilder@phone\n", success=False)
+        self.assertIn("Saved as unverified", retry.stderr)
+        phone, = [m for k, m in self.saved().items() if k.startswith("phone:")]
+        self.assertEqual(phone, {"name": "Phone", "ssh_host": "builder@phone", "verified": False})
+
+    def test_mapping_saved_before_verification_was_recorded_needs_confirmation(self):
+        state = self.home / ".orca-offload"
+        state.mkdir(mode=0o700)
+        (state / "hosts.json").write_text(json.dumps({"environment:a": {"name": "Lab", "ssh_host": "builder"}}))
+        self.assertIs(self.rows()[1]["verified"], False)
+        pick = self.cli("pick", input_text="2\n\n")
+        self.assertIn("Confirm SSH target", pick.stderr)
+        self.assertEqual(pick.stdout.strip(), "builder")
+        self.assertIs(self.saved()["environment:a"]["verified"], True)
+
+    def test_listing_strips_control_characters_from_saved_targets(self):
+        state = self.home / ".orca-offload"
+        state.mkdir(mode=0o700)
+        (state / "hosts.json").write_text(json.dumps(
+            {"environment:a": {"name": "Lab", "ssh_host": "\u001b[31mbuilder\u0007"}}))
+        listing = self.cli().stderr
+        self.assertNotIn("\x1b", listing)
+        self.assertNotIn("\x07", listing)
+        self.assertIn("[31mbuilder", listing)

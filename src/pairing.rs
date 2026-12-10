@@ -146,15 +146,185 @@ pub fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> 
     }
 }
 
+fn check(name: &str, status: &str, code: &str, detail: &str, next: &str) -> Value {
+    json!({"check":name, "status":status, "code":code, "detail":detail, "next_step":next})
+}
+
+// Orca keeps running the plugin it loaded until it is loaded and approved
+// again, so updating the destination's files or helper is not enough.
+fn reload_step(c: &Value) -> String {
+    let dir = clean(c["orca_receiver"].as_str().unwrap_or("RECEIVER_DIRECTORY"));
+    format!("On the destination, install this build's receiver files in {dir}. Then run `orca plugin dev load {dir}` there, review the access and fingerprint it reports, and approve them with `orca plugin dev load {dir} --approve FINGERPRINT`. Orca keeps running the previously loaded receiver until then. See PAIRING.md.")
+}
+
+const FREE_QUOTA_STEP: &str = "On the destination, check that no transfer is running, then remove obsolete failed or uncertain job and upload directories under ~/.orca-offload/paired (see Transfer and recovery in PAIRING.md) and retry.";
+
+fn mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / (1 << 20) as f64)
+}
+
+// Ask the running receiver what it is and how much quota is left. `size` is the
+// upload to plan for; without it the receiver assumes its readiness default.
+fn receiver_status(c: &Value, size: Option<u64>) -> Result<Value> {
+    let mut request = json!({"op":"status"});
+    if let Some(size) = size {
+        request["size"] = json!(size);
+    }
+    rpc(c, request)
+}
+
+// The receiver computes both figures from its own reservation rules. They are
+// compared here rather than subtracted: free is already clamped at zero.
+fn quota_figures(status: &Value) -> Option<(u64, u64)> {
+    Some((status["free"].as_u64()?, status["required"].as_u64()?))
+}
+
+fn plugin_check(c: &Value, status: &Value) -> Value {
+    let expected = setup::receiver_digest();
+    if status["sources"] == expected {
+        return check(
+            "receiver_plugin",
+            "pass",
+            "ok",
+            "The receiver running in the destination's Orca matches this build.",
+            "",
+        );
+    }
+    let short = |text: &str| clean(&text.chars().take(12).collect::<String>());
+    let detail = match status["sources"].as_str() {
+        Some(running) => format!(
+            "The receiver running in the destination's Orca ({}) differs from this build ({}).",
+            short(running),
+            short(&expected)
+        ),
+        None => "The receiver running in the destination's Orca could not identify its own files."
+            .to_owned(),
+    };
+    check(
+        "receiver_plugin",
+        "fail",
+        "plugin_stale",
+        &detail,
+        &reload_step(c),
+    )
+}
+
+fn quota_check(c: &Value, status: &Value) -> Value {
+    let Some((free, required)) = quota_figures(status) else {
+        return check(
+            "receiver_quota",
+            "fail",
+            "quota_unknown",
+            "The running receiver did not report its free quota.",
+            &reload_step(c),
+        );
+    };
+    let planned = status["size"].as_u64().map_or(String::new(), |size| {
+        format!(
+            " (one running job's reservation plus a {} upload)",
+            mib(size)
+        )
+    });
+    let detail = format!(
+        "Receiver quota has {} free; readiness needs {}{planned}.",
+        mib(free),
+        mib(required)
+    );
+    if free >= required {
+        check("receiver_quota", "pass", "ok", &detail, "")
+    } else {
+        check(
+            "receiver_quota",
+            "fail",
+            "quota_low",
+            &detail,
+            FREE_QUOTA_STEP,
+        )
+    }
+}
+
+/// Called while the source terminal is still open: the upload reserves receiver
+/// quota only after the close, when a rejection would strand the handoff.
+/// `bytes` is the size of the snapshot to upload, when it is already known.
+pub fn require_capacity(c: &Value, bytes: Option<u64>) -> Result<()> {
+    let status = receiver_status(c, bytes).with_context(|| {
+        format!(
+            "Could not confirm the paired receiver's free quota; the source terminal was left open. If the destination is reachable, its running receiver predates this build. {}",
+            reload_step(c)
+        )
+    })?;
+    let Some((free, required)) = quota_figures(&status) else {
+        bail!(
+            "The paired receiver did not report its free quota; the source terminal was left open. {}",
+            reload_step(c)
+        );
+    };
+    ensure!(
+        free >= required,
+        "The paired receiver has {} of quota free but this handoff needs {}; the source terminal was left open and nothing was transferred. {FREE_QUOTA_STEP}",
+        mib(free),
+        mib(required)
+    );
+    Ok(())
+}
+
 pub fn report(c: &Value) -> Result<Value> {
     validate(c)?;
     let mut checks = doctor::local_checks();
-    let destination: Value = serde_json::from_slice(&remote(c, &["_paired-doctor"], None)?)?;
-    let same_revision = destination["revision"] == setup::revision();
-    checks.push(json!({"check":"paired_helper_revision", "status":if same_revision {"pass"} else {"fail"},
-        "detail":if same_revision {"Destination helper matches this build."} else {"Destination helper differs from this build."},
-        "next_step":if same_revision {""} else {"Build and install the same revision on both hosts, then retry."}}));
-    checks.extend(list(&destination, "checks")?.iter().cloned());
+    // An old receiver has no status operation. Whether this failure is that or a
+    // lost connection is decided by the helper request below, which every
+    // receiver version answers.
+    let status = receiver_status(c, None);
+    let mut receiver = match &status {
+        Ok(status) => vec![plugin_check(c, status), quota_check(c, status)],
+        Err(error) => vec![
+            check(
+                "receiver_plugin",
+                "fail",
+                "plugin_stale",
+                &format!(
+                    "The receiver running in the destination's Orca predates this build: it did not answer a status request ({}).",
+                    clean(&format!("{error:#}"))
+                ),
+                &reload_step(c),
+            ),
+            check(
+                "receiver_quota",
+                "skipped",
+                "receiver_required",
+                "Needs a receiver that reports its quota.",
+                "Resolve the receiver_plugin check and retry.",
+            ),
+        ],
+    };
+    let healthy = receiver.iter().all(|c| c["status"] == "pass");
+    match remote(c, &["_paired-doctor"], None) {
+        Ok(reply) => {
+            let destination: Value = serde_json::from_slice(&reply)?;
+            let same_revision = destination["revision"] == setup::revision();
+            checks.push(json!({"check":"paired_helper_revision", "status":if same_revision {"pass"} else {"fail"},
+                "detail":if same_revision {"Destination helper matches this build."} else {"Destination helper differs from this build."},
+                "next_step":if same_revision {""} else {"Build and install the same revision on both hosts, then retry."}}));
+            checks.append(&mut receiver);
+            checks.extend(list(&destination, "checks")?.iter().cloned());
+        }
+        // The receiver answered and already explains why a job cannot run, for
+        // example an exhausted quota. Report that instead of only this error.
+        Err(error) if status.is_ok() && !healthy => {
+            checks.append(&mut receiver);
+            checks.push(check(
+                "paired_helper_revision",
+                "skipped",
+                "receiver_required",
+                &format!(
+                    "The destination helper could not be run: {}",
+                    clean(&format!("{error:#}"))
+                ),
+                "Resolve the receiver checks and retry.",
+            ));
+        }
+        Err(error) => return Err(error),
+    }
     Ok(
         json!({"transport":"orca", "orca_environment":c["orca_environment"],
         "ready":checks.iter().all(|c|c["status"]=="pass"), "checks":checks}),

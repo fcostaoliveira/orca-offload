@@ -4,7 +4,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
-import { createReceiver, cleanEnvironment, validateCall, write } from './bridge.mjs'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { createReceiver, cleanEnvironment, validateCall, write, sourceDigest, READY_UPLOAD, MAX_UPLOAD } from './bridge.mjs'
 import { runJob, trustedHelper } from './runner.mjs'
 
 const id = n => n.toString(16).padStart(32, '0')
@@ -240,3 +242,74 @@ test('runner revalidates upload identifiers and refuses symlink blobs', t => {
   assert.equal(runJob(f.job(2), { home: f.home, invoke: () => assert.fail('must not invoke') }).ok, false)
 })
 
+
+test('status reports what an upload and its job will reserve, without reserving it', t => {
+  const f = fixture(t, { quota: 1000000, maxResult: 1024 })
+  const status = extra => createReceiver(f.settings)({ protocol: 1, op: 'status', ...extra })
+  const idle = status({ size: 1000 })
+  // begin asks for size + 16384; run for 6 * maxResult + two overheads + its request.
+  assert.equal(idle.required, 1000 + 16384 + 6 * 1024 + 2 * 65536 + 65536)
+  assert.equal(idle.free, idle.quota - idle.used)
+  assert.deepEqual([idle.quota, idle.size, idle.fits], [1000000, 1000, true])
+  assert.deepEqual(status({ size: 1000 }), idle) // read-only: asking changes nothing
+  assert.equal(status().size, READY_UPLOAD)
+  assert.equal(status().fits, false)
+  // Strict like every other operation: no unknown fields, no out-of-range size.
+  for (const bad of [{ size: -1 }, { size: 1.5 }, { size: '1' }, { size: null }, { size: MAX_UPLOAD + 1 },
+    { id: id(1) }, { args: ['--revision'] }, { quota: 1 }]) assert.throws(() => status(bad), /Invalid status/)
+  assert.throws(() => createReceiver(f.settings)({ protocol: 2, op: 'status' }), /Unsupported pairing protocol/)
+})
+
+test('status refuses a handoff that the readiness job alone would not notice', t => {
+  // Room for one job reservation, as doctor's own helper run needs, but not
+  // for that plus the upload: the transfer would fail after the source closed.
+  const f = fixture(t, { quota: 350000, maxResult: 1024 })
+  const size = 200000, blob = Buffer.alloc(size)
+  const status = createReceiver(f.settings)({ protocol: 1, op: 'status', size })
+  assert.equal(status.fits, false)
+  assert.ok(status.free < status.required)
+  f.request('run', 1, { args: ['_paired-doctor'] }) // accepted: this is all the old check proved
+  f.done(1); f.request('release', 1)
+  f.request('begin', 2, { size, sha256: hash(blob) })
+  fs.writeFileSync(path.join(f.root, 'uploads', id(2), 'part'), blob)
+  f.request('seal', 2)
+  assert.throws(() => f.request('run', 3, { args: ['_probe'], upload: id(2) }), /quota/)
+})
+
+test('status never reports negative free space when retained state exceeds the quota', t => {
+  const f = fixture(t, { quota: 1000000 })
+  f.upload(1, 'x'.repeat(30000))
+  const status = createReceiver({ ...f.settings, quota: 1000 })({ protocol: 1, op: 'status', size: 0 })
+  assert.ok(status.used > status.quota)
+  assert.deepEqual([status.free, status.fits], [0, false])
+})
+
+test('status identifies the receiver sources loaded at module start, not the files now on disk', t => {
+  const here = path.dirname(fileURLToPath(import.meta.url))
+  const expected = createHash('sha256')
+  for (const name of ['bridge.mjs', 'runner.mjs', 'worker.ts']) {
+    const data = fs.readFileSync(path.join(here, name)), size = Buffer.alloc(8)
+    size.writeBigUInt64LE(BigInt(data.length))
+    expected.update(size).update(data)
+  }
+  const digest = expected.digest('hex')
+  assert.equal(sourceDigest(), digest)
+  const f = fixture(t)
+  assert.equal(createReceiver(f.settings)({ protocol: 1, op: 'status' }).sources, digest)
+  // A plugin directory updated after Orca loaded it: the running code keeps
+  // reporting what it loaded until the plugin is loaded again.
+  const copy = path.join(f.home, 'receiver')
+  fs.mkdirSync(copy)
+  for (const name of ['bridge.mjs', 'runner.mjs', 'worker.ts']) fs.copyFileSync(path.join(here, name), path.join(copy, name))
+  const script = `
+    const { createReceiver, sourceDigest } = await import(${JSON.stringify(path.join(copy, 'bridge.mjs'))})
+    const fs = await import('node:fs')
+    fs.appendFileSync(${JSON.stringify(path.join(copy, 'runner.mjs'))}, '// updated on disk\\n')
+    const status = createReceiver({ home: ${JSON.stringify(f.home)} })({ protocol: 1, op: 'status' })
+    console.log(JSON.stringify({ running: status.sources, disk: sourceDigest() }))`
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 10000 })
+  assert.equal(child.status, 0, child.stderr)
+  const { running, disk } = JSON.parse(child.stdout)
+  assert.equal(running, digest)
+  assert.notEqual(disk, digest)
+})

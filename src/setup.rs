@@ -43,6 +43,21 @@ pub fn revision() -> String {
     format!("dev-{:x}", digest.finalize())
 }
 
+// Must match sourceDigest() in receiver/bridge.mjs, which the running plugin
+// computes over the files it loaded.
+pub fn receiver_digest() -> String {
+    let mut digest = Sha256::new();
+    for source in [
+        include_str!("../receiver/bridge.mjs"),
+        include_str!("../receiver/runner.mjs"),
+        include_str!("../receiver/worker.ts"),
+    ] {
+        digest.update((source.len() as u64).to_le_bytes());
+        digest.update(source.as_bytes());
+    }
+    format!("{:x}", digest.finalize())
+}
+
 pub fn install(args: &[String]) -> Result<()> {
     let mut command = executables::command("python3");
     command
@@ -87,8 +102,11 @@ fn verify_helper(host: &str, binary: &str) -> Result<()> {
 
 fn checked_home(host: &str) -> Result<String> {
     let report = doctor::report(host)?;
-    if report["ready"] != true {
-        for check in list(&report, "checks")? {
+    // verify_helper follows and installs or explains the destination helper.
+    let pending =
+        |check: &&Value| check["check"] != doctor::HELPER_CHECK && check["status"] != "pass";
+    if list(&report, "checks")?.iter().any(|check| pending(&check)) {
+        for check in list(&report, "checks")?.iter().filter(pending) {
             if let Some(next) = check["next_step"].as_str().filter(|s| !s.is_empty()) {
                 println!(
                     "{}: {}. {}",
