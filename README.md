@@ -12,7 +12,7 @@ Run this in an Orca terminal on **each computer**:
 curl -fsSL https://github.com/fcostaoliveira/orca-offload/releases/latest/download/install.sh | sh
 ```
 
-The installer downloads the published binary for your operating system/CPU, checks SHA-256 and the build revision, installs the pairing receiver, asks you to approve enabling it, and adds the Mobile Quick Commands. No Rust, Git checkout, Python, or GitHub login is required. Existing sessions stay open; installation never starts a transfer. Use `sh -s -- --no-setup` instead of `sh` to install files without configuring Orca. Release assets include Linux/macOS builds for both Intel/AMD and ARM64, checksums and the exact source revision. Each published installer pins its own release version.
+The installer downloads the published binary for your operating system/CPU, checks SHA-256 and the build revision, installs the pairing receiver, asks you to approve enabling it, and adds the Mobile Quick Commands. No Rust, Git checkout, Python, or GitHub login is required. Existing sessions stay open; installation never starts a transfer. Use `sh -s -- --no-setup` instead of `sh` to install files without configuring Orca. Linux helpers are statically linked, so they do not depend on the distribution's C library. Release assets include Linux/macOS builds for both Intel/AMD and ARM64, checksums and the exact source revision. Each published installer pins its own release version.
 
 Pair the source with the destination once in **Settings → Remote Orca Servers**, then select it for Offload as described below. Phone pairing alone does not grant access between computers.
 
@@ -160,11 +160,18 @@ fixtures. Run `orca plugin test receiver --json` with the installed Orca CLI to 
 
 The Publication audit runs on every PR. Rust push/tag builds call that same workflow
 at their own commit, and release publication requires both that audit and all four
-installed-artifact jobs to succeed. Its required checks cover action pins, receiver
+installed-artifact jobs to succeed. A release is published only when the tagged
+commit is on `main`, the packaged helper reports that tag and commit (the tag, not
+`Cargo.toml`, is the version), and the packaged assets pass the same secret scan;
+rerunning the job completes an interrupted draft and never replaces public assets.
+Its required checks cover action pins, receiver
 contracts, source history secrets and locked Rust dependencies. Pushes (including
 release tags) and manual runs also require a fully paginated audit of collaboration
 records and available prior completed runs, every attempt, and their retained
-artifacts. A cutoff excludes runs completed after the snapshot began; current and
+artifacts. Logs that GitHub has deleted after the 90-day retention period (set
+`AUDIT_LOG_RETENTION_DAYS` if the repository uses less) were scanned by the pushes
+that followed them; they are counted as `expired_logs`, while logs missing inside
+the window still fail the audit. A cutoff excludes runs completed after the snapshot began; current and
 running workflows are excluded without waiting. PRs run the code/dependency checks
 without the historical output audit. Download, expanded-byte, pagination and job
 time budgets fail visibly when exceeded; they never produce a successful sample.

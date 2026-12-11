@@ -41,10 +41,28 @@ jobs:
         with:
           name: formatted-source
           path: main.rs
-      - run: cargo build --locked --release
+      # Cargo.toml's version stays 0.1.0 and is not the release version: the
+      # helper reports the tag and commit compiled in here, and the installed and
+      # release jobs compare `--version` with the tag being published.
+      - name: Build the helper
         env:
           ORCA_OFFLOAD_BUILD_REVISION: ${{ github.sha }}
           ORCA_OFFLOAD_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            # A glibc build needs the runner's glibc (2.39) or newer on every
+            # user's machine. The musl target links statically instead.
+            target="$(uname -m)-unknown-linux-musl"
+            rustup target add "$target"
+            cargo build --locked --release --target "$target"
+            mkdir -p target/release
+            cp "target/$target/release/orca-offload" target/release/orca-offload
+          else
+            cargo build --locked --release
+          fi
+      - name: Require a static Linux helper
+        if: runner.os == 'Linux'
+        run: python3 scripts/check_static.py target/release/orca-offload
       - run: cargo test --locked
       - name: Test receiver and native command contract
         env:
@@ -120,6 +138,9 @@ jobs:
           install_dir="$RUNNER_TEMP/installed home/.local/bin"
           mkdir -p "$install_dir"
           install -m 755 "$RUNNER_TEMP/orca-package/verified-helper" "$install_dir/orca-offload"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            python3 scripts/check_static.py "$install_dir/orca-offload"
+          fi
           test "$("$install_dir/orca-offload" --revision)" = "$GITHUB_SHA"
           expected_version="orca-offload $GITHUB_SHA"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
@@ -136,24 +157,37 @@ jobs:
     needs: [installed, audit]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          # Full history: the ancestry check below needs origin/main.
+          fetch-depth: 0
           persist-credentials: false
+      # A v* tag on an unmerged or abandoned commit must not reach every
+      # `releases/latest/download/install.sh | sh` user.
+      - name: Require the tagged commit to be on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: orca-offload-*
           path: artifacts
       - name: Verify and package release assets
         run: python3 scripts/package_release.py artifacts release "$GITHUB_SHA" "$GITHUB_REF_NAME"
+      - name: Require the packaged helper to report this tag and commit
+        run: |
+          mkdir "$RUNNER_TEMP/packaged"
+          tar -xzf release/orca-offload-Linux-X64.tar.gz -C "$RUNNER_TEMP/packaged" orca-offload
+          test "$("$RUNNER_TEMP/packaged/orca-offload" --version)" = "orca-offload $GITHUB_REF_NAME ($GITHUB_SHA)"
+      # The retained-output audit skips the current run, so without this the
+      # published assets would first be scanned by the next push.
+      - name: Install pinned secret scanner
+        run: go install github.com/zricethezav/gitleaks/v8@v8.24.3
+      - name: Scan the exact assets being published
+        run: python3 scripts/audit_retained.py --directory release
       - name: Publish only after all four installed-artifact jobs pass
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" release/* --draft --verify-tag \
-            --title "Orca Offload $GITHUB_REF_NAME" \
-            --notes "Prebuilt Linux and macOS helpers for Intel/AMD and ARM64, with the Orca pairing receiver. Install with the release install.sh; SHA256SUMS and REVISION are included. Pairing currently requires an approved development receiver. See PAIRING.md for setup and live-rehearsal limitations."
-          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
+        run: sh scripts/publish_release.sh "$GITHUB_REF_NAME" release
