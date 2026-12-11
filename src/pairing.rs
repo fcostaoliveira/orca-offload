@@ -110,7 +110,7 @@ pub fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> 
         .with_context(|| format!("Paired job {job} may have started; inspect ~/.orca-offload/paired/jobs/{job} on the destination before retrying"))?;
     ensure!(
         response["job"] == job,
-        "paired job acknowledgement mismatch"
+        "Paired job {job} acknowledgement mismatch; it may have started"
     );
     let timeout = if args.first() == Some(&"_receive") {
         1830

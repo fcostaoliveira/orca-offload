@@ -150,13 +150,65 @@ class WedgeTests(unittest.TestCase):
         self.assertFalse((batch / "abandoned.json").exists())
         record = self.server_home / ".orca-offload/incoming" / transfer.name / "state.json"
         self.assertEqual(json.loads(record.read_text())["phase"], "launching")
-        forced = self.cli("abandon", batch.name, "--force").stdout.decode()
+        result = self.cli("abandon", batch.name, "--force")
+        forced = result.stdout.decode()
+        for stream in (forced, result.stderr.decode()):
+            self.assertIn("WARNING:", stream)
+            self.assertIn("MAY STILL LAUNCH IT (destination phase: launching)", stream)
+            self.assertIn("Do not resume the source agent until the destination has been checked", stream)
+        self.assertLess(forced.index("WARNING:"), forced.index("Abandoned batch"))
         self.assertIn("close-confirmed.json: {", forced)
         self.assertIn("review-binding.json: {", forced)
         self.assertIn("codex resume --last", forced)
         self.assertTrue(json.loads((batch / "abandoned.json").read_text())["forced"])
         self.assertEqual(json.loads(record.read_text())["phase"], "launching")
         self.new_batch_is_admitted()
+
+    def upload_failed_before_launch(self):
+        batch, transfer = self.prepared()
+        self.git(self.repo, "remote", "set-url", "origin", str(self.root / "another origin"))
+        self.cli("review", batch.name, payload=b"yes\n")
+        self.assertIn("origin mismatch", self.failed(batch)["error"])
+        return batch, transfer
+
+    def test_forced_abandon_still_marks_the_destination_so_a_late_receive_cannot_launch(self):
+        batch, transfer = self.upload_failed_before_launch()
+        result = self.cli("abandon", batch.name, "--force")
+        self.assertNotIn(b"WARNING", result.stdout + result.stderr)
+        self.assertIn(b"marked so it cannot", result.stdout)
+        record = self.server_home / ".orca-offload/incoming" / transfer.name / "state.json"
+        self.assertEqual(json.loads(record.read_text())["phase"], "abandoned")
+        self.assertIn(b"codex resume --last", result.stdout)
+
+    def test_forced_abandon_warns_loudly_when_the_destination_is_unreachable(self):
+        batch, transfer = self.upload_failed_before_launch()
+        self.server.write_text("#!/bin/sh\necho harmless fixture outage >&2\nexit 1\n")
+        result = self.cli("abandon", batch.name, "--force")
+        self.assertIn(b"WARNING:", result.stderr)
+        self.assertIn(b"could not be reached", result.stdout)
+        self.assertIn(b"Do not resume the source agent until the destination has been checked", result.stdout)
+        self.assertIn(b"Check the destination before resuming", result.stdout)
+        self.assertTrue(json.loads((batch / "abandoned.json").read_text())["forced"])
+
+    def test_abandon_prints_no_resume_command_while_the_agent_is_still_open(self):
+        batch, transfer = self.prepared()
+        self.settings(ptyKilled=False)
+        self.cli("review", batch.name, payload=b"yes\n")
+        self.assertIn("PTY stop is unconfirmed", self.failed(batch)["error"])
+        self.assertTrue((transfer / "close-requested.json").exists())
+        output = self.cli("abandon", batch.name).stdout.decode()
+        self.assertIn("still open", output)
+        self.assertIn("test-terminal", output)
+        self.assertNotIn("resume --last", output)
+
+    def test_closed_source_pane_before_any_close_request_names_abandon(self):
+        batch, transfer = self.prepared()
+        self.settings(idleWorktrees=[str(self.source)])
+        self.cli("review", batch.name, payload=b"yes\n")
+        row = self.failed(batch)
+        self.assertIn("expected one local Claude or Codex terminal", row["error"])
+        self.assertIn(f"abandon {batch.name}", row["error"])
+        self.assertIn("left open; nothing to resume", self.cli("abandon", batch.name).stdout.decode())
 
     def test_destination_reports_launch_possibility_by_phase(self):
         incoming = self.server_home / ".orca-offload/incoming"

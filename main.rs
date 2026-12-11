@@ -1439,7 +1439,9 @@ fn checkpoint(
             return Ok(true);
         }
     }
-    let identity = source_agent(item, &inventory)?;
+    let identity = source_agent(item, &inventory).map_err(|error| {
+        anyhow::anyhow!("{error:#}. If its terminal was closed, run `orca-offload abandon {batch}` and prepare a new handoff")
+    })?;
     if intent.exists() {
         ensure!(
             load(&intent)? == identity,

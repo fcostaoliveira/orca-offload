@@ -25,6 +25,10 @@ fn source_closed(dir: &Path) -> Result<bool> {
 
 /// How to get the source agent back. The recorded session identity names the
 /// agent; both CLIs resume the latest conversation of the directory they start in.
+///
+/// The receipts only say a close was requested. Resuming while an agent is
+/// still running there would start a second copy, so the live terminal
+/// inventory decides whether a command is printed at all.
 pub fn resume_hint(item: &Value, dir: &Path) -> Result<String> {
     let source = string(item, "source")?;
     if !source_closed(dir)? {
@@ -33,12 +37,28 @@ pub fn resume_hint(item: &Value, dir: &Path) -> Result<String> {
         ));
     }
     let agent = workspace_agent(item)?;
-    let command = if agent == "claude" {
-        "claude --continue"
-    } else {
-        "codex resume --last"
-    };
-    Ok(format!("Source {agent} session in {source} was closed, or its close was requested. The worktree is intact. To resume it, open a terminal and run: cd '{}' && {command}", source.replace('\'', "'\"'\"'")))
+    let command = format!(
+        "cd '{}' && {}",
+        source.replace('\'', "'\"'\"'"),
+        if agent == "claude" {
+            "claude --continue"
+        } else {
+            "codex resume --last"
+        }
+    );
+    Ok(match source_terminals(item) {
+        Ok(rows) => {
+            let open = rows.iter().find(|row| {
+                !row["agentIdentity"].is_null()
+                    && row["ptyId"].as_str().is_some_and(|id| !id.is_empty())
+            });
+            match open {
+                Some(row) => format!("An agent session is still open in {source} (terminal {}), although its close was requested. Continue there; do not start another copy.", clean(row["handle"].as_str().unwrap_or("unknown"))),
+                None => format!("Source {agent} session in {source} is closed. The worktree is intact. To resume it, open a terminal and run: {command}"),
+            }
+        }
+        Err(error) => format!("The close of the source {agent} session in {source} was requested, but its terminals could not be listed ({}). Look at the worktree in Orca first. Only if no agent is open there, resume it with: {command}", clean(&format!("{error:#}"))),
+    })
 }
 
 /// A paired upload is sealed and its `_receive` job requested as separate
@@ -175,9 +195,20 @@ mod tests {
         let ssh = json!({"ssh_host":"fixture"});
         let before = anyhow::anyhow!("paired receiver did not accept upload");
         let after = anyhow::anyhow!("lost").context("Paired job 1 may have started; inspect it");
+        let mismatch =
+            anyhow::anyhow!("Paired job 1 acknowledgement mismatch; it may have started");
         assert!(receive_never_ran(&paired, &before));
         assert!(!receive_never_ran(&paired, &after));
-        assert!(!receive_never_ran(&ssh, &before));
+        assert!(!receive_never_ran(&paired, &mismatch));
+        // The one failure after the job request that has no other context.
+        let after_request = include_str!("pairing.rs")
+            .split_once(r#"{"op":"run""#)
+            .unwrap()
+            .1
+            .split_once("\npub fn ")
+            .unwrap()
+            .0;
+        assert!(after_request.contains("Paired job {job} acknowledgement mismatch"));
     }
 
     #[test]
@@ -279,6 +310,28 @@ pub fn run(state: &Path, args: &[String]) -> Result<()> {
             }
         }
     }
+    // A forced release still tries to stop a queued or running receive from
+    // launching afterwards. Where that cannot be done, say so before releasing.
+    let mut unguarded = std::collections::HashSet::new();
+    if force {
+        for (item, transfer, item_dir, record) in &unfinished {
+            if !transfer_started(record, item_dir)? {
+                continue;
+            }
+            let problem = match ask_destination(&config, transfer, "commit") {
+                Ok(reply) if reply["launch_possible"] == false => continue,
+                Ok(reply) => format!("destination phase: {}", clean(string(&reply, "phase")?)),
+                Err(error) => format!(
+                    "the destination could not be reached: {}",
+                    clean(&format!("{error:#}"))
+                ),
+            };
+            unguarded.insert(*transfer);
+            let warning = format!("WARNING: {}: THE DESTINATION MAY HAVE LAUNCHED THIS AGENT, OR MAY STILL LAUNCH IT ({problem}). Do not resume the source agent until the destination has been checked. {}", string(item, "source")?, checks(&config, transfer)?);
+            println!("{warning}");
+            eprintln!("{warning}");
+        }
+    }
     save(
         &dir.join("abandoned.json"),
         &json!({"batch_id": batch_id, "forced": force}),
@@ -287,13 +340,19 @@ pub fn run(state: &Path, args: &[String]) -> Result<()> {
     for (item, transfer, item_dir, record) in &unfinished {
         let source = string(item, "source")?;
         if force {
-            println!("{source} (transfer {transfer}): released without checking the destination.");
-            print_receipts(item_dir)?;
-            if transfer_started(record, item_dir)? {
-                println!("  {}", checks(&config, transfer)?);
+            if unguarded.contains(transfer) {
+                println!("{source} (transfer {transfer}): released although the destination may launch it; see the warning above.");
+            } else if transfer_started(record, item_dir)? {
+                println!("{source} (transfer {transfer}): released; the destination did not launch it and is marked so it cannot.");
+            } else {
+                println!("{source} (transfer {transfer}): released; no upload was attempted.");
             }
+            print_receipts(item_dir)?;
         } else {
             println!("{source}: the destination did not launch an agent for this workspace.");
+        }
+        if unguarded.contains(transfer) {
+            println!("  Check the destination before resuming anything on the source.");
         }
         println!("  {}", resume_hint(item, item_dir)?);
         remove_attempt(item, item_dir);
