@@ -15,6 +15,7 @@ from test_installer import package as native_package, REVISION
 INSTALLER = package_release.ROOT / "install.sh"
 
 
+
 class ReleaseInstall(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="offload release ")
@@ -123,10 +124,58 @@ class ReleaseInstall(unittest.TestCase):
         env = dict(self.env, ORCA_CLI_COMMAND=str(orca))
         result = subprocess.run(["sh", str(self.assets / "install.sh")], env=env,
                                 capture_output=True, text=True, timeout=15, start_new_session=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("receiver is not enabled", result.stdout)
+        # Not success: automation must be able to tell that setup is unfinished.
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("receiver is NOT enabled", result.stderr)
         self.assertNotIn("--approve", (self.home / "orca-calls").read_text())
         self.assert_installed()
+
+    def test_truncated_download_executes_nothing(self):
+        text = (self.assets / "install.sh").read_text()
+        self.assertEqual(text.splitlines()[-1], "eval 'main \"$@\"'")
+        marker = self.root / "command-ran"
+        stubs = self.root / "recording"
+        stubs.mkdir()
+        for name in ("curl", "uname", "id", "mktemp", "mkdir", "tar", "rm"):
+            stub = stubs / name
+            stub.write_text(f"#!/bin/sh\necho {name} >> '{marker}'\nexit 1\n")
+            stub.chmod(0o755)
+        env = dict(self.env, PATH=str(stubs) + os.pathsep + self.env["PATH"])
+        lines = text.splitlines(keepends=True)
+        # Every whole-line prefix, and cuts inside the final call itself.
+        prefixes = ["".join(lines[:count]) for count in range(1, len(lines))]
+        # (Without its final newline the script is still complete.)
+        prefixes += [text[:len(text) - cut] for cut in range(2, len(lines[-1]) + 1)]
+        for prefix in prefixes:
+            subprocess.run(["sh"], input=prefix, env=env, capture_output=True, text=True, timeout=15)
+            self.assertFalse(marker.exists(), prefix[-200:])
+            self.assertEqual(list(self.home.iterdir()), [], prefix[-200:])
+        complete = subprocess.run(["sh", "-s", "--", "--no-setup"], input=text, env=self.env,
+                                  capture_output=True, text=True, timeout=15)
+        self.assertEqual(complete.returncode, 0, complete.stderr)
+        self.assert_installed()
+
+    def test_refuses_a_home_owned_by_another_account(self):
+        for uid, message in (("0", "without sudo"), ("4294967294", "belongs to another account")):
+            with self.subTest(uid=uid):
+                (self.bin / "id").write_text(f'#!/bin/sh\n[ "$1" = -u ] && echo {uid}\n')
+                (self.bin / "id").chmod(0o755)
+                result = self.run_install(success=False)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_helper_that_cannot_run_is_not_reported_as_a_revision_mismatch(self):
+        artifacts = self.root / "unrunnable artifacts"
+        for target in package_release.TARGETS:
+            folder = artifacts / f"orca-offload-{target}"
+            folder.mkdir(parents=True)
+            native_package(folder, target, payload=b"#!/bin/sh\necho 'fixture loader: version GLIBC_2.39 not found' >&2\nexit 1\n")
+        package_release.package(artifacts, self.assets, REVISION, "v0.2.0")
+        result = self.run_install(success=False)
+        self.assertIn("cannot run on this system (Linux-X64, exit status 1)", result.stderr)
+        self.assertIn("GLIBC_2.39 not found", result.stderr)
+        self.assertNotIn("revision mismatch", result.stderr)
+        self.assertFalse((self.home / ".local").exists())
 
     def test_extra_and_duplicate_regular_members_are_rejected(self):
         archive = self.assets / "orca-offload-Linux-X64.tar.gz"

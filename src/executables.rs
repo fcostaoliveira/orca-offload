@@ -15,6 +15,25 @@ use std::{
 
 static PROFILE: OnceLock<(PathBuf, Value)> = OnceLock::new();
 const TOOLS: &[&str] = &["orca", "git", "ssh", "codex", "claude", "python3"];
+// Every transfer needs these. An agent that is not installed, or python3 on a
+// host that never installs helpers, keeps a placeholder pin and is reported by
+// the doctor commands instead of blocking every Quick Command.
+const REQUIRED: &[&str] = &["orca", "git", "ssh"];
+// Variables that make Git read another repository, index or object store, or
+// inject configuration, whatever directory `-C` names. The helper always
+// selects the repository itself, so its own Git calls never inherit them.
+const GIT_REPOSITORY_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+];
+const GIT_CONFIG_PAIRS: &[&str] = &["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"];
 
 pub(crate) fn profile_path() -> Result<PathBuf> {
     let home = PathBuf::from(env::var_os("HOME").context("missing HOME")?);
@@ -149,10 +168,49 @@ fn read_profile(p: &Path) -> Result<Value> {
     Ok(value)
 }
 
+fn pinned(value: &Value, name: &str) -> bool {
+    value["tools"][name]
+        .as_str()
+        .is_some_and(|p| executable(Path::new(p)))
+}
+
+fn require_pins(value: &Value) -> Result<()> {
+    for name in REQUIRED {
+        ensure!(
+            pinned(value, name),
+            "The {name} executable pinned for Quick Commands is missing or not executable: {}. \
+             Install it, or if it moved run `orca-offload mobile-actions --refresh-executables` from a trusted terminal",
+            value["tools"][name].as_str().unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+/// Replace only the pins that no longer name an executable; working pins are
+/// an earlier trust decision and survive upgrades.
+fn repair(mut value: Value, fresh: &Value) -> Option<Value> {
+    let stale: Vec<&str> = TOOLS
+        .iter()
+        .copied()
+        .filter(|name| !pinned(&value, name) && fresh["tools"][name] != value["tools"][name])
+        .collect();
+    for name in &stale {
+        value["tools"][name] = fresh["tools"][name].clone();
+    }
+    (!stale.is_empty()).then_some(value)
+}
+
 pub(crate) fn prepare(refresh: bool) -> Result<PathBuf> {
     let p = profile_path()?;
     if !refresh && p.try_exists()? {
-        read_profile(&p)?;
+        let value = read_profile(&p)?;
+        if TOOLS.iter().any(|name| !pinned(&value, name)) {
+            // A failed capture (for example an invalid Orca override) must not
+            // turn a usable profile into an installation error.
+            if let Some(repaired) = capture().ok().and_then(|fresh| repair(value, &fresh)) {
+                save(&p, &repaired)?;
+            }
+        }
         return Ok(p);
     }
     let value = capture()?;
@@ -171,6 +229,10 @@ pub(crate) fn enter(args: &mut Vec<String>) -> Result<()> {
     );
     let p = PathBuf::from(&args[1]);
     let value = read_profile(&p)?;
+    // Doctor commands report each missing tool as a structured check.
+    if !args[2].contains("doctor") {
+        require_pins(&value)?;
+    }
     // Supported Orca launchers and agent scripts themselves invoke interpreters
     // and utilities; their PATH and launcher override must be pinned as well.
     for name in [
@@ -192,6 +254,17 @@ pub(crate) fn enter(args: &mut Vec<String>) -> Result<()> {
         "ORCA_CLI_HANDOFF",
     ] {
         env::remove_var(name);
+    }
+    // Git takes programs (fsmonitor, hooks, pagers, credential and SSH helpers)
+    // and whole repositories from its environment and from configuration files
+    // named there. A pinned command keeps none of it: Git falls back to the
+    // pinned HOME's configuration and the repository the helper names.
+    let inherited: Vec<OsString> = env::vars_os().map(|(name, _)| name).collect();
+    for name in inherited {
+        let bytes = name.as_encoded_bytes();
+        if bytes.starts_with(b"GIT_") || bytes == b"XDG_CONFIG_HOME" || bytes == b"SSH_ASKPASS" {
+            env::remove_var(name);
+        }
     }
     env::set_var("HOME", string(&value, "home")?);
     env::set_var("PATH", string(&value, "path")?);
@@ -219,7 +292,22 @@ pub(crate) fn program(name: &str) -> OsString {
 }
 
 pub(crate) fn command(name: &str) -> Command {
-    Command::new(program(name))
+    let mut command = Command::new(program(name));
+    if name == "git" {
+        for name in GIT_REPOSITORY_ENV {
+            command.env_remove(name);
+        }
+        for (name, _) in env::vars_os() {
+            let bytes = name.as_encoded_bytes();
+            if GIT_CONFIG_PAIRS
+                .iter()
+                .any(|prefix| bytes.starts_with(prefix.as_bytes()))
+            {
+                command.env_remove(name);
+            }
+        }
+    }
+    command
 }
 
 pub(crate) fn worker_prefix(cmd: &mut Command) {
@@ -250,5 +338,36 @@ mod tests {
             "/Applications/Orca.app/Contents/Resources/bin/orca"
         )));
         assert!(!orca_candidates(home, false).contains(&PathBuf::from("/usr/bin/orca")));
+    }
+
+    #[test]
+    fn git_commands_never_inherit_repository_selection() {
+        let removed: Vec<_> = command("git")
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_str().unwrap().to_owned())
+            .collect();
+        for name in GIT_REPOSITORY_ENV {
+            assert!(removed.iter().any(|n| n == name), "{name}");
+        }
+        assert_eq!(command("ssh").get_envs().count(), 0);
+    }
+
+    #[test]
+    fn repair_replaces_only_stale_pins() {
+        let sh = "/bin/sh";
+        let old = json!({"tools": {"orca": sh, "git": "/opt/old-git/bin/git", "ssh": sh,
+                                   "codex": "/missing/codex", "claude": sh, "python3": sh}});
+        let fresh = json!({"tools": {"orca": "/bin/cat", "git": "/bin/cat", "ssh": "/bin/cat",
+                                     "codex": "/missing/codex", "claude": "/bin/cat", "python3": "/bin/cat"}});
+        let repaired = repair(old.clone(), &fresh).unwrap();
+        assert_eq!(repaired["tools"]["git"], "/bin/cat");
+        assert_eq!(repaired["tools"]["orca"], sh);
+        assert_eq!(repaired["tools"]["codex"], "/missing/codex");
+        assert!(require_pins(&repaired).is_ok());
+        let error = require_pins(&old).unwrap_err().to_string();
+        assert!(error.contains("git") && error.contains("--refresh-executables"));
+        // Nothing to write when only an uninstalled agent keeps its placeholder.
+        assert!(repair(repaired, &fresh).is_none());
     }
 }
