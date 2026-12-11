@@ -11,6 +11,7 @@
 use super::*;
 use std::io::Write;
 use std::path::Component;
+use std::time::{Duration, Instant};
 
 /// The longest a destination clone may take, in seconds. The paired receiver
 /// (receiver/runner.mjs) and the source's wait (src/pairing.rs) allow for it.
@@ -161,13 +162,13 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
                     .ok()
                     .and_then(|top| Path::new(&top).canonicalize().ok())
                     == Some(target.clone())
-                && transfer_origin(&target).ok().as_deref() == Some(origin.as_str());
+                && transfer_origin(&target).is_ok_and(|found| same_origin(&found, origin));
             ensure!(
                 reusable,
                 "{shown} already exists on the destination and is not a clone of this origin. Clone the repository there yourself and add it in Orca, then retry"
             );
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => clone_into(origin, &target)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => clone_any(origin, &target)?,
         Err(error) => return Err(error.into()),
     }
     let path = target.to_str().context("non-UTF-8 clone location")?;
@@ -181,9 +182,45 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// The same repository over the other transport: HTTPS for an SSH origin and
+/// SSH for an HTTPS one. A host often allows only one of them for this account,
+/// for example an SSH key not authorized for an organization's single sign-on.
+fn counterpart(origin: &str) -> Option<String> {
+    let (host, path) = origin_key(origin)?;
+    Some(if origin.starts_with("https://") {
+        format!("git@{host}:{path}.git")
+    } else {
+        format!("https://{host}/{path}.git")
+    })
+}
+
+/// Clones `origin`, or its counterpart over the other transport if that fails.
+fn clone_any(origin: &str, target: &Path) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(CLONE_TIMEOUT_SECS - 30);
+    let first = match clone_into(origin, target, deadline) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    let Some(other) = counterpart(origin).filter(|other| valid_origin(other).is_ok()) else {
+        return Err(first.context(HINT));
+    };
+    match clone_into(&other, target, deadline) {
+        Ok(()) => Ok(()),
+        Err(second) => bail!(
+            "{}; over {other:?} as well: {}. {HINT}",
+            clean(&format!("{first:#}")),
+            clean(&format!("{second:#}"))
+        ),
+    }
+}
+
+const HINT: &str = "Check that the destination account can fetch this origin (for example its SSH key, its single sign-on authorization, or credentials for the host), then retry";
+
 /// Clones into a hidden sibling and renames it into place, so a failed or
 /// interrupted clone never leaves a partial repository at `target`.
-fn clone_into(origin: &str, target: &Path) -> Result<()> {
+fn clone_into(origin: &str, target: &Path, deadline: Instant) -> Result<()> {
+    let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
+    ensure!(remaining > 0, "no time left to clone {origin:?}");
     let parent = target.parent().context("invalid clone location")?;
     let staging = parent.join(format!(".orca-offload-clone-{}", id()));
     let mut cmd = executables::command("git");
@@ -207,7 +244,7 @@ fn clone_into(origin: &str, target: &Path) -> Result<()> {
     .env("SSH_ASKPASS_REQUIRE", "never")
     .env("GCM_INTERACTIVE", "never")
     .stdin(Stdio::null());
-    let result = rpc_output(&mut cmd, CLONE_TIMEOUT_SECS - 30);
+    let result = rpc_output(&mut cmd, remaining);
     let failure = match result {
         Ok(reply) if reply.status.success() => None,
         Ok(reply) => Some(format!(
@@ -222,7 +259,7 @@ fn clone_into(origin: &str, target: &Path) -> Result<()> {
     };
     if let Some(failure) = failure {
         let _ = fs::remove_dir_all(&staging);
-        bail!("{failure}. Check that the destination account can fetch this origin (for example its SSH key or credentials for the host), then retry");
+        bail!("{failure}");
     }
     if let Err(error) = fs::rename(&staging, target) {
         let _ = fs::remove_dir_all(&staging);
@@ -274,7 +311,8 @@ pub(crate) fn offer(config: &Value, source: &Path) -> Result<Value> {
     let repo: Value = serde_json::from_slice(&reply).context("invalid clone reply")?;
     valid_repo_id(string(&repo, "id")?)?;
     ensure!(
-        repo["origin"] == origin.as_str() && Path::new(string(&repo, "path")?).is_absolute(),
+        same_origin(string(&repo, "origin")?, &origin)
+            && Path::new(string(&repo, "path")?).is_absolute(),
         "the destination registered a clone with a different origin"
     );
     println!(
@@ -322,6 +360,42 @@ mod tests {
         ] {
             assert!(valid_origin(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn ssh_and_https_origins_of_one_repository_match() {
+        let ssh = "git@github.com:redis-performance/json-agent-workspace.git";
+        for same in [
+            ssh,
+            "https://github.com/redis-performance/json-agent-workspace.git",
+            "https://github.com/redis-performance/json-agent-workspace",
+            "https://GitHub.com/redis-performance/json-agent-workspace/",
+            "ssh://github.com/redis-performance/json-agent-workspace.git",
+            "ssh://github.com:22/redis-performance/json-agent-workspace",
+            "github.com:redis-performance/json-agent-workspace",
+        ] {
+            assert!(same_origin(ssh, same), "{same}");
+        }
+        for other in [
+            "git@gitlab.com:redis-performance/json-agent-workspace.git",
+            "https://github.com/redis-performance/other.git",
+            "https://github.com/someone-else/json-agent-workspace.git",
+            "http://github.com/redis-performance/json-agent-workspace.git",
+            "/home/fco/redislabs/json-agent-workspace",
+        ] {
+            assert!(!same_origin(ssh, other), "{other}");
+        }
+        assert!(same_origin("/local/path", "/local/path"));
+        assert!(!same_origin("/local/path", "/local/path/"));
+        assert_eq!(
+            counterpart(ssh).as_deref(),
+            Some("https://github.com/redis-performance/json-agent-workspace.git")
+        );
+        assert_eq!(
+            counterpart("https://github.com/o/r").as_deref(),
+            Some("git@github.com:o/r.git")
+        );
+        assert_eq!(counterpart("/local/path"), None);
     }
 
     #[test]

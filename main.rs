@@ -268,6 +268,44 @@ fn transfer_origin(root: &Path) -> Result<String> {
     Ok(origin)
 }
 
+/// The forge host and repository path an SSH or HTTPS origin names, so that
+/// `git@host:owner/repo.git`, `ssh://host/owner/repo` and
+/// `https://host/owner/repo.git` are recognized as one repository. Other
+/// origins, such as local paths, have no such form and compare exactly.
+fn origin_key(origin: &str) -> Option<(String, String)> {
+    let (host, path) = if let Some((scheme, address)) = origin.split_once("://") {
+        if !matches!(scheme, "ssh" | "https") {
+            return None;
+        }
+        let (authority, path) = address.split_once('/')?;
+        let host = authority.rsplit('@').next()?;
+        // An SSH port is a property of the connection, not of the repository.
+        let host = if scheme == "ssh" {
+            host.split(':').next()?
+        } else {
+            host
+        };
+        (host, path)
+    } else {
+        let (host, path) = origin.split_once(':')?;
+        if host.contains('/') || path.starts_with(':') {
+            return None;
+        }
+        (host.rsplit('@').next()?, path)
+    };
+    let path = path.trim_matches('/');
+    let path = path
+        .strip_suffix(".git")
+        .unwrap_or(path)
+        .trim_end_matches('/');
+    (!host.is_empty() && !path.is_empty()).then(|| (host.to_ascii_lowercase(), path.to_owned()))
+}
+
+/// Whether two origins name the same repository.
+fn same_origin(a: &str, b: &str) -> bool {
+    a == b || matches!((origin_key(a), origin_key(b)), (Some(x), Some(y)) if x == y)
+}
+
 fn valid_repo_id(id: &str) -> Result<()> {
     ensure!(
         id.len() <= 256
@@ -311,7 +349,10 @@ fn base(c: &Value, item: &Value) -> Result<(String, Value)> {
         ],
         None,
     )?)?;
-    ensure!(v["origin"] == origin, "origin mismatch");
+    ensure!(
+        same_origin(string(&v, "origin")?, &origin),
+        "origin mismatch"
+    );
     let capabilities = safety::reported(&v)?;
     if v["hasSourceHead"] == true {
         return Ok((head, capabilities));
@@ -1002,7 +1043,7 @@ fn receive(args: &[String]) -> Result<Value> {
     let agent = workspace_agent(&m)?;
     doctor::require_agent(agent)?;
     ensure!(
-        m["origin"] == transfer_origin(repo_path)?,
+        same_origin(string(&m, "origin")?, &transfer_origin(repo_path)?),
         "origin mismatch"
     );
     let name = format!("offload-{}", &transfer[..16]);

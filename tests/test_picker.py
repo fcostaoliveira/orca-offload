@@ -108,6 +108,15 @@ class PickerTests(unittest.TestCase):
         self.assertEqual(len((self.root / "repo-adds").read_text().splitlines()), 1)
         self.assertIn("Batch:", output)
 
+    def test_https_destination_clone_matches_ssh_source_origin(self):
+        self.git(self.source, "remote", "set-url", "origin", "git@example.invalid:owner/fixture.git")
+        self.git(self.repo, "remote", "set-url", "origin", "https://example.invalid/owner/fixture")
+        output = self.pick("1\n\n").stdout.decode()
+        item, = json.loads(self.output.read_text())["workspaces"]
+        self.assertEqual(item["remote_repo_id"], "fixture")
+        self.assertNotIn("no clone yet", output)
+        self.assertIn("Batch:", output)
+
     def test_declined_clone_changes_nothing(self):
         target = self.without_destination_clone()
         for answers in ["1\nn\n", "1\n\n", "1\n"]:

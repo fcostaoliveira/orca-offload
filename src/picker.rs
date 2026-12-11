@@ -137,7 +137,11 @@ fn candidate(source: &Path, repos: &[Value], terminals: &[Value]) -> Result<Cand
     let origin = transfer_origin(source)?;
     let matches: Vec<_> = repos
         .iter()
-        .filter(|r| r["origin"] == origin)
+        .filter(|r| {
+            r["origin"]
+                .as_str()
+                .is_some_and(|o| same_origin(o, &origin))
+        })
         .cloned()
         .collect();
     // No match is offered as a clone on the destination once selected.
