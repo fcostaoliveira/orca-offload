@@ -131,7 +131,21 @@ class PickerTests(unittest.TestCase):
                 self.assertIn(b"clone location" if location != "bin" and not location.startswith("Library")
                               else b"load or run automatically", r.stderr)
         self.assertEqual(list(outside.iterdir()), [])
-        self.assertEqual(sorted(p.name for p in self.server_home.iterdir()), ["link"])
+        self.assertEqual(sorted(p.name for p in self.server_home.iterdir()), [".orca-offload", "link"])
+
+    def test_concurrent_destination_clone_is_refused_untouched(self):
+        import fcntl
+        state = self.server_home / ".orca-offload"
+        state.mkdir(mode=0o700)
+        staging = self.server_home / ".repo.orca-offload-clone"
+        staging.mkdir()
+        (staging / "in progress").write_text("another run")
+        with open(state / "clone.lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            r = self.clone_directly(self.ORIGIN, "repo")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(b"another clone is still running", r.stderr)
+        self.assertEqual((staging / "in progress").read_text(), "another run")
 
     def test_failed_destination_clone_removes_the_directories_it_made(self):
         r = self.clone_directly(self.ORIGIN, "new parent/deeper/repo")
@@ -141,7 +155,7 @@ class PickerTests(unittest.TestCase):
         # Retried over SSH once, then explained.
         self.assertIn("git@example.invalid:fixture.git", errors)
         self.assertIn("known_hosts", errors)
-        self.assertEqual(list(self.server_home.iterdir()), [])
+        self.assertEqual([p.name for p in self.server_home.iterdir()], [".orca-offload"])
 
     def test_unregistered_destination_clone_is_added_after_confirmation(self):
         target = self.without_destination_clone()

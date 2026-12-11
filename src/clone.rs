@@ -144,6 +144,22 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let home = PathBuf::from(env::var_os("HOME").context("HOME is not set")?).canonicalize()?;
     let target = home.join(&relative);
     let shown = format!("~/{}", relative.display());
+    // One clone at a time: a run the source gave up on keeps going here, and a
+    // retry must not clear its staging directory or race its rename.
+    let state = state()?;
+    fs::create_dir_all(&state)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(state.join("clone.lock"))?;
+    match FileExt::try_lock_exclusive(&lock) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => bail!(
+            "another clone is still running on the destination; wait for it to finish (at most {} minutes), then retry",
+            CLONE_TIMEOUT_SECS / 60
+        ),
+        Err(error) => return Err(error.into()),
+    }
     match fs::symlink_metadata(&target) {
         Ok(meta) => {
             parents(&home, &relative, false)?;
@@ -185,9 +201,24 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
 
 /// Checks that every parent of ~/RELATIVE is a real directory, not a symlink
 /// that could redirect the clone, creating missing ones when `create` is set.
-/// Returns the directories it created, outermost first.
+/// Returns the directories it created, outermost first; on failure, removes them.
 fn parents(home: &Path, relative: &Path, create: bool) -> Result<Vec<PathBuf>> {
     let mut created = Vec::new();
+    let result = walk_parents(home, relative, create, &mut created);
+    if result.is_err() {
+        for dir in created.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+    result.map(|()| created)
+}
+
+fn walk_parents(
+    home: &Path,
+    relative: &Path,
+    create: bool,
+    created: &mut Vec<PathBuf>,
+) -> Result<()> {
     let mut parent = home.to_owned();
     for part in relative.parent().into_iter().flat_map(Path::components) {
         parent.push(part);
@@ -204,7 +235,7 @@ fn parents(home: &Path, relative: &Path, create: bool) -> Result<Vec<PathBuf>> {
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(created)
+    Ok(())
 }
 
 /// The same forge repository over the other transport: HTTPS for
