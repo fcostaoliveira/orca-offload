@@ -319,9 +319,9 @@ class PairingTests(unittest.TestCase):
 
     def test_full_receiver_refuses_the_handoff_before_the_source_is_closed(self):
         (self.source / "selected file").write_bytes(os.urandom(2 * self.MIB))
-        # The destination agent check's job fits; the 2 MiB upload plus the
-        # receive job's reservation does not.
-        self.leave_free(49 * self.MIB)
+        # The destination agent check's job fits (about 6 MiB reserved); the
+        # 2 MiB upload plus the receive job's reservation does not.
+        self.leave_free(7 * self.MIB)
         batch = self.start()
         rows = self.wait(batch, lambda rows: any(row.get("error") for row in rows))
         record = next(iter(rows.values()))
@@ -396,3 +396,63 @@ class PairingTests(unittest.TestCase):
         batch = self.start()
         rows = self.wait(batch, lambda rows: any(row.get("error") or row["phase"] == "launched" for row in rows))
         self.assertEqual(next(iter(rows.values()))["phase"], "launched", rows)
+
+    def paired_state(self, kind):
+        return sorted(p.name for p in (self.server_home / ".orca-offload/paired" / kind).iterdir())
+
+    def handoff(self):
+        batch = self.start()
+        rows = self.wait(batch, lambda rows: any(row.get("error") or row["phase"] == "launched" for row in rows))
+        return batch, next(iter(rows.values()))
+
+    def test_one_lost_chunk_does_not_abort_a_handoff_whose_source_is_closed(self):
+        self.fail_requests("chunk", 1)
+        _, record = self.handoff()
+        self.assertEqual(record["phase"], "launched", record)
+        self.assertEqual(json.loads((self.root / "fail-paired-op").read_text())[1], 0)
+        self.assertEqual(len((self.root / "launches").read_text().splitlines()), 1)
+
+    def test_one_lost_poll_does_not_report_a_finished_handoff_as_failed(self):
+        self.fail_requests("poll", 1, job="_receive")
+        _, record = self.handoff()
+        self.assertEqual(record["phase"], "launched", record)
+        self.assertEqual(json.loads((self.root / "fail-paired-op").read_text())[1], 0)
+        self.assertEqual(len((self.root / "launches").read_text().splitlines()), 1)
+        # The finished job was released, so its upload is no longer reserved.
+        self.assertEqual((self.paired_state("jobs"), self.paired_state("uploads")), ([], []))
+
+    def test_upload_that_keeps_failing_is_discarded_and_not_blamed_on_pairing_setup(self):
+        self.fail_requests("chunk", 99)
+        _, record = self.handoff()
+        self.assertIn("`chunk` failed 4 times", record["error"])
+        self.assertIn("Simulated transient relay failure", record["error"])
+        self.assertNotIn("Pair the destination", record["error"])
+        self.assertEqual(json.loads((self.root / "fail-paired-op").read_text())[1], 95)
+        self.assertEqual(self.paired_state("uploads"), [])
+
+    def test_failed_job_is_released_after_its_error_is_recorded(self):
+        text = self.server.read_text()
+        self.server.write_text(text.replace("import os, runpy, sys", "import os, runpy, sys\n"
+                               "if sys.argv[1:2] == ['_receive']:\n sys.exit('fixture receive failure')"))
+        _, record = self.handoff()
+        self.assertIn("fixture receive failure", record["error"])
+        self.assertEqual((self.paired_state("jobs"), self.paired_state("uploads")), ([], []))
+        receipts = [json.loads(p.read_text()) for p in (self.server_home / ".orca-offload/paired/receipts").iterdir()]
+        self.assertEqual([r.get("failed") for r in receipts].count(True), 1)
+
+    def test_receiver_without_discard_or_failed_release_still_reports_the_real_error(self):
+        def edit(receiver):
+            bridge = receiver / "bridge.mjs"
+            text = bridge.read_text()
+            for marker in ("if (op === 'discard') {", "request.failed === true, 'Keep failed job state"):
+                self.assertIn(marker, text)
+            bridge.write_text(text.replace("if (op === 'discard') {", "if (op === 'discard-not-in-this-release') {")
+                              .replace("result.ok === true || request.failed === true", "result.ok === true"))
+        self.run_receiver_copy(edit)
+        text = self.server.read_text()
+        self.server.write_text(text.replace("import os, runpy, sys", "import os, runpy, sys\n"
+                               "if sys.argv[1:2] == ['_receive']:\n sys.exit('fixture receive failure')"))
+        batch, record = self.handoff()
+        self.assertIn("fixture receive failure", record["error"])
+        self.assertIn("The failed job's state was left on the paired receiver", (batch / "worker.log").read_text())
+        self.assertEqual(len(self.paired_state("jobs")), 1)
