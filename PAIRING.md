@@ -188,8 +188,10 @@ job uses and nobody has written to for 24 hours is removed, and a job that can
 no longer produce a result is given a failed one as described above. Until
 then an unfinished upload reserves its full declared size, not the bytes
 received. A request for an upload that is gone is answered with `Upload not
-found … start the transfer again`, and the source does not repeat it. A failed
-job that its source never released stays, with its upload, for inspection.
+found … start the transfer again`, and the source does not repeat it. A finished
+job that no source collected for 24 hours, for example one whose batch was
+abandoned or whose source stopped, is released by the receiver with its upload;
+its receipt keeps whether it failed and the start of its error.
 
 The 1 GiB quota includes state files, declared upload bytes, bounded result
 reservations, receipts, and a 4 KiB charge per filesystem entry. Results allow
@@ -209,8 +211,8 @@ directories and interrupted temporary writes recover on retry with the same ID.
 A committed job request is never relaunched, including a crash before runner
 startup. Jobs started by a receiver of v0.5.4 or earlier recorded no runner process;
 if such a runner died, its job keeps its reservation. After checking that no
-transfer/runner is active, remove those and unreleased failed job directories,
-with their uploads, manually.
+transfer/runner is active, remove those job directories, with their uploads,
+manually.
 Receipts consume quota over time; deleting one removes its replay protection, so
 never remove it while requests may still be in flight. Both endpoints must remain
 running for a transfer;

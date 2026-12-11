@@ -305,37 +305,53 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
   // whose runner is provably gone, or never began, is touched.
   function settle(dir) {
     const result = path.join(dir, 'result.json'), spec = path.join(dir, 'request.json')
-    if (fs.existsSync(result) || !fs.existsSync(spec)) return
+    if (fs.existsSync(result) || !fs.existsSync(spec)) return false
     const started = path.join(dir, 'started')
     let text
     try { text = fs.readFileSync(started, 'utf8') }
     catch (error) { if (error.code !== 'ENOENT') throw error }
     if (text === undefined) {
-      if (now() - fs.lstatSync(spec).mtimeMs < startGraceMs) return
+      if (now() - fs.lstatSync(spec).mtimeMs < startGraceMs) return false
       // Taking `started` first means a runner that begins late finds the job
       // owned and exits without running the helper.
-      if (!claim(started, { expired: true })) return
+      if (!claim(started, { expired: true })) return false
       syncDirectory(dir)
       write(result, { ok: false, error: RUNNER_NEVER_STARTED })
-      return
+      return true
     }
     let owner
-    try { owner = JSON.parse(text) } catch { return } // written by an earlier runner: unknown
-    if (owner?.expired === true) return write(result, { ok: false, error: RUNNER_NEVER_STARTED })
-    if (!Number.isSafeInteger(owner?.pid) || owner.pid <= 0 || typeof owner.start !== 'string') return
+    try { owner = JSON.parse(text) } catch { return false } // written by an earlier runner: unknown
+    if (owner?.expired === true) { write(result, { ok: false, error: RUNNER_NEVER_STARTED }); return true }
+    if (!Number.isSafeInteger(owner?.pid) || owner.pid <= 0 || typeof owner.start !== 'string') return false
     // Decide that the runner is gone before looking again for its result: a
     // dead process cannot commit one afterwards.
-    if (processGone(owner.pid, owner.start) === true && !fs.existsSync(result)) write(result, { ok: false, error: RUNNER_LOST })
+    if (processGone(owner.pid, owner.start) !== true || fs.existsSync(result)) return false
+    write(result, { ok: false, error: RUNNER_LOST })
+    return true
   }
+  // Replay protection for a released job. A failure keeps its outcome and the
+  // start of its error, so a later poll neither reports success nor loses why.
+  const receiptFor = (spec, result) => ({ request: fingerprint(spec), upload: spec.upload || null,
+    ...(result.ok === true ? {} : { failed: true, error: String(result.error || '').slice(0, 2048) }) })
   // Before admitting new work, stop charging for work that cannot continue.
   function reclaim() {
     const jobs = directory(path.join(root(), 'jobs')), uploads = directory(path.join(root(), 'uploads'))
     const referenced = new Set()
     for (const name of fs.readdirSync(jobs)) {
       if (!validId.test(name)) continue
-      const dir = path.join(jobs, name), spec = path.join(dir, 'request.json')
-      settle(dir)
-      if (fs.existsSync(spec)) referenced.add(read(spec).upload)
+      const dir = path.join(jobs, name), spec = path.join(dir, 'request.json'), result = path.join(dir, 'result.json')
+      const settled = settle(dir)
+      if (!fs.existsSync(spec)) continue
+      // A source polls a job for at most half an hour and never returns to it:
+      // a retry or an abandon uses a new job. A result nobody collected for a
+      // day is released here, with its upload, as the source would have done.
+      if (!settled && fs.existsSync(result) && now() - fs.lstatSync(result).mtimeMs >= uploadIdleMs) {
+        const receipt = receiptFor(read(spec), read(result))
+        write(receiptPath(name), receipt)
+        cleanupReceipt(name, receipt)
+        continue
+      }
+      referenced.add(read(spec).upload)
     }
     let removed = false
     for (const name of fs.readdirSync(uploads)) {
@@ -550,8 +566,9 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
     }
     if (op === 'poll') {
       if (fs.existsSync(receiptPath(id))) {
-        return read(receiptPath(id)).failed === true
-          ? { done: true, ok: false, released: true, error: 'Job failed and its state was released.' }
+        const receipt = read(receiptPath(id))
+        return receipt.failed === true
+          ? { done: true, ok: false, released: true, error: receipt.error || 'Job failed and its state was released.' }
           : { done: true, ok: true, released: true }
       }
       const dir = named('jobs', id)
@@ -575,8 +592,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       const result = read(path.join(dir, 'result.json'))
       assert(result.ok === true || request.failed === true, 'Keep failed job state for inspection')
       const spec = read(path.join(dir, 'request.json'))
-      // The receipt keeps the outcome: a later poll must not report success.
-      const receipt = { request: fingerprint(spec), upload: spec.upload || null, ...(result.ok === true ? {} : { failed: true }) }
+      const receipt = receiptFor(spec, result)
       // Commit replay protection BEFORE deleting request, result, or upload.
       write(receiptPath(id), receipt)
       cleanupReceipt(id, receipt)

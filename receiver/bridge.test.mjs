@@ -407,11 +407,12 @@ test('the source can release a failed job after reporting it, and the receipt ke
   assert.deepEqual(f.request('poll', 2), { done: true, ok: true, released: true })
 })
 
-test('an upload nobody ran or wrote to for a day is expired; one that belongs to a job is kept', t => {
+test('an upload nobody ran or wrote to for a day is expired; one that belongs to a running job is kept', t => {
   const f = fixture(t, { quota: 500000 })
   f.request('begin', 1, { size: 300000, sha256: hash('') })
   const owned = f.upload(2)
   f.request('run', 3, { args: ['_probe'], upload: owned })
+  started(f, 3, '') // still running, as far as anyone can tell
   const hour = 3600000
   assert.throws(() => later(f, 23 * hour)({ protocol: 1, op: 'begin', id: id(4), size: 300000, sha256: hash('') }), /quota/)
   assert.equal(fs.existsSync(path.join(f.root, 'uploads', id(1))), true)
@@ -487,4 +488,24 @@ test('requests for an upload that expired or never existed say so instead of a r
   assert.throws(() => f.request('run', 2, { args: ['_probe'], upload: id(1) }), gone)
   assert.throws(() => f.request('seal', 3), gone)
   assert.equal(fs.existsSync(f.job(2)), false)
+})
+
+test('a finished job nobody collected for a day is released with its upload', t => {
+  const f = fixture(t, { quota: 600000 })
+  const failed = f.upload(100, 'x'.repeat(20000)), succeeded = f.upload(101)
+  f.request('run', 1, { args: ['_probe'], upload: failed })
+  write(path.join(f.job(1), 'result.json'), { ok: false, error: 'fixture failure, abandoned by its source' })
+  f.request('run', 2, { args: ['_probe'], upload: succeeded }); f.done(2)
+  const hour = 3600000
+  later(f, 23 * hour)({ protocol: 1, op: 'status' })
+  assert.equal(fs.existsSync(path.join(f.root, 'uploads', failed, 'blob')), true)
+  const before = createReceiver(f.settings)({ protocol: 1, op: 'status' }).used
+  later(f, 25 * hour)({ protocol: 1, op: 'status' })
+  assert.deepEqual([fs.readdirSync(path.join(f.root, 'jobs')), fs.readdirSync(path.join(f.root, 'uploads'))], [[], []])
+  assert.ok(createReceiver(f.settings)({ protocol: 1, op: 'status' }).used < before - 20000)
+  // The outcome and the reason outlive the job; the job is never run again.
+  assert.deepEqual(f.request('poll', 1), { done: true, ok: false, released: true, error: 'fixture failure, abandoned by its source' })
+  assert.deepEqual(f.request('poll', 2), { done: true, ok: true, released: true })
+  assert.deepEqual(f.request('run', 1, { args: ['_probe'], upload: failed }), { job: id(1) })
+  assert.equal(f.launches.length, 2)
 })
