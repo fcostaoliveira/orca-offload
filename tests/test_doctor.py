@@ -25,6 +25,8 @@ class DoctorTests(unittest.TestCase):
             PATH=f"{tmp.name}:{os.environ['PATH']}",
             ORCA_BIN=str(self.root / "orca"),
             ORCA_STATUS=OK_ORCA,
+            THIS_REVISION=subprocess.run([BINARY, "--revision"], capture_output=True, text=True,
+                                         check=True).stdout.strip(),
         )
         self.fixture("git", 'printf "%s\\n" "${SOURCE_GIT:-git version 2.31.0}"')
         self.fixture("orca", 'printf "%s\\n" "$ORCA_STATUS"')
@@ -39,6 +41,9 @@ case "$arg" in
   'git --version') printf '%s\n' "${REMOTE_GIT:-git version 2.31.0 (Apple Git-128)}";;
   'orca status --json') printf '%s\n' "${REMOTE_ORCA:-$ORCA_STATUS}";;
   'codex login status') echo 'sensitive-fixture' >&2; exit "${CODEX_STATUS:-0}";;
+  *"/.local/bin/orca-offload' --revision")
+    test "${HELPER_STATUS:-0}" = 0 || { echo "sh: orca-offload: not found" >&2; exit "$HELPER_STATUS"; }
+    printf '%s\n' "${REMOTE_HELPER:-$THIS_REVISION}";;
   *HOME*) printf '%s' "${REMOTE_HOME:-/Users/test user}";;
   *) exit 99;;
 esac
@@ -111,6 +116,40 @@ esac
                 self.assertEqual(check["agent"], agent)
                 self.assertEqual(check["code"], expected)
                 self.assertNotIn("sensitive-fixture", reply.stdout + reply.stderr)
+
+    def test_destination_helper_is_probed_at_the_path_a_handoff_runs(self):
+        _, checks = self.doctor(success=True)
+        self.assertEqual(checks["destination_helper"]["code"], "ok")
+        self.assertIn("'/Users/test user/.local/bin/orca-offload' --revision",
+                      (self.root / "ssh-args").read_text().splitlines())
+        for env, code in ((dict(HELPER_STATUS="127"), "helper_missing"),
+                          (dict(REMOTE_HELPER="another-revision"), "helper_revision")):
+            with self.subTest(code=code):
+                _, checks = self.doctor(**env)
+                helper = checks["destination_helper"]
+                self.assertEqual((helper["status"], helper["code"]), ("fail", code))
+                self.assertIn("orca-offload install-helpers worker@build", helper["next_step"])
+                self.assertEqual(checks["destination_orca"]["status"], "pass")
+        _, checks = self.doctor(REMOTE_HOME="relative/path")
+        self.assertEqual(checks["destination_helper"]["status"], "skipped")
+        _, checks = self.doctor(SSH_ERROR="Connection timed out")
+        self.assertEqual(checks["destination_helper"]["status"], "skipped")
+
+    def test_exit_255_is_a_lost_connection_only_when_ssh_itself_failed(self):
+        base = (self.root / "ssh").read_text()
+        # ssh passes a remote command's own 255 through and logs it at DEBUG1.
+        self.fixture("ssh", base.split("\n", 1)[1].replace(
+            "'orca status --json')", "'orca status --json') echo 'debug1: Exit status 255' >&2; exit 255;;\n  'unused')"))
+        _, checks = self.doctor()
+        self.assertEqual(checks["destination_orca"]["code"], "runtime_unavailable")
+        self.fixture("ssh", base.split("\n", 1)[1].replace(
+            "'orca status --json')", "'orca status --json') echo 'Connection reset by peer' >&2; exit 255;;\n  'unused')"))
+        _, checks = self.doctor()
+        self.assertEqual(checks["destination_orca"]["code"], "connection_lost")
+        # A source command has no SSH session to lose.
+        self.fixture("orca", "exit 255")
+        _, checks = self.doctor()
+        self.assertEqual(checks["source_orca"]["code"], "runtime_unavailable")
 
     def test_unavailable_home_blocks_setup(self):
         report, checks = self.doctor(REMOTE_HOME="relative/path")

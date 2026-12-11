@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import time
 import unittest
@@ -267,3 +268,131 @@ class PairingTests(unittest.TestCase):
         self.cli("retry", batch.name)
         self.wait(batch, lambda rows: any(row["phase"] == "launched" for row in rows))
         self.assertEqual(len((self.root / "launches").read_text().splitlines()), 1)
+
+    MIB = 1024 * 1024
+
+    def leave_free(self, free):
+        """Fill the receiver's quota with retained state until only `free` bytes remain."""
+        status = self.request(dict(op="status"))["result"]["result"]
+        filler = self.server_home / ".orca-offload/paired/retained-fixture-state"
+        with filler.open("wb") as file:
+            file.truncate(status["free"] - 4096 - free)
+        self.assertEqual(self.request(dict(op="status"))["result"]["result"]["free"], free)
+
+    def run_receiver_copy(self, edit):
+        """Make the simulated Orca answer from a separately loaded copy of the receiver."""
+        copy = self.root / "running plugin"
+        shutil.copytree(RECEIVER, copy / "receiver")
+        (copy / "tests").mkdir()
+        driver = shutil.copy(DRIVER, copy / "tests")
+        edit(copy / "receiver")
+        text = self.orca.read_text()
+        self.assertIn(repr(str(DRIVER)), text)
+        self.orca.write_text(text.replace(repr(str(DRIVER)), repr(str(driver))))
+
+    def checks(self, *command, success=False):
+        report = json.loads(self.cli(*command, success=success).stdout.decode().split("\nPaired destination")[0])
+        self.assertEqual(report["ready"], success)
+        return {check["check"]: check for check in report["checks"]}
+
+    def test_doctor_reports_a_receiver_too_full_for_a_handoff(self):
+        self.cli("pair", "Mac mini", RECEIVER)
+        ready = self.checks("doctor", "--paired", "--json", success=True)
+        self.assertEqual((ready["receiver_quota"]["status"], ready["receiver_plugin"]["status"]), ("pass", "pass"))
+        # Enough for the readiness job's own reservation, which is all that
+        # doctor used to prove, but not for that plus an upload.
+        self.leave_free(49 * self.MIB)
+        checks = self.checks("doctor", "--paired", "--json")
+        quota = checks["receiver_quota"]
+        self.assertEqual((quota["status"], quota["code"]), ("fail", "quota_low"))
+        self.assertIn("49.0 MiB free", quota["detail"])
+        self.assertIn("~/.orca-offload/paired", quota["next_step"])
+        self.assertEqual(checks["paired_helper_revision"]["status"], "pass")
+        # Too full even for the readiness job: still a report, not a bare error.
+        (self.server_home / ".orca-offload/paired/retained-fixture-state").unlink()
+        self.leave_free(self.MIB)
+        checks = self.checks("doctor", "--paired", "--json")
+        self.assertEqual(checks["receiver_quota"]["code"], "quota_low")
+        self.assertEqual(checks["paired_helper_revision"]["status"], "skipped")
+        self.assertIn("quota exceeded", checks["paired_helper_revision"]["detail"])
+        self.cli("pair", "Mac mini", RECEIVER, success=False)
+
+    def test_full_receiver_refuses_the_handoff_before_the_source_is_closed(self):
+        (self.source / "selected file").write_bytes(os.urandom(2 * self.MIB))
+        # The destination agent check's job fits; the 2 MiB upload plus the
+        # receive job's reservation does not.
+        self.leave_free(49 * self.MIB)
+        batch = self.start()
+        rows = self.wait(batch, lambda rows: any(row.get("error") for row in rows))
+        record = next(iter(rows.values()))
+        self.assertIn("of quota free but this handoff needs", record["error"])
+        self.assertIn("source terminal was left open", record["error"])
+        self.assertEqual(record["phase"], "awaiting-review")
+        self.assertFalse((self.root / "closed").exists())
+        self.assertFalse(list(batch.glob("*/close-requested.json")))
+        self.assertEqual(list((self.server_home / ".orca-offload/paired/uploads").iterdir()), [])
+
+    def test_receiver_loaded_before_an_update_fails_pair_and_doctor(self):
+        self.cli("pair", "Mac mini", RECEIVER)
+        def edit(receiver):
+            with (receiver / "runner.mjs").open("a") as file:
+                file.write("// an earlier release\n")
+        self.run_receiver_copy(edit)
+        plugin = self.checks("doctor", "--paired", "--json")["receiver_plugin"]
+        self.assertEqual((plugin["status"], plugin["code"]), ("fail", "plugin_stale"))
+        self.assertIn("differs from this build", plugin["detail"])
+        self.assertIn(f"orca plugin dev load {RECEIVER} --approve FINGERPRINT", plugin["next_step"])
+        self.cli("pair", "--clear")
+        self.cli("pair", "Mac mini", RECEIVER, success=False)
+        self.assertFalse((self.client_home / ".orca-offload/paired-destination.json").exists())
+
+    def test_receiver_without_status_operation_asks_for_an_update(self):
+        def edit(receiver):
+            bridge = receiver / "bridge.mjs"
+            text = bridge.read_text()
+            self.assertIn("if (op === 'status') {", text)
+            bridge.write_text(text.replace("if (op === 'status') {", "if (op === 'status-not-in-this-release') {"))
+        self.run_receiver_copy(edit)
+        checks = self.checks("pair", "Mac mini", RECEIVER)
+        plugin = checks["receiver_plugin"]
+        self.assertEqual((plugin["status"], plugin["code"]), ("fail", "plugin_stale"))
+        self.assertIn("predates this build", plugin["detail"])
+        self.assertIn("orca plugin dev load", plugin["next_step"])
+        self.assertEqual(checks["receiver_quota"]["status"], "skipped")
+        self.assertEqual(checks["paired_helper_revision"]["status"], "pass")
+        self.assertFalse((self.client_home / ".orca-offload/paired-destination.json").exists())
+        # A direct start has no doctor step; it still must not close the source.
+        batch = self.start()
+        rows = self.wait(batch, lambda rows: any(row.get("error") for row in rows))
+        error = next(iter(rows.values()))["error"]
+        self.assertIn("running receiver predates this build", error)
+        self.assertIn("orca plugin dev load", error)
+        self.assertFalse((self.root / "closed").exists())
+
+    def fail_requests(self, op, times, job=None):
+        """Make the simulated Orca lose `times` requests of one kind, optionally only for a job running `job`."""
+        text = self.orca.read_text()
+        hook = '        data = json.loads(option("--data"))\n'
+        self.assertEqual(text.count(hook), 1)
+        if "fail-paired-op" not in text:
+            self.orca.write_text(text.replace(hook, hook + f"""        fault = fixture / "fail-paired-op"
+        if fault.exists():
+            fault_op, fault_left, fault_job = json.loads(fault.read_text())
+            fault_spec = Path({str(self.server_home)!r}) / ".orca-offload/paired/jobs" / str(data.get("id")) / "request.json"
+            if data["op"] == fault_op and fault_left and (
+                    not fault_job or fault_spec.exists() and fault_job in fault_spec.read_text()):
+                fault.write_text(json.dumps([fault_op, fault_left - 1, fault_job]))
+                sys.exit("Simulated transient relay failure")
+"""))
+        (self.root / "fail-paired-op").write_text(json.dumps([op, times, job]))
+
+    def test_one_lost_status_request_is_not_reported_as_an_old_receiver(self):
+        self.fail_requests("status", 1)
+        self.cli("pair", "Mac mini", RECEIVER)
+        self.assertEqual(json.loads((self.root / "fail-paired-op").read_text())[1], 0)
+        self.assertTrue((self.client_home / ".orca-offload/paired-destination.json").exists())
+        # The capacity check before the source closes survives one loss too.
+        self.fail_requests("status", 1)
+        batch = self.start()
+        rows = self.wait(batch, lambda rows: any(row.get("error") or row["phase"] == "launched" for row in rows))
+        self.assertEqual(next(iter(rows.values()))["phase"], "launched", rows)

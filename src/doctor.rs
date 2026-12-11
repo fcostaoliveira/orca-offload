@@ -199,16 +199,29 @@ fn orca_running(stdout: &[u8]) -> bool {
     })
 }
 
+// ssh exits 255 for its own failures and also passes through a remote command
+// that exits 255. At the DEBUG1 level every probe uses, ssh logs the remote
+// command's status, so only a 255 without that line is a lost connection.
+fn ssh_lost(reply: &Output) -> bool {
+    reply.status.code() == Some(255)
+        && !String::from_utf8_lossy(&reply.stderr)
+            .lines()
+            .any(|line| line.trim_end() == "debug1: Exit status 255")
+}
+
+// `over_ssh` is false for commands run on this machine, whose exit status is
+// always their own.
 fn runtime_check(
     name: &str,
     cmd: &mut Command,
+    over_ssh: bool,
     predicate: fn(&[u8]) -> bool,
     message: &str,
     next: &str,
 ) -> Value {
     match probe(cmd) {
         Ok(r) if r.status.success() && predicate(&r.stdout) => result(name, "ok", message, ""),
-        Ok(r) if r.status.code() == Some(255) => result(
+        Ok(r) if over_ssh && ssh_lost(&r) => result(
             name,
             "connection_lost",
             "The SSH session ended during this check.",
@@ -265,6 +278,7 @@ pub fn local_checks() -> Vec<Value> {
     checks.push(runtime_check(
         "source_git",
         git.arg("--version"),
+        false,
         supported_git,
         "Source Git is at least 2.31.",
         "Install Git 2.31 or later on the source and check git --version.",
@@ -273,6 +287,7 @@ pub fn local_checks() -> Vec<Value> {
     checks.push(runtime_check(
         "source_orca",
         orca.args(["status", "--json"]),
+        false,
         orca_running,
         "Source Orca runtime responded.",
         "Start Orca on the source and verify orca status --json.",
@@ -300,7 +315,7 @@ pub fn agent_report(agent: &str) -> Result<Value> {
         &["login", "status"]
     };
     let mut check = runtime_check(
-        &format!("destination_{agent}"), crate::executables::command(agent).args(args), |_| true,
+        &format!("destination_{agent}"), crate::executables::command(agent).args(args), false, |_| true,
         &format!("Destination {agent} reports an authenticated login."),
         &format!("Install {agent} and sign in under the destination Orca account; verify `{agent} {}` there.", args.join(" ")),
     );
@@ -317,6 +332,70 @@ pub fn require_agent(agent: &str) -> Result<()> {
         check["next_step"]
     );
     Ok(())
+}
+
+/// Preview resolves this check itself: it installs a published helper pair or
+/// stops with the same instruction, so it does not treat it as a prerequisite.
+pub const HELPER_CHECK: &str = "destination_helper";
+
+// A handoff runs this exact path over SSH. A configuration written by hand
+// skips Preview's helper install, and its transfer would fail with exit status
+// 127 after the source closed. Read-only: nothing is installed here.
+fn helper_check(target: &str, home: Option<&str>) -> Value {
+    let Some(home) = home else {
+        return json!({"check":HELPER_CHECK,"status":"skipped","code":"home_required","detail":"Needs the destination home directory.","next_step":"Resolve the destination_home check and retry."});
+    };
+    let binary = format!("{home}/.local/bin/orca-offload");
+    let expected = crate::setup::revision();
+    // A development build cannot be downloaded; Preview refuses the same way.
+    let next = if expected.starts_with("dev-") {
+        format!("This is a development build: build and install the same source tree on both machines, or run orca-offload install-helpers {target} to install a published pair.")
+    } else {
+        format!("Run Preview (orca-offload setup), which installs revision {expected} on both machines, or run orca-offload install-helpers {target}.")
+    };
+    let line = format!("'{}' --revision", binary.replace('\'', "'\"'\"'"));
+    let reply = match probe(&mut remote_command(target, &line)) {
+        Ok(reply) => reply,
+        Err(_) => {
+            return result(
+                HELPER_CHECK,
+                "probe_failed",
+                "The check failed to start or finish within its deadline.",
+                "Recheck the SSH connection and retry.",
+            )
+        }
+    };
+    if ssh_lost(&reply) {
+        return result(
+            HELPER_CHECK,
+            "connection_lost",
+            "The SSH session ended during this check.",
+            "Recheck the SSH connection and retry.",
+        );
+    }
+    let found = String::from_utf8_lossy(&reply.stdout);
+    if reply.status.success() && found.trim() == expected {
+        return result(
+            HELPER_CHECK,
+            "ok",
+            "Destination helper matches this build.",
+            "",
+        );
+    }
+    if matches!(reply.status.code(), Some(126 | 127)) {
+        return result(
+            HELPER_CHECK,
+            "helper_missing",
+            &format!("No runnable Offload helper at {binary} on the destination."),
+            &next,
+        );
+    }
+    result(
+        HELPER_CHECK,
+        "helper_revision",
+        &format!("The Offload helper at {binary} on the destination differs from this build or did not report a revision."),
+        &next,
+    )
 }
 
 pub fn report(target: &str) -> Result<Value> {
@@ -355,13 +434,20 @@ pub fn report(target: &str) -> Result<Value> {
         checks.push(runtime_check(
             "destination_git",
             &mut remote_command(target, "git --version"),
+            true,
             supported_git,
             "Destination Git is at least 2.31.",
             "Install Git 2.31 or later on the destination and expose it to noninteractive SSH.",
         ));
-        checks.push(runtime_check("destination_orca",&mut remote_command(target,"orca status --json"),orca_running,"Destination Orca runtime responded.","Start the destination Orca runtime and verify orca status --json over SSH as the selected account."));
+        checks.push(runtime_check("destination_orca",&mut remote_command(target,"orca status --json"),true,orca_running,"Destination Orca runtime responded.","Start the destination Orca runtime and verify orca status --json over SSH as the selected account."));
+        checks.push(helper_check(target, remote_home.as_deref()));
     } else {
-        for name in ["destination_home", "destination_git", "destination_orca"] {
+        for name in [
+            "destination_home",
+            "destination_git",
+            "destination_orca",
+            HELPER_CHECK,
+        ] {
             checks.push(json!({"check":name,"status":"skipped","code":"ssh_required","detail":"Needs a verified SSH connection.","next_step":"Resolve the SSH check and retry."}));
         }
     }

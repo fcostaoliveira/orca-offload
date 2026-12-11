@@ -19,7 +19,12 @@ fn read_mappings(file: &Path) -> Result<Map<String, Value>> {
     }
 }
 
-fn remember(key: &str, name: &str, target: &str) -> Result<()> {
+// `verified` records whether the SSH check passed when this target was saved.
+// Only such a target may be chosen without asking again: a mistyped target that
+// later happens to resolve to another reachable host must not become the
+// destination unseen. Returns false when nothing was written, which happens
+// when an unverified target would have replaced a verified one.
+fn remember(key: &str, name: &str, target: &str, verified: bool) -> Result<bool> {
     ensure!(
         !name.trim().is_empty() && name.len() <= 512 && clean(name) == name,
         "invalid host name"
@@ -29,8 +34,15 @@ fn remember(key: &str, name: &str, target: &str) -> Result<()> {
     let _guard = lock(&dir.join("hosts.lock"))?;
     let file = dir.join("hosts.json");
     let mut mappings = read_mappings(&file)?;
-    mappings.insert(key.to_owned(), json!({"name": name, "ssh_host": target}));
-    save(&file, &Value::Object(mappings))
+    if !verified && mappings.get(key).is_some_and(|m| m["verified"] == true) {
+        return Ok(false);
+    }
+    mappings.insert(
+        key.to_owned(),
+        json!({"name": name, "ssh_host": target, "verified": verified}),
+    );
+    save(&file, &Value::Object(mappings))?;
+    Ok(true)
 }
 
 fn known_hosts() -> Result<Vec<Value>> {
@@ -125,6 +137,8 @@ fn catalog() -> Result<Value> {
         let target = if let Some(mapping) = mappings.get(string(row, "id")?) {
             let target = string(mapping, "ssh_host")?.to_owned();
             row["ssh_host"] = json!(target);
+            // Entries saved before this flag existed are treated as unverified.
+            row["verified"] = json!(mapping["verified"] == true);
             Some(target)
         } else if row["kind"] == "ssh"
             && name_counts.get(&name) == Some(&1)
@@ -160,9 +174,14 @@ fn show(inventory: &Value) -> Result<()> {
             i + 1,
             string(h, "name")?,
             string(h, "id")?,
-            h["ssh_host"].as_str().unwrap_or(""),
+            clean(h["ssh_host"].as_str().unwrap_or("")),
             clean(string(check, "detail")?)
         );
+        if h["ssh_host"].is_string() && h["verified"] != true {
+            eprintln!(
+                "   This SSH target was saved without a passing check. Select to confirm it belongs to this host."
+            );
+        }
         if let Some(alias) = h["suggested_ssh_host"].as_str() {
             eprintln!(
                 "   Matching SSH alias: {alias}. Select to confirm it belongs to this Orca host."
@@ -197,15 +216,31 @@ fn manual_name() -> Result<String> {
     Ok(name)
 }
 
-fn map_checked(key: &str, name: &str, target: &str) -> Result<Value> {
+// What to do with a target whose SSH check did not pass.
+#[derive(PartialEq)]
+enum Unverified {
+    // Scripted `hosts map`: leave hosts.json as it was.
+    Discard,
+    // Keep the entry (a phone-only host exists nowhere else) for a later retry
+    // in the picker, which asks before using it.
+    Keep,
+}
+
+// Returns the check and whether hosts.json now holds this target.
+fn map_checked(key: &str, name: &str, target: &str, failed: Unverified) -> Result<(Value, bool)> {
     let check = ssh_check(target)?;
     ensure!(
         check["code"] != "invalid_target",
         "{}",
         clean(string(&check, "next_step")?)
     );
-    remember(key, name, target)?;
-    Ok(check)
+    let verified = check["status"] == "pass";
+    let saved = if verified || failed == Unverified::Keep {
+        remember(key, name, target, verified)?
+    } else {
+        false
+    };
+    Ok((check, saved))
 }
 
 pub fn pick() -> Result<String> {
@@ -228,7 +263,8 @@ pub fn pick() -> Result<String> {
                 eprintln!("Choose a number from the list.");
                 continue;
             };
-            if row["ssh"]["status"] == "pass" {
+            // A target saved without a passing check is confirmed below first.
+            if row["ssh"]["status"] == "pass" && row["verified"] == true {
                 if let Some(target) = row["ssh_host"].as_str() {
                     return Ok(target.to_owned());
                 }
@@ -256,12 +292,17 @@ pub fn pick() -> Result<String> {
         if target.is_empty() {
             continue;
         }
-        match map_checked(&key, &name, target) {
-            Ok(check) if check["status"] == "pass" => return Ok(target.to_owned()),
-            Ok(check) => eprintln!(
-                "{} {}",
+        match map_checked(&key, &name, target, Unverified::Keep) {
+            Ok((check, _)) if check["status"] == "pass" => return Ok(target.to_owned()),
+            Ok((check, saved)) => eprintln!(
+                "{} {}{}",
                 clean(string(&check, "detail")?),
-                clean(string(&check, "next_step")?)
+                clean(string(&check, "next_step")?),
+                if saved {
+                    " Saved as unverified; selecting it asks you to confirm the target."
+                } else {
+                    ""
+                }
             ),
             Err(e) => eprintln!("{}", clean(&format!("{e:#}"))),
         }
@@ -284,15 +325,15 @@ pub fn dispatch(args: &[String]) -> Result<()> {
         ["map", key, target] => {
             let rows = known_hosts()?;
             let host = rows.iter().find(|h| h["id"] == *key).context("unknown host; use the full kind:id from hosts, or use hosts add for a phone-only host")?;
-            let check = map_checked(key, string(host, "name")?, target)?;
+            let (check, _) = map_checked(key, string(host, "name")?, target, Unverified::Discard)?;
             println!("{}", serde_json::to_string_pretty(&check)?);
-            ensure!(check["status"] == "pass", "SSH check failed; follow the displayed next step");
+            ensure!(check["status"] == "pass", "SSH check failed; the mapping was not saved. Follow the displayed next step and retry.");
         }
         ["add", name, target] => {
             let key = format!("phone:{}", id());
-            let check = map_checked(&key, name, target)?;
-            println!("{}", json!({"id":key, "ssh":check}));
-            ensure!(check["status"] == "pass", "SSH check failed; retry this entry with hosts pick");
+            let (check, saved) = map_checked(&key, name, target, Unverified::Keep)?;
+            println!("{}", json!({"id":key, "ssh":check, "saved":saved, "verified":check["status"] == "pass"}));
+            ensure!(check["status"] == "pass", "SSH check failed; this host was saved with an unverified SSH target. Retry it with hosts pick, which asks you to confirm the target before using it.");
         }
         _ => bail!("usage: orca-offload hosts [--json | pick | map KIND:ID SSH_TARGET | add NAME SSH_TARGET]"),
     }

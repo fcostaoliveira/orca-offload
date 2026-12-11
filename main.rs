@@ -1334,6 +1334,12 @@ fn checkpoint(config: &Value, item: &Value, dir: &Path, base: &str) -> Result<bo
         "source session changed before close"
     );
     validate_source(item)?;
+    if config.get("orca_environment").is_some() {
+        // Last point where a full receiver costs nothing: the upload reserves
+        // its quota only after this close.
+        let size = fs::metadata(dir.join("snapshot.zip")).map(|m| m.len()).ok();
+        pairing::require_capacity(config, size)?;
+    }
     save(&intent, &identity)?;
     let result = orca(&["terminal", "close", "--terminal", handle])?;
     let close = &result["close"];

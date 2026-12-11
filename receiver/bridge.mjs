@@ -92,6 +92,29 @@ export function validateCall(args, input) {
 
 export const MAX_RESULT = 8 * 1024 * 1024
 const JOB_OVERHEAD = 64 * 1024
+const UPLOAD_OVERHEAD = 16384
+// Largest request.json the status estimate allows for; real ones are far smaller.
+const SPEC_ALLOWANCE = 64 * 1024
+// Upload size assumed by a readiness check that has no snapshot to measure yet.
+export const READY_UPLOAD = 64 * 1024 * 1024
+
+// Identify the receiver code this process loaded. Orca keeps running a loaded
+// development plugin until it is reloaded and approved again, so the files on
+// disk (and the installed helper) can be newer than the code answering here.
+// Read once at module load: later edits to the directory do not change it.
+export function sourceDigest(dir = path.dirname(fileURLToPath(import.meta.url))) {
+  const hash = createHash('sha256')
+  for (const name of ['bridge.mjs', 'runner.mjs', 'worker.ts']) {
+    const data = fs.readFileSync(path.join(dir, name)), size = Buffer.alloc(8)
+    size.writeBigUInt64LE(BigInt(data.length))
+    hash.update(size).update(data)
+  }
+  return hash.digest('hex')
+}
+let loadedSources = null
+// Unreadable sources must not disable the receiver; status reports null and the
+// source's readiness check fails with the reload step.
+try { loadedSources = sourceDigest() } catch { loadedSources = null }
 const fingerprint = spec => createHash('sha256').update(JSON.stringify({ args: spec.args, upload: spec.upload || null })).digest('hex')
 
 // Filesystem form of Lamport's bakery lock: each contender announces itself
@@ -202,6 +225,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
     }
     return total
   }
+  const jobReserve = 6 * maxResult + 2 * JOB_OVERHEAD
   const capacity = extra => assert(accounted() + extra <= quota, 'Receiver quota exceeded; release completed jobs or inspect retained state')
   function cleanupReceipt(id, receipt) {
     if (receipt.upload) fs.rmSync(uploadDir(receipt.upload), { recursive: true, force: true })
@@ -213,6 +237,20 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
   function dispatch(request) {
     assert(request && typeof request === 'object' && request.protocol === 1, 'Unsupported pairing protocol')
     const { op, id } = request
+    if (op === 'status') {
+      // Read-only and advisory: nothing is reserved, so a concurrent transfer
+      // can still take the space before this caller's own begin/run.
+      assert(Object.keys(request).every(key => ['protocol', 'op', 'size'].includes(key)), 'Invalid status request')
+      const size = request.size === undefined ? READY_UPLOAD : request.size
+      assert(Number.isSafeInteger(size) && size >= 0 && size <= MAX_UPLOAD, 'Invalid status upload size')
+      // What begin (declared bytes) and then run (result reservation) will ask for.
+      const required = size + UPLOAD_OVERHEAD + jobReserve + SPEC_ALLOWANCE
+      // Count the state directories a first request would create, so the
+      // answer does not shift between two otherwise idle calls.
+      for (const kind of ['uploads', 'jobs', 'receipts']) directory(path.join(root(), kind))
+      const used = accounted(), free = Math.max(0, quota - used)
+      return { sources: loadedSources, quota, used, free, size, required, fits: free >= required }
+    }
     if (op === 'begin') {
       assert(Number.isSafeInteger(request.size) && request.size >= 0 && request.size <= MAX_UPLOAD && validHash.test(request.sha256), 'Invalid upload size or checksum')
       const dir = uploadDir(id), meta = { size: request.size, sha256: request.sha256 }
@@ -238,7 +276,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       // uploads cannot each pass the quota before their first chunk arrives.
       const uploads = path.dirname(dir)
       assert(fs.readdirSync(uploads).length < uploadLimit, 'Receiver upload limit reached')
-      capacity(request.size + 16384)
+      capacity(request.size + UPLOAD_OVERHEAD)
       fs.mkdirSync(dir, { mode: 0o700 })
       write(path.join(dir, 'meta.json'), meta)
       fs.closeSync(fs.openSync(path.join(dir, 'part'), 'wx', 0o600))
@@ -311,7 +349,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
         }
       }
       assert(fs.readdirSync(path.dirname(dir)).length < jobLimit, 'Receiver job limit reached; release completed jobs')
-      capacity(6 * maxResult + 2 * JOB_OVERHEAD + Buffer.byteLength(JSON.stringify(specification)))
+      capacity(jobReserve + Buffer.byteLength(JSON.stringify(specification)))
       fs.mkdirSync(dir, { mode: 0o700 })
       write(path.join(dir, 'request.json'), { ...specification, maxResult })
       syncDirectory(path.dirname(dir))

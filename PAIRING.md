@@ -65,9 +65,12 @@ your phone through Orca Relay is not proof of this desktop-to-desktop route.
    "$HOME/.local/bin/orca-offload" pair DESTINATION_ID /Users/YOU/.local/share/orca-offload/receiver
    ```
 
-   `pair` accepts an unambiguous saved name or ID, pins the stable ID, checks the
-   receiver and both helpers' revisions, Git and Orca runtime readiness, then
-   saves the destination preference. Preview checks the destination login for
+   `pair` accepts an unambiguous saved name or ID and pins the stable ID. It
+   then checks that the receiver plugin running in the destination's Orca was
+   loaded from this build's receiver files, that the destination helper has
+   this build's revision, that the receiver has quota free for a handoff, and
+   Git and Orca runtime readiness. Only then does it save the destination
+   preference. Preview checks the destination login for
    each selected agent (Claude or Codex), and Start checks again before checkpointing.
    Pairing does not
    itself exchange pairing codes. It invalidates any previous Mobile selection.
@@ -94,6 +97,27 @@ your phone through Orca Relay is not proof of this desktop-to-desktop route.
    note and type `yes` to permit source close and transfer; `no` refuses and
    leaves the source open. Enter or disconnecting does not approve. This same
    review step follows **Offload this workspace**.
+
+### After updating
+
+Orca keeps running the receiver plugin it loaded until that plugin is loaded
+and approved again. Installing a newer helper or newer receiver files does not
+change the running receiver. The running receiver reports a digest of its own
+`bridge.mjs`, `runner.mjs` and `worker.ts`, taken when Orca loaded it, and
+`pair` and `doctor --paired` compare that digest with the receiver files this
+build was made from. If the `receiver_plugin` check fails, run this on the
+destination with its receiver directory, review the access and fingerprint
+Orca reports, then approve them:
+
+```sh
+orca plugin dev load "$HOME/.local/share/orca-offload/receiver" --json
+orca plugin dev load "$HOME/.local/share/orca-offload/receiver" --approve FINGERPRINT
+```
+
+Rerunning the release `install.sh` on the destination does the same and asks
+before approving. A receiver from v0.5.4 or earlier cannot report its digest
+or quota; the check then fails with the same step, and a handoff stops before
+closing the source terminal.
 
 `pair --clear` removes Offload's preference and invalidates the previous Preview,
 returning `setup` to SSH selection. It does not revoke the Orca pairing grant or
@@ -147,7 +171,13 @@ state files, declared upload bytes, bounded result reservations, receipts, and a
 running job conservatively reserves six times that for JSON escaping plus
 bookkeeping. Once its result is committed, a job is charged that result's
 actual size instead, so retained completed jobs, including those kept by
-receivers before v0.5.2, do not exhaust the quota. There are at most 1,024 unreleased jobs
+receivers before v0.5.2, do not exhaust the quota. The `receiver_quota` check of
+`pair` and `doctor --paired` fails unless the free quota covers one running
+job's reservation (about 48 MiB) plus a 64 MiB upload, about 112 MiB in all.
+A handoff asks again with its actual snapshot size just before it closes the
+source terminal, and stops with the terminal still open if the upload and its
+job would not fit. That answer reserves nothing, so a concurrent handoff from
+another source can still take the space first. There are at most 1,024 unreleased jobs
 and 1,024 uploads; releasing successful jobs frees those slots. Empty metadata
 directories and interrupted temporary writes recover on retry with the same ID.
 A committed job request is never relaunched, including a crash before runner
