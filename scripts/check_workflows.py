@@ -62,6 +62,46 @@ def check(workflows):
     require(set(release.get("needs", [])) >= {"installed", "audit"}, "release must require installed artifacts and audit")
     require(release.get("if") == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
             "release must only publish version tag pushes")
+    steps = release.get("steps", [])
+    commands = [step.get("run", "") for step in steps]
+
+    def position(command, message):
+        found = [index for index, run in enumerate(commands) if command in run]
+        require(len(found) == 1, message)
+        return found[0] if found else -1
+
+    publish = position("sh scripts/publish_release.sh \"$GITHUB_REF_NAME\" release",
+                       "release must publish through the rerun-safe script")
+    gates = [
+        position("git merge-base --is-ancestor \"$GITHUB_SHA\" refs/remotes/origin/main",
+                 "release must require the tagged commit on main"),
+        position("python3 scripts/package_release.py artifacts release \"$GITHUB_SHA\" \"$GITHUB_REF_NAME\"",
+                 "release must package verified artifacts for this tag"),
+        position("--version)\" = \"orca-offload $GITHUB_REF_NAME ($GITHUB_SHA)\"",
+                 "release must compare the helper's reported version with the tag"),
+        position("python3 scripts/audit_retained.py --directory release",
+                 "release must scan the assets it publishes"),
+    ]
+    require(publish >= 0 and all(0 <= gate < publish for gate in gates) and gates == sorted(gates),
+            "release gates must all run, in order, before publishing")
+    require(publish == len(steps) - 1, "publishing must be the last release step")
+    require(not any("gh release" in run for run in commands),
+            "release state may only change through the rerun-safe script")
+    require(all(step.get("continue-on-error", "false") == "false" and "if" not in step for step in steps)
+            and release.get("continue-on-error", "false") == "false",
+            "release steps must all run and propagate failures")
+    require(any(step.get("uses", "").startswith("actions/checkout@")
+                and step.get("with", {}).get("fetch-depth") == "0"
+                and step.get("with", {}).get("persist-credentials") == "false" for step in steps[:1]),
+            "release must check out full history without persisted credentials")
+    for label in ("native", "installed"):
+        linux = [step for step in rust[label].get("steps", [])
+                 if "python3 scripts/check_static.py" in step.get("run", "")]
+        require(len(linux) == 1 and linux[0].get("continue-on-error", "false") == "false"
+                and ("runner.os == 'Linux'" == linux[0].get("if") or "RUNNER_OS\" == Linux" in linux[0]["run"]),
+                f"{label}: Linux helpers must be checked for static linking")
+    require(any("unknown-linux-musl" in step.get("run", "") for step in rust["native"].get("steps", [])),
+            "native: Linux helpers must be built for the static musl target")
     require(rust["audit"].get("uses") == "./.github/workflows/publication.yml", "release audit must run at caller commit")
     require(rust["audit"].get("if") == "github.event_name != 'pull_request'", "release audit must be reachable on tag pushes")
     audit = workflows["publication.yml"]

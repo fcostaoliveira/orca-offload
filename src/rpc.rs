@@ -130,4 +130,15 @@ mod tests {
         assert_eq!(output.stdout, b"1234");
         assert_eq!(output.stderr, b"5678");
     }
+
+    #[test]
+    fn stalled_child_is_killed_at_the_deadline() {
+        let started = Instant::now();
+        let mut command = Command::new("sh");
+        // The grandchild inherits both pipes; neither may extend the deadline.
+        command.args(["-c", "sleep 30 & sleep 30"]);
+        let error = capture(&mut command, Duration::from_secs(1), 4).unwrap_err();
+        assert!(error.to_string().contains("RPC deadline exceeded after 1s"));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
 }

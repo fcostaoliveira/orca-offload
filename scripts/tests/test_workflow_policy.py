@@ -58,3 +58,81 @@ class WorkflowPolicy(unittest.TestCase):
             if step.get("run") == "python3 scripts/audit_retained.py":
                 step["continue-on-error"] = "true"
         self.assertTrue(any("propagate failures" in e for e in check(self.workflows)))
+
+    def release_steps(self):
+        return self.workflows["rust.yml"]["jobs"]["release"]["steps"]
+
+    def step(self, text):
+        found, = [step for step in self.release_steps() if text in step.get("run", "")]
+        return found
+
+    def test_each_release_gate_is_required(self):
+        for text, error in (("merge-base --is-ancestor", "commit on main"),
+                            ("package_release.py", "package verified artifacts"),
+                            ("--version)", "reported version"),
+                            ("audit_retained.py --directory release", "scan the assets"),
+                            ("publish_release.sh", "rerun-safe script")):
+            with self.subTest(gate=text):
+                workflows = copy.deepcopy(self.workflows)
+                steps = workflows["rust.yml"]["jobs"]["release"]["steps"]
+                steps[:] = [step for step in steps if text not in step.get("run", "")]
+                self.assertTrue(any(error in e for e in check(workflows)), check(workflows))
+
+    def test_release_gates_cannot_follow_publication_or_be_skipped(self):
+        steps = self.release_steps()
+        scan = self.step("audit_retained.py --directory release")
+        steps.remove(scan)
+        steps.append(scan)
+        errors = check(self.workflows)
+        self.assertTrue(any("before publishing" in e for e in errors))
+        self.assertTrue(any("last release step" in e for e in errors))
+        for change in ({"continue-on-error": "true"}, {"if": "always()"}):
+            with self.subTest(change=change):
+                workflows = copy.deepcopy(self.workflows)
+                workflows["rust.yml"]["jobs"]["release"]["steps"][1].update(change)
+                self.assertTrue(any("propagate failures" in e for e in check(workflows)))
+
+    def test_ancestry_gate_needs_full_history_and_main(self):
+        self.release_steps()[0]["with"].pop("fetch-depth")
+        self.step("merge-base")["run"] = 'git merge-base --is-ancestor "$GITHUB_SHA" HEAD'
+        errors = check(self.workflows)
+        self.assertTrue(any("full history" in e for e in errors))
+        self.assertTrue(any("commit on main" in e for e in errors))
+
+    def test_direct_release_commands_are_rejected(self):
+        self.release_steps().insert(1, {"run": 'gh release edit "$GITHUB_REF_NAME" --draft=false'})
+        self.assertTrue(any("only change through" in e for e in check(self.workflows)))
+
+    def test_dynamic_linux_helpers_are_rejected(self):
+        for job, text, error in (("native", "check_static.py", "native: Linux helpers must be checked"),
+                                 ("installed", "check_static.py", "installed: Linux helpers must be checked"),
+                                 ("native", "unknown-linux-musl", "static musl target")):
+            with self.subTest(job=job, text=text):
+                workflows = copy.deepcopy(self.workflows)
+                for step in workflows["rust.yml"]["jobs"][job]["steps"]:
+                    if "run" in step:
+                        step["run"] = "\n".join(line for line in step["run"].splitlines() if text not in line)
+                self.assertTrue(any(error in e for e in check(workflows)), check(workflows))
+
+
+class StaticHelper(unittest.TestCase):
+    def test_dynamic_and_static_programs_are_told_apart(self):
+        import shutil
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from scripts.check_static import problems
+        if not (shutil.which("readelf") and shutil.which("cc")):
+            self.skipTest("requires readelf and a C compiler")
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "fixture.c"
+            source.write_text("#include <stdio.h>\nint main(void) { puts(\"fixture\"); return 0; }\n")
+            dynamic = Path(root) / "dynamic"
+            subprocess.run(["cc", str(source), "-o", str(dynamic)], check=True)
+            found = problems(str(dynamic))
+            self.assertIn("requests a dynamic loader", found)
+            self.assertTrue(any(item.startswith("needs ") for item in found), found)
+            static = Path(root) / "static"
+            if subprocess.run(["cc", "-static", str(source), "-o", str(static)],
+                              capture_output=True).returncode == 0:
+                self.assertEqual(problems(str(static)), [])
