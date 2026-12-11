@@ -185,61 +185,6 @@ fn print_receipts(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_paired_failure_before_the_job_request_is_known_not_to_have_run() {
-        let paired = json!({"orca_environment":"fixture"});
-        let ssh = json!({"ssh_host":"fixture"});
-        let before = anyhow::anyhow!("paired receiver did not accept upload");
-        let after = anyhow::anyhow!("lost").context("Paired job 1 may have started; inspect it");
-        let mismatch =
-            anyhow::anyhow!("Paired job 1 acknowledgement mismatch; it may have started");
-        assert!(receive_never_ran(&paired, &before));
-        assert!(!receive_never_ran(&paired, &after));
-        assert!(!receive_never_ran(&paired, &mismatch));
-        // The one failure after the job request that has no other context.
-        let after_request = include_str!("pairing.rs")
-            .split_once(r#"{"op":"run""#)
-            .unwrap()
-            .1
-            .split_once("\npub fn ")
-            .unwrap()
-            .0;
-        assert!(after_request.contains("Paired job {job} acknowledgement mismatch"));
-    }
-
-    #[test]
-    fn transfer_is_untouched_until_an_upload_is_recorded() {
-        let dir = tempdir().unwrap();
-        let started = |record: Value| transfer_started(&record, dir.path()).unwrap();
-        for phase in [
-            "queued",
-            "checkpointing",
-            "awaiting-review",
-            "review-declined",
-            "checkpointed",
-        ] {
-            assert!(!started(json!({"phase":phase})), "{phase}");
-        }
-        assert!(!started(
-            json!({"phase":"snapshotted","transfer":"not-started"})
-        ));
-        assert!(started(json!({"phase":"snapshotted","transfer":"started"})));
-        // A batch from an older helper has no record of the attempt.
-        assert!(started(json!({"phase":"snapshotted"})));
-        assert!(started(json!({"phase":"awaiting-review-closed"})));
-        save(
-            &dir.path().join("review-binding.json"),
-            &json!({"source_closed":true}),
-        )
-        .unwrap();
-        assert!(started(json!({"phase":"review-declined"})));
-    }
-}
-
 pub fn run(state: &Path, args: &[String]) -> Result<()> {
     let batch_id = valid_id(args.first().context("missing argument")?)?;
     let force = args.get(1).is_some_and(|flag| flag == "--force");
@@ -359,4 +304,61 @@ pub fn run(state: &Path, args: &[String]) -> Result<()> {
     }
     println!("The workspace is released; prepare a new handoff when ready.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_paired_failure_before_the_job_request_is_known_not_to_have_run() {
+        let paired = json!({"orca_environment":"fixture"});
+        let ssh = json!({"ssh_host":"fixture"});
+        let before = anyhow::anyhow!("paired receiver did not accept upload");
+        let after = anyhow::anyhow!("lost").context("Paired job 1 may have started; inspect it");
+        let mismatch =
+            anyhow::anyhow!("Paired job 1 acknowledgement mismatch; it may have started");
+        assert!(receive_never_ran(&paired, &before));
+        assert!(!receive_never_ran(&paired, &after));
+        assert!(!receive_never_ran(&paired, &mismatch));
+        // The one failure after the job request that has no other context.
+        let after_request = include_str!("pairing.rs")
+            .split_once(r#"{"op":"run""#)
+            .unwrap()
+            .1
+            .split_once("\npub fn ")
+            .unwrap()
+            .0;
+        assert!(after_request.contains("Paired job {job} acknowledgement mismatch"));
+        // SSH is a single command: its failure says nothing about the stage.
+        assert!(!receive_never_ran(&ssh, &before));
+    }
+
+    #[test]
+    fn transfer_is_untouched_until_an_upload_is_recorded() {
+        let dir = tempdir().unwrap();
+        let started = |record: Value| transfer_started(&record, dir.path()).unwrap();
+        for phase in [
+            "queued",
+            "checkpointing",
+            "awaiting-review",
+            "review-declined",
+            "checkpointed",
+        ] {
+            assert!(!started(json!({"phase":phase})), "{phase}");
+        }
+        assert!(!started(
+            json!({"phase":"snapshotted","transfer":"not-started"})
+        ));
+        assert!(started(json!({"phase":"snapshotted","transfer":"started"})));
+        // A batch from an older helper has no record of the attempt.
+        assert!(started(json!({"phase":"snapshotted"})));
+        assert!(started(json!({"phase":"awaiting-review-closed"})));
+        save(
+            &dir.path().join("review-binding.json"),
+            &json!({"source_closed":true}),
+        )
+        .unwrap();
+        assert!(started(json!({"phase":"review-declined"})));
+    }
 }
