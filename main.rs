@@ -15,6 +15,8 @@ use std::{
 use tempfile::{tempdir, NamedTempFile};
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
+#[path = "src/abandon.rs"]
+mod abandon;
 #[path = "src/doctor.rs"]
 mod doctor;
 #[path = "src/hosts.rs"]
@@ -131,39 +133,65 @@ fn g(root: &Path, args: &[&str]) -> Result<String> {
         .trim_end()
         .to_owned())
 }
-fn orca(args: &[&str]) -> Result<Value> {
+/// An Orca CLI reply that the CLI itself reported as failed. `data` is Orca's
+/// machine-readable error detail, such as the request ID to reissue.
+struct OrcaFailure {
+    message: String,
+    data: Value,
+    /// A result printed alongside a failing exit status, such as a refused send.
+    result: Value,
+}
+fn orca_reply(args: &[&str]) -> Result<std::result::Result<Value, OrcaFailure>> {
     let mut cmd = executables::command("orca");
     cmd.args(args).arg("--json").stdin(Stdio::null());
     let reply = rpc_output(&mut cmd, 360)?;
     let parsed = serde_json::from_slice::<Value>(&reply.stdout);
+    let reported = parsed
+        .as_ref()
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str())
+        .map(clean)
+        .filter(|message| !message.is_empty());
     if !reply.status.success() {
-        let stderr = String::from_utf8_lossy(&reply.stderr);
-        let message = parsed
-            .as_ref()
-            .ok()
-            .and_then(|v| v["error"]["message"].as_str());
-        let detail = clean(message.unwrap_or(stderr.trim()));
-        bail!(
-            "Orca {} failed ({}): {}",
-            args[0],
-            reply.status,
-            if detail.is_empty() {
-                "no error message; check that Orca is running, then retry".to_owned()
-            } else {
-                detail
-            }
-        );
+        let stderr = clean(String::from_utf8_lossy(&reply.stderr).trim());
+        let detail = reported.unwrap_or(stderr);
+        let mut envelope = parsed.unwrap_or(Value::Null);
+        return Ok(Err(OrcaFailure {
+            message: format!(
+                "Orca {} failed ({}): {}",
+                args[0],
+                reply.status,
+                if detail.is_empty() {
+                    "no error message; check that Orca is running, then retry".to_owned()
+                } else {
+                    detail
+                }
+            ),
+            data: envelope["error"]["data"].take(),
+            result: envelope["result"].take(),
+        }));
     }
     let mut envelope = parsed.context("invalid Orca CLI JSON response")?;
-    ensure!(
-        envelope["ok"] == true,
-        "Orca CLI returned an unsuccessful response"
-    );
+    if envelope["ok"] != true {
+        return Ok(Err(OrcaFailure {
+            message: match reported {
+                Some(message) => {
+                    format!("Orca CLI returned an unsuccessful response: {message}")
+                }
+                None => "Orca CLI returned an unsuccessful response".to_owned(),
+            },
+            data: envelope["error"]["data"].take(),
+            result: Value::Null,
+        }));
+    }
     ensure!(
         envelope["result"].is_object(),
         "Orca CLI response has no result object"
     );
-    Ok(envelope["result"].take())
+    Ok(Ok(envelope["result"].take()))
+}
+fn orca(args: &[&str]) -> Result<Value> {
+    orca_reply(args)?.map_err(|failure| anyhow::anyhow!(failure.message))
 }
 fn hash(mut r: impl Read) -> Result<String> {
     let mut h = Sha256::new();
@@ -1183,7 +1211,7 @@ fn source_agent(item: &Value, terminals: &[Value]) -> Result<Value> {
     )
 }
 
-fn wait_for_source_idle(handle: &str) -> Result<()> {
+fn wait_for_source_idle(handle: &str, timeout_ms: u64) -> Result<()> {
     let result = orca(&[
         "terminal",
         "wait",
@@ -1192,7 +1220,7 @@ fn wait_for_source_idle(handle: &str) -> Result<()> {
         "--for",
         "tui-idle",
         "--timeout-ms",
-        "300000",
+        &timeout_ms.to_string(),
     ]).with_context(|| format!("Waiting for source terminal {handle} to become idle failed. Check its active tasks or permission prompt before retrying the batch"))?;
     let wait = &result["wait"];
     ensure!(
@@ -1207,11 +1235,158 @@ fn wait_for_source_idle(handle: &str) -> Result<()> {
     Ok(())
 }
 
-fn checkpoint(config: &Value, item: &Value, dir: &Path, base: &str) -> Result<bool> {
+const SUBMIT_WAIT_SECONDS: &str = "30";
+
+fn checkpoint_timeout() -> Result<Duration> {
+    let seconds = match env::var("ORCA_OFFLOAD_CHECKPOINT_TIMEOUT_SECONDS") {
+        Ok(value) => value.parse::<u64>().context("invalid checkpoint timeout")?,
+        Err(env::VarError::NotPresent) => 300,
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        (1..=86400).contains(&seconds),
+        "checkpoint timeout must be between 1 and 86400 seconds"
+    );
+    Ok(Duration::from_secs(seconds))
+}
+
+// Keep the in-worktree attempt directory out of `git add -A`, commits and the
+// untracked listing. The pattern lives in the repository's private exclude file.
+fn exclude_attempts(source: &Path) -> Result<()> {
+    use std::io::Write;
+    const PATTERN: &str = ".orca-offload-*/";
+    let file = PathBuf::from(g(
+        source,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/exclude",
+        ],
+    )?);
+    let existing = match fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
+    if existing
+        .split(|b| *b == b'\n')
+        .any(|line| line == PATTERN.as_bytes())
+    {
+        return Ok(());
+    }
+    fs::create_dir_all(file.parent().context("missing Git info directory")?)?;
+    let mut out = OpenOptions::new().create(true).append(true).open(&file)?;
+    if !existing.is_empty() && !existing.ends_with(b"\n") {
+        out.write_all(b"\n")?;
+    }
+    out.write_all(format!("{PATTERN}\n").as_bytes())?;
+    Ok(())
+}
+
+// The request path recorded before the prompt was sent. Accept only the shape
+// this helper creates: SOURCE/.orca-offload-XXXX/handoff.md.
+fn attempt_note(item: &Value, requested: &Value) -> Result<PathBuf> {
+    let request = PathBuf::from(string(requested, "path")?);
+    let attempt = request
+        .parent()
+        .context("invalid checkpoint request path")?;
+    ensure!(
+        request.file_name().is_some_and(|name| name == "handoff.md")
+            && attempt.parent() == Some(Path::new(string(item, "source")?))
+            && attempt
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".orca-offload-") && name.len() > 14),
+        "invalid checkpoint request path"
+    );
+    Ok(request)
+}
+
+fn remove_attempt(item: &Value, dir: &Path) {
+    let record = dir.join("checkpoint-requested.json");
+    if let Ok(request) = load(&record).and_then(|saved| attempt_note(item, &saved)) {
+        let _ = fs::remove_file(&request);
+        if let Some(attempt) = request.parent() {
+            let _ = fs::remove_dir(attempt);
+        }
+    }
+}
+
+// Submit the request as the user's own prompt and require proof that the turn
+// started. `accepted` alone only proves the text reached the input box. After an
+// ambiguous failure, Orca reports a request ID; reissuing with it replays the
+// earlier result instead of typing the prompt a second time.
+fn send_checkpoint_request(handle: &str, text: &str, batch: &str) -> Result<()> {
+    let mut args = vec![
+        "terminal",
+        "send",
+        "--terminal",
+        handle,
+        "--text",
+        text,
+        "--enter",
+        "--wait-submit",
+        SUBMIT_WAIT_SECONDS,
+    ];
+    let mut reply = orca_reply(&args)?;
+    let retry = match &reply {
+        Err(failure) => failure.data["orchestrationRequestId"]
+            .as_str()
+            .filter(|id| {
+                (1..=128).contains(&id.len())
+                    && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    && id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+            })
+            .map(str::to_owned),
+        Ok(_) => None,
+    };
+    if let Some(id) = &retry {
+        args.extend(["--retry-request", id]);
+        reply = orca_reply(&args)?;
+    }
+    let next = format!("Inspect the source terminal. If the request is in its prompt box, submit it; choose Retry once the agent has written the note. Retry adopts that note and never sends the request again. To give up run `orca-offload abandon {batch}`");
+    let send = match reply {
+        Ok(mut result) => result["send"].take(),
+        Err(mut failure) if failure.result["send"]["accepted"] == false => {
+            failure.result["send"].take()
+        }
+        Err(failure) => bail!(
+            "{}. The checkpoint request may not have reached the source agent. {next}",
+            failure.message.trim_end_matches('.')
+        ),
+    };
+    ensure!(
+        send["handle"] == handle && send["accepted"] == true,
+        "source agent did not accept the checkpoint request; inspect its terminal, then run `orca-offload abandon {batch}` and prepare a new handoff"
+    );
+    let prompt = &send["prompt"];
+    ensure!(
+        prompt["stages"]
+            .as_array()
+            .is_some_and(|stages| stages.iter().any(|stage| stage == "turn_started")),
+        "the checkpoint request reached the source terminal but no turn started within {SUBMIT_WAIT_SECONDS}s (observation: {}). {next}",
+        clean(prompt["observation"].as_str().unwrap_or("none reported"))
+    );
+    Ok(())
+}
+
+fn checkpoint(
+    config: &Value,
+    item: &Value,
+    dir: &Path,
+    base: &str,
+    warning: &mut Option<String>,
+) -> Result<bool> {
     use std::os::unix::fs::OpenOptionsExt;
     let handle = string(item, "terminal")?;
+    let source = Path::new(string(item, "source")?);
+    let batch = abandon::batch_name(dir)?;
     let note = dir.join("handoff.md");
     let receipt = dir.join("close-confirmed.json");
+    let intent = dir.join("close-requested.json");
     let inventory = source_terminals(item)?;
     let source_cleared = |rows: &[Value]| {
         rows.iter().all(|row| {
@@ -1219,28 +1394,63 @@ fn checkpoint(config: &Value, item: &Value, dir: &Path, base: &str) -> Result<bo
                 && row["agentIdentity"].is_null()
         })
     };
+    let later_session = format!("{} has a terminal or agent session after the reviewed session was closed. The reviewed snapshot was transferred unchanged; close that source session if it resumed the same task.", source.display());
     if receipt.exists() {
         let closed = load(&receipt)?;
         ensure!(
-            closed["handle"] == handle && closed["ptyKilled"] == true && note.is_file()
-                && source_cleared(&inventory),
-            "source has new sessions or its saved close receipt is incomplete; inspect before resuming"
+            closed["handle"] == handle && closed["ptyKilled"] == true && note.is_file(),
+            "saved source close receipt is incomplete; nothing was transferred. Inspect the source, then run `orca-offload abandon {batch}`"
         );
+        // The reviewed session is confirmed stopped and the snapshot is immutable.
+        // A later session in the worktree cannot change what was approved.
         review::require_approval(dir, config, item)?;
+        if !source_cleared(&inventory) {
+            *warning = Some(later_session);
+        }
         return Ok(true);
     }
+    if intent.exists() {
+        let requested = load(&intent)?;
+        let running = inventory.iter().any(|row| {
+            row["handle"] == requested["handle"]
+                && ["ptyId", "incarnationId"].iter().all(|key| {
+                    row[*key].as_str().is_some_and(|v| !v.is_empty())
+                        && row[*key] == requested[*key]
+                })
+        });
+        if !running {
+            // Close was requested for the approved process and that process is
+            // gone: the reply was lost, or the pane was restored as a new one.
+            // Transfer only if the files still match what was reviewed.
+            let binding = review::require_approval(dir, config, item)?;
+            ensure!(
+                binding["identity"] == requested,
+                "saved close request does not match the reviewed session; nothing was transferred. Run `orca-offload abandon {batch}`"
+            );
+            review::unchanged_source(item, dir, base).with_context(|| format!("The reviewed source session is already closed. Run `orca-offload abandon {batch}` for its resume command, then prepare a new handoff"))?;
+            save(
+                &receipt,
+                &json!({"handle":handle,"ptyKilled":true,"ptyStopVerdict":null,
+                    "inferred":"reviewed terminal process absent after close request"}),
+            )?;
+            if !source_cleared(&inventory) {
+                *warning = Some(later_session);
+            }
+            return Ok(true);
+        }
+    }
     let identity = source_agent(item, &inventory)?;
-    let intent = dir.join("close-requested.json");
     if intent.exists() {
         ensure!(
             load(&intent)? == identity,
-            "source identity changed after a prior close request"
+            "source identity changed after a prior close request; run `orca-offload abandon {batch}`"
         );
     }
-    wait_for_source_idle(handle)?;
+    wait_for_source_idle(handle, 300_000)?;
+    let restarted = format!("the agent in this terminal was restarted. Run `orca-offload abandon {batch}` and prepare a new handoff");
     ensure!(
         source_agent(item, &source_terminals(item)?)? == identity,
-        "source session changed"
+        "source session changed while waiting for it to become idle; {restarted}"
     );
 
     if dir.join("review-binding.json").exists() {
@@ -1250,60 +1460,72 @@ fn checkpoint(config: &Value, item: &Value, dir: &Path, base: &str) -> Result<bo
         let binding = review::require_approval(dir, config, item)?;
         ensure!(
             binding["identity"] == identity,
-            "source session changed since checkpoint review"
+            "source session changed since checkpoint review; {restarted}"
         );
         review::unchanged_source(item, dir, base)?;
     } else {
         ensure!(
-            !dir.join("checkpoint-requested.json").exists()
-                && !dir.join("checkpoint-request.txt").exists()
-                && !dir.join("close-requested.json").exists(),
-            "Previous checkpoint request result is unknown; inspect the source and abandon this batch before requesting another checkpoint"
+            !intent.exists(),
+            "Previous checkpoint request result is unknown; inspect the source and run `orca-offload abandon {batch}` before requesting another checkpoint"
         );
-        // A new in-worktree directory binds each attempt to a fresh note and permits
-        // the normal workspace-write sandbox to produce it. Copy the note to durable state.
-        let attempt = tempfile::Builder::new()
-            .prefix(".orca-offload-")
-            .tempdir_in(string(item, "source")?)?;
-        let request = attempt.path().join("handoff.md");
+        let requested = dir.join("checkpoint-requested.json");
         let body = dir.join("checkpoint-request.txt");
-        fs::write(&body, format!("At a safe stopping point stop your jobs. Write the goal, constraints, changes, tests, open issues and next action atomically to this exact absolute path: {}. End your turn.", request.display()))?;
-        // Submit the request as the user's own prompt. Agents rightly refuse
-        // instructions that arrive only inside a tool result, as an Orca mailbox
-        // body does. The tui-idle wait above confirmed no prompt or permission
-        // menu is pending, and Orca bracket-pastes agent prompts with Escape
-        // bytes made inert. A refused/uncertain delivery is never resent here.
-        save(
-            &dir.join("checkpoint-requested.json"),
-            &json!({"identity":identity,"path":request}),
-        )?;
-        let text = fs::read_to_string(&body)?;
-        let sent = orca(&[
-            "terminal",
-            "send",
-            "--terminal",
-            handle,
-            "--text",
-            &text,
-            "--enter",
-        ])?;
-        ensure!(
-            sent["send"]["handle"] == handle && sent["send"]["accepted"] == true,
-            "source agent did not accept the checkpoint request; inspect its terminal before retrying"
-        );
-        let deadline = Instant::now() + Duration::from_secs(300);
-        while request.symlink_metadata().is_err() {
+        let request = if requested.exists() || body.exists() {
+            // A request was already sent and is never sent again. Adopt its note
+            // when the same session wrote it after the earlier deadline.
             ensure!(
-                Instant::now() < deadline,
-                "checkpoint timed out; source terminal was left open"
+                requested.exists(),
+                "Previous checkpoint request result is unknown; inspect the source and run `orca-offload abandon {batch}` before requesting another checkpoint"
             );
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        wait_for_source_idle(handle)?;
+            let saved = load(&requested)?;
+            ensure!(
+                saved["identity"] == identity,
+                "Previous checkpoint request went to a source session that is no longer running; run `orca-offload abandon {batch}` and prepare a new handoff"
+            );
+            let request = attempt_note(item, &saved)?;
+            ensure!(
+                request.symlink_metadata().is_ok(),
+                "Previous checkpoint request was sent and is never sent again, but its note has not appeared at {}. If the agent is still working or waiting on a permission prompt, let it finish and choose Retry; otherwise run `orca-offload abandon {batch}` and prepare a new handoff",
+                request.display()
+            );
+            request
+        } else {
+            let timeout = checkpoint_timeout()?;
+            exclude_attempts(source)?;
+            // A new in-worktree directory binds each attempt to a fresh note and permits
+            // the normal workspace-write sandbox to produce it. Copy the note to durable
+            // state. The directory outlives a timeout so a late note is not lost.
+            let attempt = tempfile::Builder::new()
+                .prefix(".orca-offload-")
+                .tempdir_in(source)?
+                .keep();
+            let request = attempt.join("handoff.md");
+            fs::write(&body, format!("At a safe stopping point stop your jobs. Write the goal, constraints, changes, tests, open issues and next action atomically to this exact absolute path: {}. End your turn.", request.display()))?;
+            // Submit the request as the user's own prompt. Agents rightly refuse
+            // instructions that arrive only inside a tool result, as an Orca mailbox
+            // body does. The tui-idle wait above confirmed no prompt or permission
+            // menu is pending, and Orca bracket-pastes agent prompts with Escape
+            // bytes made inert. A refused/uncertain delivery is never resent here.
+            save(&requested, &json!({"identity":identity,"path":request}))?;
+            send_checkpoint_request(handle, &fs::read_to_string(&body)?, &batch)?;
+            let deadline = Instant::now() + timeout;
+            while request.symlink_metadata().is_err() {
+                ensure!(
+                    Instant::now() < deadline,
+                    "checkpoint timed out after {}s; source terminal was left open. If the agent is still working or waiting on a permission prompt, let it finish and choose Retry: the note is adopted from {} and the request is never sent again. To give up run `orca-offload abandon {batch}`",
+                    timeout.as_secs(),
+                    request.display()
+                );
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            request
+        };
+        wait_for_source_idle(handle, 300_000)?;
+        let rewrite = format!("run `orca-offload abandon {batch}` and prepare a new handoff");
         let metadata = request.symlink_metadata()?;
         ensure!(
             metadata.is_file() && metadata.len() <= 64000,
-            "expected a regular checkpoint note under 64 KB"
+            "expected a regular checkpoint note under 64 KB; {rewrite}"
         );
         let mut text = String::new();
         OpenOptions::new()
@@ -1311,15 +1533,23 @@ fn checkpoint(config: &Value, item: &Value, dir: &Path, base: &str) -> Result<bo
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&request)?
             .take(64001)
-            .read_to_string(&mut text)?;
+            .read_to_string(&mut text)
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::InvalidData {
+                    anyhow::anyhow!("checkpoint note is not valid UTF-8 text; {rewrite}")
+                } else {
+                    error.into()
+                }
+            })?;
         ensure!(
             !text.trim().is_empty() && text.len() <= 64000 && !text.contains('\0'),
-            "invalid checkpoint"
+            "invalid checkpoint: the note is empty, over 64 KB or contains NUL; {rewrite}"
         );
         let mut stable = NamedTempFile::new_in(dir)?;
         std::io::Write::write_all(&mut stable, text.as_bytes())?;
         stable.as_file().sync_all()?;
         stable.persist(&note)?;
+        remove_attempt(item, dir);
         // Finish the exact archive, including quota and integrity checks, while the
         // source session can still recover from a snapshot or local disk failure.
         let staged_archive = NamedTempFile::new_in(dir)?;
@@ -1329,10 +1559,6 @@ fn checkpoint(config: &Value, item: &Value, dir: &Path, base: &str) -> Result<bo
         review::prepare(dir, &identity, config, item)?;
         return Ok(false);
     }
-    ensure!(
-        source_agent(item, &source_terminals(item)?)? == identity,
-        "source session changed before close"
-    );
     validate_source(item)?;
     if config.get("orca_environment").is_some() {
         // Last point where a full receiver costs nothing: the upload reserves
@@ -1340,20 +1566,32 @@ fn checkpoint(config: &Value, item: &Value, dir: &Path, base: &str) -> Result<bo
         let size = fs::metadata(dir.join("snapshot.zip")).map(|m| m.len()).ok();
         pairing::require_capacity(config, size)?;
     }
+    // The full comparison above can take minutes on a large repository. Look
+    // once more, cheaply, so a prompt given meanwhile is not killed mid-turn
+    // and its edits are not silently left behind.
+    wait_for_source_idle(handle, 30_000).with_context(|| format!("The source agent is working again after approval; source left open and nothing transferred. Let it finish, then choose Retry. If it changed files, run `orca-offload abandon {batch}` and prepare a new handoff"))?;
+    review::still_matches(item, dir)?;
+    ensure!(
+        source_agent(item, &source_terminals(item)?)? == identity,
+        "source session changed before close; {restarted}"
+    );
     save(&intent, &identity)?;
-    let result = orca(&["terminal", "close", "--terminal", handle])?;
+    let unconfirmed = format!("Inspect the source terminal, then choose Retry: a reviewed session that is gone is treated as closed. To give up run `orca-offload abandon {batch}`");
+    let result = orca(&["terminal", "close", "--terminal", handle])
+        .with_context(|| format!("The source close reply was lost. {unconfirmed}"))?;
     let close = &result["close"];
     ensure!(
         close["handle"] == handle
             && close["ptyKilled"] == true
             && close["ptyStopVerdict"].is_null(),
-        "source PTY stop is unconfirmed; inspect the source before retrying"
+        "source PTY stop is unconfirmed. {unconfirmed}"
     );
     save(&receipt, close)?;
-    ensure!(
-        source_cleared(&source_terminals(item)?),
-        "source still has the selected terminal or an agent session after close"
-    );
+    // The stop is confirmed and recorded. A pane Orca restored afterwards is a new
+    // process; failing here would strand a closed source with nothing transferred.
+    if !source_terminals(item).is_ok_and(|rows| source_cleared(&rows)) {
+        *warning = Some(later_session);
+    }
     Ok(true)
 }
 fn work(batch: &Path, queued: bool) -> Result<()> {
@@ -1428,7 +1666,12 @@ fn work(batch: &Path, queued: bool) -> Result<()> {
             ) {
                 validate_source(item)?;
                 check_destination_agent(&c, item)?;
-                if !checkpoint(&c, item, &dir, string(&s, "base")?)? {
+                let mut warning = None;
+                let closed = checkpoint(&c, item, &dir, string(&s, "base")?, &mut warning)?;
+                if let Some(warning) = warning {
+                    s["source_warning"] = json!(warning);
+                }
+                if !closed {
                     s["phase"] = json!("awaiting-review");
                     s["next_step"] = json!(format!("On the source, choose Review checkpoints or run orca-offload review {}. Source remains open; nothing has been transferred.", batch.file_name().unwrap().to_string_lossy()));
                     if let Some(obj) = s.as_object_mut() {
@@ -1457,11 +1700,16 @@ fn work(batch: &Path, queued: bool) -> Result<()> {
                 }
                 s["bytes"] = json!(p.metadata()?.len());
                 s["phase"] = json!("snapshotted");
+                // Abandon reads this: until the upload is attempted, the
+                // destination cannot have launched anything for this transfer.
+                s["transfer"] = json!("not-started");
                 save(&record, &s)?;
             }
             let started = Instant::now();
             review::require_approval(&dir, &c, item)?;
-            let r: Value = serde_json::from_slice(&remote(
+            s["transfer"] = json!("started");
+            save(&record, &s)?;
+            let reply = remote(
                 &c,
                 &[
                     "_receive",
@@ -1471,7 +1719,14 @@ fn work(batch: &Path, queued: bool) -> Result<()> {
                     &hash(File::open(&p)?)?,
                 ],
                 Some(File::open(&p)?),
-            )?)?;
+            );
+            if reply
+                .as_ref()
+                .is_err_and(|error| abandon::receive_never_ran(&c, error))
+            {
+                s["transfer"] = json!("not-started");
+            }
+            let r: Value = serde_json::from_slice(&reply?)?;
             ensure!(r["phase"] == "launched", "missing launch acknowledgement");
             s["workspace"] = r["workspace"].clone();
             s["worktree_id"] = r["worktree_id"].clone();
@@ -1486,6 +1741,11 @@ fn work(batch: &Path, queued: bool) -> Result<()> {
         })();
         if let Err(e) = result {
             s["error"] = json!(clean(&format!("{e:#}")));
+            // Advice saved for an earlier state is stale once a pass fails;
+            // the error names its own next step.
+            if let Some(record) = s.as_object_mut() {
+                record.remove("next_step");
+            }
         }
         save(&record, &s)?;
     }
@@ -1609,7 +1869,15 @@ fn validate_cli(cmd: &str, values: &[String]) -> Result<()> {
         "_base" => values.len() == 3,
         "_agent-doctor" => values.len() == 1 && matches!(values[0].as_str(), "codex" | "claude"),
         "_receive" => values.len() == 4,
-        "abandon" => values.len() == 1 && valid_id(&values[0]).is_ok(),
+        "abandon" => {
+            valid_id(values.first().map(String::as_str).unwrap_or_default()).is_ok()
+                && (values.len() == 1 || (values.len() == 2 && values[1] == "--force"))
+        }
+        "_abandon-transfer" => {
+            values.len() == 2
+                && valid_id(&values[0]).is_ok()
+                && matches!(values[1].as_str(), "check" | "commit")
+        }
         "retry" | "review" => {
             values.len() <= 1 && values.iter().all(|value| valid_id(value).is_ok())
         }
@@ -1769,10 +2037,10 @@ fn queue_or_preview(mut c: Value, dry_run: bool) -> Result<()> {
                 let previous = if r.exists() { load(&r)? } else { Value::Null };
                 // Refusal is terminal for this item, including in a mixed batch.
                 // It cannot strand an open source behind another completed item.
+                // A fresh handoff verifies a live agent again, so this holds
+                // even when the declined item's source close was requested.
                 let declined = previous["phase"] == "review-declined"
-                    && transfer.join("review-declined.json").is_file()
-                    && !transfer.join("close-requested.json").try_exists()?
-                    && !transfer.join("close-confirmed.json").try_exists()?;
+                    && transfer.join("review-declined.json").is_file();
                 ensure!(
                     previous["phase"] == "launched" || declined,
                     "existing batch owns this workspace: {}",
@@ -1814,7 +2082,7 @@ fn main_command() -> Result<()> {
     let batches = state.join("batches");
     match cmd {
         "--help" | "-h" => println!(
-            "orca-offload --version | --revision | pair ENVIRONMENT ABS_RECEIVER_DIRECTORY | pair --clear | setup | offload-here | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | doctor --paired [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] [--agent codex|claude] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | review [ID] | status [ID] [--json] | retry [ID] | abandon ID"
+            "orca-offload --version | --revision | pair ENVIRONMENT ABS_RECEIVER_DIRECTORY | pair --clear | setup | offload-here | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | doctor --paired [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] [--agent codex|claude] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | review [ID] | status [ID] [--json] | retry [ID] | abandon ID [--force]"
         ),
         "--revision" => println!("{}", setup::revision()),
         "pair" => pairing::pair(&args[1..])?,
@@ -1856,29 +2124,8 @@ fn main_command() -> Result<()> {
             let c = load(Path::new(arg()?))?;
             queue_or_preview(c, cmd == "preview")?;
         }
-        "abandon" => {
-            let batch_id = valid_id(arg()?)?;
-            let dir = batches.join(batch_id);
-            let _admission = lock(&state.join("batches.lock"))?;
-            let worker = OpenOptions::new().create(true).append(true).open(dir.join("worker.lock"))?;
-            FileExt::try_lock_exclusive(&worker).context("batch is still running; retry after it finishes")?;
-            let config = load(&dir.join("config.json"))?;
-            let mut unfinished = 0;
-            for item in list(&config, "workspaces")? {
-                let transfer = dir.join(valid_id(string(item, "id")?)?);
-                let record = load(&transfer.join("state.json"))?;
-                if record["phase"] == "launched" { continue; }
-                unfinished += 1;
-                ensure!(matches!(record["phase"].as_str(), Some("queued" | "checkpointing" | "awaiting-review" | "review-declined"))
-                    && (record["error"].is_string() || record["phase"] == "awaiting-review")
-                    && !transfer.join("close-requested.json").try_exists()?
-                    && !transfer.join("close-confirmed.json").try_exists()?,
-                    "abandon requires every unfinished item to be pending or failed before any source close request");
-            }
-            ensure!(unfinished > 0, "batch is already complete");
-            save(&dir.join("abandoned.json"), &json!({"batch_id": batch_id}))?;
-            println!("Abandoned batch {batch_id}");
-        }
+        "abandon" => abandon::run(&state, &args[1..])?,
+        "_abandon-transfer" => println!("{}", abandon::destination_transfer(&args[1..])?),
         "retry" | "status" | "review" => {
             let name = match args[1..].iter().find(|a| a.as_str() != "--json") {
                 Some(x) => x.clone(),

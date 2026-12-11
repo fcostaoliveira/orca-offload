@@ -132,7 +132,7 @@ with `preview CONFIG` and `start CONFIG`. Paired and SSH fields cannot be mixed.
 
 Approval is bound to the exact checkpoint and snapshot digests and source session.
 Neither Preview nor Retry approves a checkpoint. To correct a note, changed
-source files, abandon the batch before any source close request and start a fresh
+source files, abandon the batch and start a fresh
 one; do not edit an approval file. A declined item is terminal and releases its
 workspace for a fresh handoff even if other items in the batch were approved.
 For a changed source in a partially completed batch, Review checkpoints and

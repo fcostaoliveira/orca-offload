@@ -23,8 +23,23 @@ def append(name, value):
         print(value, file=output)
 
 
+def fail(message, data=None, status=1):
+    """Orca's failure envelope. Status 0 models a CLI that reports ok:false."""
+    print(json.dumps({"id": "fixture-request", "ok": False,
+                      "error": {"code": "fixture_error", "message": message, "data": data or {}}}))
+    sys.exit(status)
+
+
+def count(name):
+    append(name, "x")
+    return len((fixture / name).read_text().splitlines())
+
+
 def main():
     active = fixture / "selected-worktree"
+    unsuccessful = settings.get("unsuccessful")
+    if unsuccessful and list(command) == unsuccessful["command"]:
+        fail(unsuccessful["message"], status=0)
     if command == ("repo", "show"):
         selector = option("--repo")
         return {"repo": {"id": selector.split(":", 1)[1], "path": settings["repos"][selector]}}
@@ -52,6 +67,9 @@ def main():
             idle = workspace in settings.get("idleWorktrees", [])
             if not closed.exists() and not idle:
                 rows.append(terminal)
+            elif closed.exists() and settings.get("respawnAfterClose"):
+                # Orca restored the pane: same handle, a different process.
+                rows.append(dict(terminal, ptyId="respawn-pty", incarnationId="respawn-incarnation"))
             if settings.get("extraShell"):
                 rows.append(dict(terminal, handle="shell", agentIdentity=None))
         inventory = {"terminals": rows, "totalCount": len(rows), "truncated": False,
@@ -60,34 +78,61 @@ def main():
         return inventory
     if command == ("terminal", "wait"):
         (fixture / "waited").touch()
+        number = count("waits")
+        change = settings.get("mutateOnWait")
+        if change and number == change["n"]:
+            Path(change["path"]).write_text(change["text"])
+        busy = number >= settings.get("busyFromWait", float("inf"))
         return {"wait": {"handle": option("--terminal"), "condition": "tui-idle",
-                         "satisfied": settings.get("waitSatisfied", True),
-                         "blockedReason": settings.get("blockedReason"),
+                         "satisfied": settings.get("waitSatisfied", True) and not busy,
+                         "blockedReason": "working" if busy else settings.get("blockedReason"),
                          "status": "running", "exitCode": None}}
     if command == ("terminal", "send"):
         # Checkpoint requests are submitted as the user's prompt, never mailed:
         # agents refuse instructions that arrive only in a tool result.
         assert "--enter" in arguments
-        append("sent", option("--terminal"))
+        # Proof of a started turn is requested on every checkpoint prompt.
+        assert int(option("--wait-submit")) > 0
         body = option("--text")
         note_path = re.search(r"absolute path: (.+?handoff.md)", body)[1]
+        started = {"requestId": "fixture-prompt", "provider": "fixture", "observation": "turn_started",
+                   "stages": ["input_accepted", "submitted", "turn_started"]}
+        if "--retry-request" in arguments:
+            # A reissued request replays the earlier result; nothing is typed again.
+            append("send-retries", option("--retry-request"))
+            assert option("--retry-request") == "fixture-retry-1" and settings.get("ambiguousSend")
+            return {"send": {"handle": option("--terminal"), "accepted": True, "prompt": started}}
+        append("sent", option("--terminal"))
         if settings.get("loseCheckpointReply"):
             sys.exit("Fixture checkpoint acknowledgement lost")
         if settings.get("rejectCheckpointPrompt"):
             return {"send": {"handle": option("--terminal"), "accepted": False}}
         note = Path(note_path)
+        if settings.get("noTurnStart"):
+            # The text is in the prompt box; no turn was observed.
+            return {"send": {"handle": option("--terminal"), "accepted": True,
+                             "prompt": dict(started, stages=["input_accepted"], observation="timeout")}}
+        if settings.get("skipNote"):
+            return {"send": {"handle": option("--terminal"), "accepted": True, "prompt": started}}
+        if settings.get("checkpointNoteHex"):
+            note.write_bytes(bytes.fromhex(settings["checkpointNoteHex"]))
+            return {"send": {"handle": option("--terminal"), "accepted": True, "prompt": started}}
         if settings.get("checkpointNoteKind") == "symlink":
             target = fixture / "harmless-note"
             target.write_text("Harmless fixture checkpoint")
             note.symlink_to(target)
         else:
             note.write_text(settings.get("checkpointNote", "Continue the fixture task and verify the binary changes."))
-        return {"send": {"handle": option("--terminal"), "accepted": True}}
+        if settings.get("ambiguousSend"):
+            fail("Fixture transport dropped the send reply", {"orchestrationRequestId": "fixture-retry-1"})
+        return {"send": {"handle": option("--terminal"), "accepted": True, "prompt": started}}
     if command == ("terminal", "close"):
         append("closed", option("--terminal"))
         killed = settings.get("ptyKilled", True)
         if killed:
             (fixture / ("closed-" + hashlib.sha256(active.read_bytes()).hexdigest())).touch()
+        if settings.get("loseCloseReply"):
+            sys.exit("Fixture close acknowledgement lost")
         return {"close": {"handle": option("--terminal"), "ptyKilled": killed,
                           "ptyStopVerdict": settings.get("ptyStopVerdict")}}
     if command == ("worktree", "create"):

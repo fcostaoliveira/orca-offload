@@ -13,6 +13,7 @@ const calls = [
   ['--revision'], ['_repos'], ['_paired-doctor'], ['_agent-doctor', 'codex'],
   ['_base', 'fixture', '/fixture', 'c'.repeat(40)], ['_probe'],
   ['_receive', id, 'fixture', '/fixture', hash],
+  ['_abandon-transfer', id, 'check'],
 ]
 const input = args => ['_probe', '_receive'].includes(args[0]) ? id : undefined
 
