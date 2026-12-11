@@ -91,8 +91,13 @@ def main():
         # Checkpoint requests are submitted as the user's prompt, never mailed:
         # agents refuse instructions that arrive only in a tool result.
         assert "--enter" in arguments
-        # Proof of a started turn is requested on every checkpoint prompt.
-        assert int(option("--wait-submit")) > 0
+        # The native helper must request proof of a started turn on every
+        # checkpoint prompt. The historical offload.py reference predates that
+        # Orca contract and is exercised only against this fixture.
+        if (fixture / "native-helper").exists():
+            assert int(option("--wait-submit")) > 0
+        else:
+            assert "--wait-submit" not in arguments
         body = option("--text")
         note_path = re.search(r"absolute path: (.+?handoff.md)", body)[1]
         started = {"requestId": "fixture-prompt", "provider": "fixture", "observation": "turn_started",
