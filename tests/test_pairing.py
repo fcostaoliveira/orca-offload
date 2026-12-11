@@ -368,3 +368,31 @@ class PairingTests(unittest.TestCase):
         self.assertIn("running receiver predates this build", error)
         self.assertIn("orca plugin dev load", error)
         self.assertFalse((self.root / "closed").exists())
+
+    def fail_requests(self, op, times, job=None):
+        """Make the simulated Orca lose `times` requests of one kind, optionally only for a job running `job`."""
+        text = self.orca.read_text()
+        hook = '        data = json.loads(option("--data"))\n'
+        self.assertEqual(text.count(hook), 1)
+        if "fail-paired-op" not in text:
+            self.orca.write_text(text.replace(hook, hook + f"""        fault = fixture / "fail-paired-op"
+        if fault.exists():
+            fault_op, fault_left, fault_job = json.loads(fault.read_text())
+            fault_spec = Path({str(self.server_home)!r}) / ".orca-offload/paired/jobs" / str(data.get("id")) / "request.json"
+            if data["op"] == fault_op and fault_left and (
+                    not fault_job or fault_spec.exists() and fault_job in fault_spec.read_text()):
+                fault.write_text(json.dumps([fault_op, fault_left - 1, fault_job]))
+                sys.exit("Simulated transient relay failure")
+"""))
+        (self.root / "fail-paired-op").write_text(json.dumps([op, times, job]))
+
+    def test_one_lost_status_request_is_not_reported_as_an_old_receiver(self):
+        self.fail_requests("status", 1)
+        self.cli("pair", "Mac mini", RECEIVER)
+        self.assertEqual(json.loads((self.root / "fail-paired-op").read_text())[1], 0)
+        self.assertTrue((self.client_home / ".orca-offload/paired-destination.json").exists())
+        # The capacity check before the source closes survives one loss too.
+        self.fail_requests("status", 1)
+        batch = self.start()
+        rows = self.wait(batch, lambda rows: any(row.get("error") or row["phase"] == "launched" for row in rows))
+        self.assertEqual(next(iter(rows.values()))["phase"], "launched", rows)

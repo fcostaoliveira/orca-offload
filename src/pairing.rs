@@ -163,6 +163,8 @@ fn mib(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / (1 << 20) as f64)
 }
 
+const STATUS_ATTEMPTS: u32 = 4;
+
 // Ask the running receiver what it is and how much quota is left. `size` is the
 // upload to plan for; without it the receiver assumes its readiness default.
 fn receiver_status(c: &Value, size: Option<u64>) -> Result<Value> {
@@ -170,7 +172,17 @@ fn receiver_status(c: &Value, size: Option<u64>) -> Result<Value> {
     if let Some(size) = size {
         request["size"] = json!(size);
     }
-    rpc(c, request)
+    // Read-only, so a request lost in transit is repeated. Otherwise one relay
+    // hiccup would read as a receiver that lacks this operation.
+    let mut attempt = 1;
+    loop {
+        match rpc(c, request.clone()) {
+            Ok(status) => return Ok(status),
+            Err(error) if attempt == STATUS_ATTEMPTS => return Err(error),
+            Err(_) => std::thread::sleep(Duration::from_millis(250 << attempt)),
+        }
+        attempt += 1;
+    }
 }
 
 // The receiver computes both figures from its own reservation rules. They are
