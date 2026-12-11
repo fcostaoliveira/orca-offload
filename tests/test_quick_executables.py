@@ -187,6 +187,109 @@ class QuickWorker(unittest.TestCase):
 
 
 @unittest.skipUnless(BINARY, "requires native helper")
+class QuickGitEnvironment(unittest.TestCase):
+    """Git's own environment must not select programs or repositories."""
+    setUp = test_offload.OffloadTests.setUp
+    command = test_offload.OffloadTests.command
+    git = test_offload.OffloadTests.git
+    cli = test_offload.OffloadTests.cli
+    write_config = test_offload.OffloadTests.write_config
+
+    def prepare(self):
+        self.env["ORCA_CLI_COMMAND"] = str(self.orca)
+        self.cli("mobile-actions", "--prepare")
+        return self.client_home / ".orca-offload/executables.json"
+
+    def harmless_program(self):
+        marker = self.root / "unpinned-program-ran"
+        program = self.root / "unpinned program.sh"
+        program.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+        program.chmod(0o755)
+        return marker, f"'{program}'"
+
+    def test_pinned_command_ignores_programs_named_by_git_environment(self):
+        profile = self.prepare()
+        marker, program = self.harmless_program()
+        config = self.root / "ambient gitconfig"
+        config.write_text(f"[core]\n\tfsmonitor = {program}\n")
+        xdg = self.root / "xdg"
+        (xdg / "git").mkdir(parents=True)
+        (xdg / "git/config").write_text(config.read_text())
+        for ambient in (
+            dict(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.fsmonitor", GIT_CONFIG_VALUE_0=program),
+            dict(GIT_CONFIG_PARAMETERS="'" + f"core.fsmonitor={program}".replace("'", "'\\''") + "'"),
+            dict(GIT_CONFIG_GLOBAL=str(config)),
+            dict(GIT_CONFIG_SYSTEM=str(config), GIT_CONFIG_NOSYSTEM="0"),
+            dict(XDG_CONFIG_HOME=str(xdg)),
+        ):
+            with self.subTest(ambient=sorted(ambient)):
+                env = dict(self.env, **ambient)
+                if "GIT_CONFIG_GLOBAL" not in ambient:
+                    del env["GIT_CONFIG_GLOBAL"]
+                # The fixture is live: plain Git does run the program.
+                subprocess.run(["git", "-C", str(self.source), "status"], env=env, capture_output=True)
+                self.assertTrue(marker.exists(), "fixture did not exercise Git's program lookup")
+                marker.unlink()
+                result = subprocess.run([*self.program, "_quick", str(profile), "preview", str(self.config)],
+                                        env=env, capture_output=True, timeout=25)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                self.assertFalse(marker.exists())
+
+    def test_repository_selecting_environment_cannot_redirect_the_snapshot(self):
+        other = self.root / "other"
+        self.git(self.root, "clone", str(self.source), str(other))
+        self.git(other, "remote", "set-url", "origin", str(self.source))
+        self.git(other, "reset", "--hard", "HEAD~1")
+        def report(output):
+            # The measured link speed differs between runs.
+            return [line for line in output.decode().splitlines() if not line.startswith("Batch:")]
+
+        expected = report(self.cli("preview", self.config).stdout)
+        self.assertTrue(any("story" in line for line in expected), expected)
+        profile = self.prepare()
+        ambient = dict(self.env, GIT_DIR=str(other / ".git"), GIT_WORK_TREE=str(other),
+                       GIT_INDEX_FILE=str(other / ".git/index"), GIT_COMMON_DIR=str(other / ".git"),
+                       GIT_OBJECT_DIRECTORY=str(other / ".git/objects"), GIT_NAMESPACE="fixture")
+        # With or without pinning, the configured source is the repository read.
+        for prefix in ([], ["_quick", str(profile)]):
+            with self.subTest(pinned=bool(prefix)):
+                result = subprocess.run([*self.program, *prefix, "preview", str(self.config)],
+                                        env=ambient, capture_output=True, timeout=25)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                self.assertEqual(report(result.stdout), expected)
+
+    def test_unpinned_command_drops_injected_configuration_only(self):
+        marker, program = self.harmless_program()
+        env = dict(self.env, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.fsmonitor",
+                   GIT_CONFIG_VALUE_0=program)
+        result = subprocess.run([*self.program, "preview", str(self.config)], env=env,
+                                capture_output=True, timeout=25)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertFalse(marker.exists())
+
+    def test_stale_required_pin_names_the_tool_and_the_refresh_command(self):
+        profile = self.prepare()
+        value = json.loads(profile.read_text())
+        original = value["tools"]["git"]
+        value["tools"]["git"] = "/opt/old-git/bin/git"
+        profile.write_text(json.dumps(value))
+        result = self.cli("_quick", profile, "preview", self.config, success=False)
+        message = result.stderr.decode()
+        self.assertIn("git executable pinned for Quick Commands is missing", message)
+        self.assertIn("/opt/old-git/bin/git", message)
+        self.assertIn("mobile-actions --refresh-executables", message)
+        self.assertNotIn("os error 2", message)
+        # The upgrade path (mobile-actions --install calls the same preparation)
+        # repairs the stale pin and keeps every working one.
+        self.cli("mobile-actions", "--prepare")
+        repaired = json.loads(profile.read_text())
+        self.assertEqual(repaired["tools"]["git"], original)
+        value["tools"]["git"] = original
+        self.assertEqual(repaired, value)
+        self.cli("_quick", profile, "preview", self.config)
+
+
+@unittest.skipUnless(BINARY, "requires native helper")
 class QuickReleaseInstall(unittest.TestCase):
     setUp = test_release_install.ReleaseInstall.setUp
     serve = test_mobile.Mobile.serve
@@ -231,3 +334,10 @@ class QuickReleaseInstall(unittest.TestCase):
         install()
         self.assertEqual(json.loads(profile_path.read_text()), profile)
         self.assertEqual(self.commands, expected)
+        # A pin that stopped existing is refreshed by the next upgrade; the
+        # others are still the earlier trust decision.
+        orca.unlink()
+        install()
+        refreshed = json.loads(profile_path.read_text())
+        self.assertEqual(refreshed["tools"]["orca"], str(alternative))
+        self.assertEqual(dict(refreshed, tools=dict(refreshed["tools"], orca=str(orca))), profile)
