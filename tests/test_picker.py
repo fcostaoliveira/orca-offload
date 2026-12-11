@@ -1,6 +1,7 @@
 """Picker acceptance checks against the native source and receiver, using real Git."""
 import json
 import os
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -91,10 +92,56 @@ class PickerTests(unittest.TestCase):
     def test_local_origin_is_never_cloned_on_the_destination(self):
         self.git(self.repo, "remote", "set-url", "origin", "unmatched")
         r = self.pick("1\ny\n", success=False)
-        self.assertIn("clones only network origins", r.stderr.decode())
-        self.assertIn("no clone yet", r.stdout.decode())
+        errors = r.stderr.decode()
+        self.assertIn("register a clone with the same origin", errors)
+        self.assertIn("clones only network origins", errors)
+        self.assertNotIn("no clone yet", r.stdout.decode())
         self.assertFalse(self.output.exists())
         self.assertFalse((self.root / "repo-adds").exists())
+
+    def test_workspaces_of_one_origin_share_one_destination_clone(self):
+        target = self.without_destination_clone()
+        self.git(self.root, "clone", str(self.repo), str(target))
+        self.git(target, "remote", "set-url", "origin", self.ORIGIN)
+        second = self.root / "second worktree"
+        self.git(self.source, "worktree", "add", "--detach", str(second))
+        self.settings["worktrees"].append(str(second))
+        output = self.pick("1,2\ny\n\n").stdout.decode()
+        self.assertEqual(output.count("[y/N]"), 1)
+        items = json.loads(self.output.read_text())["workspaces"]
+        self.assertEqual([i["remote_repo_id"] for i in items], ["added", "added"])
+        self.assertEqual(len((self.root / "repo-adds").read_text().splitlines()), 1)
+
+    def clone_directly(self, origin, location):
+        env = dict(self.env, HOME=str(self.server_home))
+        return subprocess.run([os.environ["OFFLOAD_TEST_BINARY"], "_clone", origin, location],
+                              env=env, capture_output=True, timeout=60)
+
+    def test_destination_clone_refuses_redirected_or_autoloaded_locations(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (self.server_home / "link").symlink_to(outside)
+        r = self.clone_directly(self.ORIGIN, "link/repo")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(b"is not a directory", r.stderr)
+        for location in ["bin", "Library/LaunchAgents/x", "a/./b", ".ssh/x"]:
+            with self.subTest(location=location):
+                r = self.clone_directly(self.ORIGIN, location)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(b"clone location" if location != "bin" and not location.startswith("Library")
+                              else b"load or run automatically", r.stderr)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(sorted(p.name for p in self.server_home.iterdir()), ["link"])
+
+    def test_failed_destination_clone_removes_the_directories_it_made(self):
+        r = self.clone_directly(self.ORIGIN, "new parent/deeper/repo")
+        self.assertNotEqual(r.returncode, 0)
+        errors = r.stderr.decode()
+        self.assertIn("git clone of", errors)
+        # Retried over SSH once, then explained.
+        self.assertIn("git@example.invalid:fixture.git", errors)
+        self.assertIn("known_hosts", errors)
+        self.assertEqual(list(self.server_home.iterdir()), [])
 
     def test_unregistered_destination_clone_is_added_after_confirmation(self):
         target = self.without_destination_clone()
@@ -132,7 +179,8 @@ class PickerTests(unittest.TestCase):
         r = self.pick("1\ny\n", success=False)
         errors = r.stderr.decode()
         self.assertIn("could not clone this repository", errors)
-        self.assertIn("git clone failed", errors)
+        self.assertIn("git clone of", errors)
+        self.assertIn("Could not resolve host: example.invalid. Over", errors)
         self.assertFalse(target.exists())
         self.assertEqual(list(self.server_home.glob(".orca-offload-clone-*")), [])
         self.assertFalse(self.output.exists())

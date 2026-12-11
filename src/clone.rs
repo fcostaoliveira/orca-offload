@@ -10,7 +10,6 @@
 
 use super::*;
 use std::io::Write;
-use std::path::Component;
 use std::time::{Duration, Instant};
 
 /// The longest a destination clone may take, in seconds. The paired receiver
@@ -54,34 +53,41 @@ pub(crate) fn suggested_path(source: &Path) -> Result<String> {
     Ok(name.unwrap_or("orca-offload-clone").to_owned())
 }
 
+/// Directories whose contents the destination account loads or runs on its
+/// own, compared case-insensitively for case-insensitive volumes: ~/bin is put
+/// on PATH by common login profiles, and ~/Library holds LaunchAgents and other
+/// autoloaded macOS state. A clone may not create or enter them.
+const AUTOLOADED_TOP: &[&str] = &["bin", "sbin", "library", "applications", "system"];
+const AUTOLOADED_ANY: &[&str] = &["bin", "sbin"];
+
 /// A path below the destination's home made only of ordinary, visible names.
-/// Hidden directories such as ~/.ssh or ~/.config are refused.
+/// Hidden directories such as ~/.ssh or ~/.config are refused, and so are the
+/// directories in AUTOLOADED_TOP and AUTOLOADED_ANY. Validated by splitting on
+/// '/' exactly as the receiver does (receiver/bridge.mjs), so that '.' or empty
+/// parts are refused rather than normalized away.
 fn valid_relative(relative: &str) -> Result<PathBuf> {
-    let path = Path::new(relative);
-    let parts: Vec<_> = path.components().collect();
+    let parts: Vec<_> = relative.split('/').collect();
     ensure!(
-        !parts.is_empty()
-            && parts.len() <= MAX_COMPONENTS
-            && relative.len() <= 1024
-            && !relative.ends_with('/')
-            && !relative.contains("//"),
-        "invalid clone location"
+        parts.len() <= MAX_COMPONENTS && relative.len() <= 1024,
+        "the clone location is too long"
     );
-    for part in parts {
-        let Component::Normal(name) = part else {
-            bail!("the clone location must be a plain path inside the destination home");
-        };
-        let name = name.to_str().context("invalid clone location")?;
+    for (index, name) in parts.iter().enumerate() {
         ensure!(
             name.len() <= 128
                 && name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
                 && name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._- ".contains(&b)),
-            "the clone location may only use letters, digits, '.', '_', '-' and spaces, and no name may start with '.'"
+            "the clone location must be a plain path inside the destination home, using letters, digits, '.', '_', '-' and spaces, with no name starting with '.'"
+        );
+        let lower = name.to_ascii_lowercase();
+        ensure!(
+            !AUTOLOADED_ANY.contains(&lower.as_str())
+                && !(index == 0 && AUTOLOADED_TOP.contains(&lower.as_str())),
+            "the destination does not clone into {name:?}, which the account may load or run automatically; choose another location"
         );
     }
-    Ok(path.to_owned())
+    Ok(PathBuf::from(relative))
 }
 
 /// Only network origins Git fetches over SSH or HTTPS. Local paths, file://,
@@ -138,23 +144,9 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let home = PathBuf::from(env::var_os("HOME").context("HOME is not set")?).canonicalize()?;
     let target = home.join(&relative);
     let shown = format!("~/{}", relative.display());
-    // Every existing parent must be a real directory inside the home, so a
-    // symlink cannot redirect the clone elsewhere.
-    let mut parent = home.clone();
-    for part in relative.parent().into_iter().flat_map(Path::components) {
-        parent.push(part);
-        match fs::symlink_metadata(&parent) {
-            Ok(meta) => ensure!(
-                meta.is_dir(),
-                "{} on the destination is not a directory; clone the repository yourself and add it in Orca",
-                clean(&parent.display().to_string())
-            ),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(&parent)?,
-            Err(error) => return Err(error.into()),
-        }
-    }
     match fs::symlink_metadata(&target) {
         Ok(meta) => {
+            parents(&home, &relative, false)?;
             // An earlier clone that was never registered, for example because
             // `orca repo add` failed, is reused. Anything else is left alone.
             let reusable = meta.is_dir()
@@ -168,11 +160,20 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
                 "{shown} already exists on the destination and is not a clone of this origin. Clone the repository there yourself and add it in Orca, then retry"
             );
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => clone_any(origin, &target)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let created = parents(&home, &relative, true)?;
+            if let Err(error) = clone_any(origin, &home, &relative) {
+                // Remove only the empty directories this call made, deepest first.
+                for dir in created.iter().rev() {
+                    let _ = fs::remove_dir(dir);
+                }
+                return Err(error);
+            }
+        }
         Err(error) => return Err(error.into()),
     }
     let path = target.to_str().context("non-UTF-8 clone location")?;
-    let repo = register(path).with_context(|| {
+    let repo = register(&target, path).with_context(|| {
         format!("cloned into {shown} on the destination, but could not add it to Orca; add it there with Orca's Add project, then retry")
     })?;
     println!(
@@ -182,9 +183,34 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// The same repository over the other transport: HTTPS for an SSH origin and
-/// SSH for an HTTPS one. A host often allows only one of them for this account,
-/// for example an SSH key not authorized for an organization's single sign-on.
+/// Checks that every parent of ~/RELATIVE is a real directory, not a symlink
+/// that could redirect the clone, creating missing ones when `create` is set.
+/// Returns the directories it created, outermost first.
+fn parents(home: &Path, relative: &Path, create: bool) -> Result<Vec<PathBuf>> {
+    let mut created = Vec::new();
+    let mut parent = home.to_owned();
+    for part in relative.parent().into_iter().flat_map(Path::components) {
+        parent.push(part);
+        match fs::symlink_metadata(&parent) {
+            Ok(meta) => ensure!(
+                meta.is_dir(),
+                "{} on the destination is not a directory; clone the repository yourself and add it in Orca",
+                clean(&parent.display().to_string())
+            ),
+            Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&parent)?;
+                created.push(parent.clone());
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(created)
+}
+
+/// The same forge repository over the other transport: HTTPS for
+/// `git@host:path` and `git@host:path` for HTTPS. A host often lets an account
+/// use only one of them, for example an SSH key that is not authorized for an
+/// organization's single sign-on while the HTTPS credential is.
 fn counterpart(origin: &str) -> Option<String> {
     let (host, path) = origin_key(origin)?;
     Some(if origin.starts_with("https://") {
@@ -194,35 +220,45 @@ fn counterpart(origin: &str) -> Option<String> {
     })
 }
 
-/// Clones `origin`, or its counterpart over the other transport if that fails.
-fn clone_any(origin: &str, target: &Path) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(CLONE_TIMEOUT_SECS - 30);
-    let first = match clone_into(origin, target, deadline) {
-        Ok(()) => return Ok(()),
-        Err(error) => error,
+const HINT: &str = "Check that the destination account can fetch this origin: its SSH key and known_hosts entry for the host, the key's single sign-on authorization, or its HTTPS credentials. Then retry";
+
+/// Clones `origin`, or its counterpart over the other transport if Git itself
+/// reports a failure. A timeout or a local error is not retried.
+fn clone_any(origin: &str, home: &Path, relative: &Path) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(CLONE_TIMEOUT_SECS - 60);
+    let first = match clone_into(origin, home, relative, deadline)? {
+        None => return Ok(()),
+        Some(failure) => failure,
     };
     let Some(other) = counterpart(origin).filter(|other| valid_origin(other).is_ok()) else {
-        return Err(first.context(HINT));
+        bail!("{first}. {HINT}");
     };
-    match clone_into(&other, target, deadline) {
-        Ok(()) => Ok(()),
-        Err(second) => bail!(
-            "{}; over {other:?} as well: {}. {HINT}",
-            clean(&format!("{first:#}")),
-            clean(&format!("{second:#}"))
-        ),
+    match clone_into(&other, home, relative, deadline)? {
+        None => Ok(()),
+        Some(second) => bail!("{first}. Over {other:?} as well: {second}. {HINT}"),
     }
 }
 
-const HINT: &str = "Check that the destination account can fetch this origin (for example its SSH key, its single sign-on authorization, or credentials for the host), then retry";
-
-/// Clones into a hidden sibling and renames it into place, so a failed or
-/// interrupted clone never leaves a partial repository at `target`.
-fn clone_into(origin: &str, target: &Path, deadline: Instant) -> Result<()> {
-    let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
-    ensure!(remaining > 0, "no time left to clone {origin:?}");
+/// Clones into a staging sibling and renames it into place, so a failed or
+/// interrupted clone never leaves a partial repository at the target. Returns
+/// Git's failure when the clone itself failed, and an error for anything else.
+fn clone_into(
+    origin: &str,
+    home: &Path,
+    relative: &Path,
+    deadline: Instant,
+) -> Result<Option<String>> {
+    let target = home.join(relative);
     let parent = target.parent().context("invalid clone location")?;
-    let staging = parent.join(format!(".orca-offload-clone-{}", id()));
+    let name = target.file_name().context("invalid clone location")?;
+    // Named after the target, so a retry removes what a killed run left.
+    let staging = parent.join(format!(
+        ".{}.orca-offload-clone",
+        name.to_str().context("invalid clone location")?
+    ));
+    remove_staging(&staging)?;
+    let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
+    ensure!(remaining > 0, "no time was left to clone {origin:?}");
     let mut cmd = executables::command("git");
     cmd.args([
         "-c",
@@ -244,36 +280,63 @@ fn clone_into(origin: &str, target: &Path, deadline: Instant) -> Result<()> {
     .env("SSH_ASKPASS_REQUIRE", "never")
     .env("GCM_INTERACTIVE", "never")
     .stdin(Stdio::null());
-    let result = rpc_output(&mut cmd, remaining);
-    let failure = match result {
-        Ok(reply) if reply.status.success() => None,
-        Ok(reply) => Some(format!(
-            "git clone failed ({}): {}",
-            reply.status,
-            clean(String::from_utf8_lossy(&reply.stderr).trim())
-        )),
-        Err(error) => Some(format!(
-            "git clone did not finish: {}",
-            clean(&format!("{error:#}"))
-        )),
+    let reply = match rpc_output(&mut cmd, remaining) {
+        Ok(reply) => reply,
+        Err(error) => {
+            let _ = remove_staging(&staging);
+            bail!(
+                "git clone of {origin:?} did not finish within {} minutes ({}). Clone it on the destination yourself, add it in Orca, then retry",
+                CLONE_TIMEOUT_SECS / 60,
+                clean(&format!("{error:#}"))
+            );
+        }
     };
-    if let Some(failure) = failure {
-        let _ = fs::remove_dir_all(&staging);
-        bail!("{failure}");
+    if !reply.status.success() {
+        let _ = remove_staging(&staging);
+        return Ok(Some(format!(
+            "git clone of {origin:?} failed ({}): {}",
+            reply.status,
+            // One line, so the source can show it, with Git's lines still apart.
+            clean(
+                &String::from_utf8_lossy(&reply.stderr)
+                    .trim()
+                    .replace('\n', " ")
+            )
+        )));
     }
-    if let Err(error) = fs::rename(&staging, target) {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(error).context("could not move the new clone into place");
+    // The clone took a while; check again that nothing redirected a parent.
+    let placed = parents(home, relative, false).and_then(|_| {
+        ensure!(
+            fs::symlink_metadata(&target).is_err(),
+            "something appeared at the clone location while cloning"
+        );
+        fs::rename(&staging, &target).context("could not move the new clone into place")
+    });
+    if let Err(error) = placed {
+        let _ = remove_staging(&staging);
+        return Err(error);
+    }
+    Ok(None)
+}
+
+fn remove_staging(staging: &Path) -> Result<()> {
+    match fs::symlink_metadata(staging) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(staging)?,
+        Ok(_) => fs::remove_file(staging)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
     Ok(())
 }
 
-/// Adds `path` to this host's Orca and returns its repository ID.
-fn register(path: &str) -> Result<String> {
+/// Adds `target` to this host's Orca, unless it is already there, and returns
+/// its repository ID. Orca's stored path is compared after resolving it.
+fn register(target: &Path, path: &str) -> Result<String> {
     let find = |listing: &Value| -> Option<String> {
         listing["repos"].as_array()?.iter().find_map(|repo| {
-            let same = repo["path"].as_str().map(Path::new) == Some(Path::new(path))
-                && repo["connectionId"].is_null();
+            let stored = Path::new(repo["path"].as_str()?);
+            let same = repo["connectionId"].is_null()
+                && (stored == target || stored.canonicalize().ok().as_deref() == Some(target));
             same.then(|| repo["id"].as_str().map(str::to_owned))
                 .flatten()
         })
@@ -286,6 +349,13 @@ fn register(path: &str) -> Result<String> {
     let id = find(&orca(&["repo", "list"])?).context("Orca did not list the added repository")?;
     valid_repo_id(&id)?;
     Ok(id)
+}
+
+/// Why `origin` cannot be cloned on a destination, if it cannot.
+pub(crate) fn unclonable(origin: &str) -> Option<String> {
+    valid_origin(origin)
+        .err()
+        .map(|error| clean(&error.to_string()))
 }
 
 /// Source side: asks before cloning `source`'s origin on the destination and
@@ -367,12 +437,10 @@ mod tests {
         let ssh = "git@github.com:redis-performance/json-agent-workspace.git";
         for same in [
             ssh,
+            "git@github.com:redis-performance/json-agent-workspace",
             "https://github.com/redis-performance/json-agent-workspace.git",
             "https://github.com/redis-performance/json-agent-workspace",
             "https://GitHub.com/redis-performance/json-agent-workspace/",
-            "ssh://github.com/redis-performance/json-agent-workspace.git",
-            "ssh://github.com:22/redis-performance/json-agent-workspace",
-            "github.com:redis-performance/json-agent-workspace",
         ] {
             assert!(same_origin(ssh, same), "{same}");
         }
@@ -381,10 +449,24 @@ mod tests {
             "https://github.com/redis-performance/other.git",
             "https://github.com/someone-else/json-agent-workspace.git",
             "http://github.com/redis-performance/json-agent-workspace.git",
+            "https://github.com:8443/redis-performance/json-agent-workspace.git",
+            "ssh://github.com/redis-performance/json-agent-workspace.git",
+            "ssh://github.com:2222/redis-performance/json-agent-workspace.git",
+            "alice@github.com:redis-performance/json-agent-workspace.git",
+            "github.com:redis-performance/json-agent-workspace.git",
+            "git@github.com:/redis-performance/json-agent-workspace.git",
+            "https://github.com/redis-performance//json-agent-workspace",
+            "https://github.com/redis-performance/x/../json-agent-workspace",
             "/home/fco/redislabs/json-agent-workspace",
         ] {
             assert!(!same_origin(ssh, other), "{other}");
         }
+        // Without a forge form, only the exact text matches.
+        assert!(same_origin("alice@host:proj.git", "alice@host:proj.git"));
+        assert!(!same_origin("alice@host:proj.git", "bob@host:proj.git"));
+        assert!(!same_origin("host:/srv/a", "host:srv/a"));
+        assert!(!same_origin("ssh://host:2222/a", "ssh://host/a"));
+        assert!(!same_origin("https://host/a", "host:a"));
         assert!(same_origin("/local/path", "/local/path"));
         assert!(!same_origin("/local/path", "/local/path/"));
         assert_eq!(
@@ -395,12 +477,25 @@ mod tests {
             counterpart("https://github.com/o/r").as_deref(),
             Some("git@github.com:o/r.git")
         );
-        assert_eq!(counterpart("/local/path"), None);
+        for none in [
+            "/local/path",
+            "https://h:8443/o/r",
+            "alice@host:proj",
+            "ssh://host/o/r",
+        ] {
+            assert_eq!(counterpart(none), None, "{none}");
+        }
     }
 
     #[test]
     fn clone_locations_stay_plain_and_inside_home() {
-        for ok in ["repo", "redislabs/json-agent-workspace", "a b/c-d_e.f"] {
+        for ok in [
+            "repo",
+            "redislabs/json-agent-workspace",
+            "a b/c-d_e.f",
+            "x/Library",
+            "binaries",
+        ] {
             assert!(valid_relative(ok).is_ok(), "{ok}");
         }
         for bad in [
@@ -418,6 +513,15 @@ mod tests {
             "a/b/c/d/e/f/g/h/i",
             "a\nb",
             "tab\there",
+            "a/./b",
+            "a/-b",
+            "bin",
+            "BIN",
+            "x/bin",
+            "sbin/x",
+            "Library/LaunchAgents/x",
+            "library",
+            "Applications/x",
         ] {
             assert!(valid_relative(bad).is_err(), "{bad:?}");
         }

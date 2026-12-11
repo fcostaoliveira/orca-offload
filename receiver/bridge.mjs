@@ -146,7 +146,14 @@ export function validateCall(args, input) {
   if (args[0] === '_agent-doctor') assert(['codex', 'claude'].includes(args[1]), 'Unsupported agent')
   // The helper validates the origin and location fully; refuse option-like
   // arguments here as well.
-  if (args[0] === '_clone') assert(!args[1].startsWith('-') && /^[A-Za-z0-9][A-Za-z0-9._ \/-]{0,1023}$/.test(args[2]) && !args[2].split('/').some(n => n === '' || n.startsWith('.')), 'Invalid clone request')
+  // Mirrors valid_relative in src/clone.rs, including the autoloaded directories.
+  if (args[0] === '_clone') {
+    const parts = args[2].split('/'), lower = parts.map(n => n.toLowerCase())
+    assert(!args[1].startsWith('-') && /^[A-Za-z0-9][A-Za-z0-9._ \/-]{0,1023}$/.test(args[2]) &&
+      !parts.some(n => n === '' || !/^[A-Za-z0-9]/.test(n)) &&
+      !lower.some(n => ['bin', 'sbin'].includes(n)) &&
+      !['bin', 'sbin', 'library', 'applications', 'system'].includes(lower[0]), 'Invalid clone request')
+  }
   if (args[0] === '_abandon-transfer') assert(validId.test(args[1]) && ['check', 'commit'].includes(args[2]), 'Invalid transfer identity')
   assert(Boolean(input) === ['_probe', '_receive'].includes(args[0]), 'Unexpected or missing input upload')
   if (input) assert(typeof input === 'string' && validId.test(input), 'Invalid upload ID')

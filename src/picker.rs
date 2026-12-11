@@ -144,7 +144,13 @@ fn candidate(source: &Path, repos: &[Value], terminals: &[Value]) -> Result<Cand
         })
         .cloned()
         .collect();
-    // No match is offered as a clone on the destination once selected.
+    // No match is offered as a clone on the destination once selected, when
+    // the destination can clone this origin at all.
+    if matches.is_empty() {
+        if let Some(reason) = crate::clone::unclonable(&origin) {
+            bail!("register a clone with the same origin on the destination ({reason})");
+        }
+    }
     Ok(Candidate {
         item,
         repos: matches,
@@ -290,13 +296,26 @@ pub(super) fn select_config(config: &mut Value, selection: Selection<'_>) -> Res
         }
     };
     let mut selected = Vec::new();
+    // Workspaces of one origin share the clone made for the first of them.
+    let mut cloned: Vec<Value> = Vec::new();
     for c in candidates {
         let mut item = c.item.clone();
         let repos = if c.repos.is_empty() {
-            vec![crate::clone::offer(
-                config,
-                Path::new(string(&item, "source")?),
-            )?]
+            let source = Path::new(string(&item, "source")?);
+            let origin = transfer_origin(source)?;
+            let earlier = cloned.iter().find(|repo| {
+                repo["origin"]
+                    .as_str()
+                    .is_some_and(|o| same_origin(o, &origin))
+            });
+            match earlier {
+                Some(repo) => vec![repo.clone()],
+                None => {
+                    let repo = crate::clone::offer(config, source)?;
+                    cloned.push(repo.clone());
+                    vec![repo]
+                }
+            }
         } else {
             c.repos
         };

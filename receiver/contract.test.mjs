@@ -56,11 +56,13 @@ test('allowed command arity and input requirements match the native CLI', () => 
 })
 
 test('clone requests refuse option-like origins and hidden or escaping locations', () => {
-  assert.doesNotThrow(() => validateCall(['_clone', 'https://github.com/owner/repo.git', 'a b/repo-1.x']))
+  assert.doesNotThrow(() => validateCall(['_clone', 'https://github.com/owner/repo.git', 'a b/repo-1.x/Library/binaries']))
   for (const [origin, location] of [
     ['--upload-pack=x', 'repo'], ['git@github.com:o/r', '../repo'], ['git@github.com:o/r', '/abs'],
     ['git@github.com:o/r', '.ssh/x'], ['git@github.com:o/r', 'a/.git'], ['git@github.com:o/r', 'a//b'],
     ['git@github.com:o/r', 'a/'], ['git@github.com:o/r', 'a\nb'],
+    ['git@github.com:o/r', 'a/./b'], ['git@github.com:o/r', 'a/-b'], ['git@github.com:o/r', 'bin'],
+    ['git@github.com:o/r', 'x/BIN'], ['git@github.com:o/r', 'Library/LaunchAgents/x'], ['git@github.com:o/r', 'applications'],
   ]) assert.throws(() => validateCall(['_clone', origin, location]), /Invalid clone request/, location)
 })
 

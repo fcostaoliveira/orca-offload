@@ -244,7 +244,7 @@ fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> {
         &mut cmd,
         match args.first() {
             Some(&"_receive") => 1800,
-            Some(&"_clone") => clone::CLONE_TIMEOUT_SECS,
+            Some(&"_clone") => clone::CLONE_TIMEOUT_SECS + 30,
             _ => 90,
         },
     )?;
@@ -268,37 +268,37 @@ fn transfer_origin(root: &Path) -> Result<String> {
     Ok(origin)
 }
 
-/// The forge host and repository path an SSH or HTTPS origin names, so that
-/// `git@host:owner/repo.git`, `ssh://host/owner/repo` and
-/// `https://host/owner/repo.git` are recognized as one repository. Other
-/// origins, such as local paths, have no such form and compare exactly.
+/// The forge host and repository path of an origin in one of the two forms Git
+/// forges serve the same repository under: `git@host:owner/repo(.git)` and
+/// `https://host/owner/repo(.git)`. Any other form, such as another SSH user
+/// (whose relative path is relative to that user's home), an explicit port, an
+/// ssh:// URL or a local path, has no key and only matches itself exactly.
 fn origin_key(origin: &str) -> Option<(String, String)> {
-    let (host, path) = if let Some((scheme, address)) = origin.split_once("://") {
-        if !matches!(scheme, "ssh" | "https") {
-            return None;
-        }
-        let (authority, path) = address.split_once('/')?;
-        let host = authority.rsplit('@').next()?;
-        // An SSH port is a property of the connection, not of the repository.
-        let host = if scheme == "ssh" {
-            host.split(':').next()?
-        } else {
-            host
-        };
-        (host, path)
+    let (host, path) = if let Some(address) = origin.strip_prefix("https://") {
+        address.split_once('/')?
     } else {
-        let (host, path) = origin.split_once(':')?;
-        if host.contains('/') || path.starts_with(':') {
+        let (host, path) = origin.strip_prefix("git@")?.split_once(':')?;
+        // `git@host:/srv/x` is absolute and names something else than host/srv/x.
+        if path.starts_with('/') {
             return None;
         }
-        (host.rsplit('@').next()?, path)
+        (host, path)
     };
-    let path = path.trim_matches('/');
-    let path = path
-        .strip_suffix(".git")
-        .unwrap_or(path)
-        .trim_end_matches('/');
-    (!host.is_empty() && !path.is_empty()).then(|| (host.to_ascii_lowercase(), path.to_owned()))
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b))
+    {
+        return None;
+    }
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let plain = !path.is_empty()
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+        && !path.contains(['?', '#', '@', ':', '\\']);
+    plain.then(|| (host.to_ascii_lowercase(), path.to_owned()))
 }
 
 /// Whether two origins name the same repository.
