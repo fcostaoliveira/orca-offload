@@ -164,3 +164,75 @@ fn archive_directory_budget_is_independent_of_payload_size() {
         .to_string()
         .contains("ZIP directory exceeds byte limit"));
 }
+
+fn paths(names: &[&str]) -> std::collections::BTreeSet<Vec<u8>> {
+    names.iter().map(|name| name.as_bytes().to_vec()).collect()
+}
+
+#[test]
+fn case_insensitive_destinations_cannot_hold_paths_that_fold_together() {
+    let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    assert_eq!(
+        safety::case_collisions(&paths(&["README", "Readme", "src/a"])),
+        [pair("README", "Readme")]
+    );
+    // A differently cased parent still names one file.
+    assert_eq!(
+        safety::case_collisions(&paths(&["Lib/Mod.rs", "lib/mod.rs"])),
+        [pair("Lib/Mod.rs", "lib/mod.rs")]
+    );
+    // A file and a directory cannot share one folded name.
+    assert_eq!(
+        safety::case_collisions(&paths(&["Build", "build/out"])),
+        [pair("Build", "build/")]
+    );
+    assert_eq!(
+        safety::case_collisions(&paths(&["Straße", "STRASSE", "École", "école"])),
+        [pair("École", "école")]
+    );
+}
+
+#[test]
+fn ordinary_trees_have_no_case_collisions() {
+    // Differently cased directories merge without losing a file, and a file
+    // replaced by a directory of the same name is an ordinary change.
+    assert!(safety::case_collisions(&paths(&[
+        "Lib/a",
+        "lib/b",
+        "docs",
+        "docs/index.md",
+        "a/b/c",
+        "a/b/d"
+    ]))
+    .is_empty());
+}
+
+#[test]
+fn old_destination_helper_is_refused_by_name() {
+    let error = safety::reported(&json!({"head": "x", "origin": "y"})).unwrap_err();
+    assert!(error.to_string().contains("destination helper is older"));
+    let reply = json!({"capabilities": {"case_insensitive": true, "utf8_names_only": false}});
+    assert_eq!(safety::reported(&reply).unwrap(), reply["capabilities"]);
+}
+
+#[test]
+fn manifest_branch_is_optional_and_bounded() {
+    assert_eq!(safety::manifest_branch(&json!({})).unwrap(), None);
+    assert_eq!(
+        safety::manifest_branch(&json!({"branch": null})).unwrap(),
+        None
+    );
+    assert_eq!(
+        safety::manifest_branch(&json!({"branch": "feature/x"})).unwrap(),
+        Some("feature/x")
+    );
+    for rejected in [
+        json!(""),
+        json!("-D"),
+        json!("a\nb"),
+        json!(7),
+        json!("x".repeat(256)),
+    ] {
+        assert!(safety::manifest_branch(&json!({"branch": rejected})).is_err());
+    }
+}

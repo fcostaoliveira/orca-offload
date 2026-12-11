@@ -141,6 +141,17 @@ has been recorded, normal transfer retries reuse it only for unchanged content.
 The destination launches with fixed instructions referencing a private checkpoint
 file, rather than putting the note in launch arguments or treating it as authority.
 
+Before the source closes, the receiver reports whether its filesystem is
+case-insensitive or rejects non-UTF-8 file names, and Preview refuses a tree it
+could not hold; it also refuses changed Git LFS or other filter-managed files,
+which would arrive as pointers. A paired macOS destination is normally
+case-insensitive. Update the helper and receiver on both hosts together: a
+destination that does not report these capabilities is refused by name. If the
+destination reports a failed restore, it resets its new worktree and says that
+nothing was launched, so the same batch can be retried after correcting the
+destination. The restored worktree uses the source branch name when it is free
+there, without upstream tracking. See the README's operating notes for details.
+
 The receiver offers only fixed Offload helper operations, never a caller-chosen
 executable or shell command. Payloads are uploaded in 32 KiB chunks, bounded to
 512 MiB, then checked against their SHA-256 digest before execution. Duplicate

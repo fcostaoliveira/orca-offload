@@ -38,6 +38,8 @@ mod rpc;
 use rpc::rpc_output;
 #[path = "src/executables.rs"]
 mod executables;
+#[path = "src/safety.rs"]
+mod safety;
 #[path = "src/setup.rs"]
 mod setup;
 #[path = "src/submodules.rs"]
@@ -292,7 +294,8 @@ fn shared_history(root: &Path, head: &str, base: &str) -> Result<()> {
     Ok(())
 }
 
-fn base(c: &Value, item: &Value) -> Result<String> {
+/// The newest commit both hosts hold, and the destination's filesystem capabilities.
+fn base(c: &Value, item: &Value) -> Result<(String, Value)> {
     let source = Path::new(string(item, "source")?);
     let origin = transfer_origin(source)?;
     let head = g(source, &["rev-parse", "HEAD"])?;
@@ -307,12 +310,13 @@ fn base(c: &Value, item: &Value) -> Result<String> {
         None,
     )?)?;
     ensure!(v["origin"] == origin, "origin mismatch");
+    let capabilities = safety::reported(&v)?;
     if v["hasSourceHead"] == true {
-        return Ok(head);
+        return Ok((head, capabilities));
     }
     let base = string(&v, "head")?;
     shared_history(source, &head, base)?;
-    Ok(base.to_owned())
+    Ok((base.to_owned(), capabilities))
 }
 fn diff_command(root: &Path, staged: bool) -> Command {
     let mut cmd = git(
@@ -587,6 +591,7 @@ fn snapshot(item: &Value, base: &str, note: &str, to: &Path) -> Result<Vec<Strin
     let head = g(root, &["rev-parse", "HEAD"])?;
     let origin = transfer_origin(root)?;
     shared_history(root, &head, base)?;
+    safety::no_filtered_changes(root, &head, base)?;
     let index_digest = || -> Result<String> {
         let listing = output(&mut git(root, &["ls-files", "--stage", "-z"]))?;
         hash(listing.as_slice())
@@ -664,7 +669,8 @@ fn snapshot(item: &Value, base: &str, note: &str, to: &Path) -> Result<Vec<Strin
     z.start_file("manifest.json", SimpleFileOptions::default())?;
     serde_json::to_writer(
         &mut z,
-        &json!({"head":head,"origin":origin,"base":base,"note":note,"untracked":entries,"agent":workspace_agent(item)?,"submodules":initialized_submodules(root)?}),
+        &json!({"head":head,"origin":origin,"base":base,"note":note,"untracked":entries,"agent":workspace_agent(item)?,"submodules":initialized_submodules(root)?,
+               "branch":g(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()}),
     )?;
     z.finish()?.sync_all()?;
     Ok(excluded)
@@ -802,6 +808,7 @@ fn inspect_archive(z: &mut ZipArchive<File>) -> Result<Value> {
         );
     }
     manifest_submodules(&manifest)?;
+    safety::manifest_branch(&manifest)?;
     let note = string(&manifest, "note")?;
     ensure!(
         !note.trim().is_empty() && note.len() <= 64000 && !note.contains('\0'),
@@ -974,8 +981,10 @@ fn receive(args: &[String]) -> Result<Value> {
         }
         ensure!(
             s["phase"] == "prepared",
-            "Previous {} result is unknown",
-            string(&s, "phase")?
+            "Previous {} result is unknown; nothing was resent. Inspect the destination worktree {} and the receipt {}",
+            string(&s, "phase")?,
+            s["path"].as_str().unwrap_or("(not recorded)"),
+            record.display()
         );
     }
     let mut archive = tempfile::Builder::new()
@@ -1065,7 +1074,19 @@ fn receive(args: &[String]) -> Result<Value> {
     );
     s["phase"] = json!("restoring");
     save(&record, &s)?;
-    restore(&root, &dir, &mut z, &m)?;
+    if let Err(error) = restore(&root, &dir, &mut z, &m) {
+        // A reported failure, unlike a crash, leaves a known state: this transfer
+        // created the worktree and verified it clean. Returning it to that state
+        // keeps the transfer retryable instead of stranding the closed source.
+        if safety::rolled_back(&root, &s) {
+            s["phase"] = json!("prepared");
+            save(&record, &s)?;
+            return Err(error.context(format!("restore failed on the destination; its worktree {} was reset and nothing was launched. Correct the cause on the destination, then Retry; if it cannot be corrected, abandon the batch on the source to resume the agent there", root.display())));
+        }
+        return Err(error.context(format!("restore failed on the destination and its worktree could not be reset; nothing was launched. Inspect {} and the receipt {} on the destination before any retry", root.display(), record.display())));
+    }
+    // The restore is complete; a branch that cannot be named must not fail it.
+    let branch_note = safety::adopt_branch(&root, &m, &mut s).unwrap_or_default();
     let submodule_warning = init_submodules(
         &root,
         string(&s, "initial_head")?,
@@ -1076,6 +1097,10 @@ fn receive(args: &[String]) -> Result<Value> {
     save(&record, &s)?;
     // Keep checkpoint text out of argv and out of the trusted launch instructions.
     let note_path = review::destination_note(&dir, string(&m, "note")?)?;
+    let mut prompt = review::launch_prompt(&note_path)?;
+    if let Some(sentence) = branch_note {
+        prompt = format!("{prompt} {sentence}");
+    }
     let outcome = orca(&[
         "agent",
         "launch",
@@ -1084,7 +1109,7 @@ fn receive(args: &[String]) -> Result<Value> {
         "--agent",
         agent,
         "--prompt",
-        &review::launch_prompt(&note_path)?,
+        &prompt,
     ])?;
     // Orca may open a surface even when the continuation prompt was never delivered.
     let prompt = &outcome["prompt"];
@@ -1658,7 +1683,9 @@ fn work(batch: &Path, queued: bool) -> Result<()> {
                 s["phase"] = json!("snapshotted");
             }
             if s["phase"] == "queued" {
-                s["base"] = json!(base(&c, item)?);
+                let (known, capabilities) = base(&c, item)?;
+                s["base"] = json!(known);
+                s["destination_capabilities"] = capabilities;
                 s["phase"] = json!("checkpointing");
                 save(&record, &s)?;
             }
@@ -1667,6 +1694,11 @@ fn work(batch: &Path, queued: bool) -> Result<()> {
                 Some("checkpointing" | "awaiting-review")
             ) {
                 validate_source(item)?;
+                if s["destination_capabilities"].is_null() {
+                    // Queued by a helper that predates the capability report.
+                    s["destination_capabilities"] = base(&c, item)?.1;
+                }
+                safety::fits_destination(item, &s["destination_capabilities"])?;
                 check_destination_agent(&c, item)?;
                 let mut warning = None;
                 let closed = checkpoint(&c, item, &dir, string(&s, "base")?, &mut warning)?;
@@ -1733,6 +1765,11 @@ fn work(batch: &Path, queued: bool) -> Result<()> {
             s["workspace"] = r["workspace"].clone();
             s["worktree_id"] = r["worktree_id"].clone();
             s["path"] = r["path"].clone();
+            for key in ["branch", "source_branch"] {
+                if !r[key].is_null() {
+                    s[key] = r[key].clone();
+                }
+            }
             s["phase"] = json!("launched");
             s["upload_restore_launch_seconds"] = json!(started.elapsed().as_secs_f64());
             if let Some(obj) = s.as_object_mut() {
@@ -1823,7 +1860,8 @@ fn preview(c: &Value) -> Result<()> {
             clean(string(item, "remote_repo_path")?)
         );
         let p = tmp.path().join("preview.zip");
-        let known = base(c, item)?;
+        let (known, capabilities) = base(c, item)?;
+        safety::fits_destination(item, &capabilities)?;
         let head = g(Path::new(string(item, "source")?), &["rev-parse", "HEAD"])?;
         let excluded = snapshot(item, &known, "Preview only", &p)?;
         picker::changes(item)?;
@@ -2120,6 +2158,7 @@ fn main_command() -> Result<()> {
             println!(
                 "{}",
                 json!({"head":g(p,&["rev-parse","HEAD"])?, "origin":transfer_origin(p)?,
+                       "capabilities":safety::capabilities(p)?,
                        "hasSourceHead":g(p,&["cat-file","-e",&format!("{head}^{{commit}}")]).is_ok()})
             );
         }
