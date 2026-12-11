@@ -1,7 +1,9 @@
 """Picker acceptance checks against the native source and receiver, using real Git."""
 import json
 import os
+import subprocess
 import unittest
+from pathlib import Path
 
 import test_offload
 
@@ -31,6 +33,12 @@ class PickerTests(unittest.TestCase):
         self.orca.write_text(original.replace("    active = fixture", '''
     if command == ("repo", "list"):
         return {"repos": [{"id": k.split(":", 1)[1], "path": v} for k,v in settings["repos"].items()]}
+    if command == ("repo", "add"):
+        path = option("--path")
+        settings["repos"]["id:added"] = path
+        (fixture / "orca.json").write_text(json.dumps(settings))
+        append("repo-adds", path)
+        return {"repo": {"id": "added", "path": path}}
     if command == ("worktree", "current"):
         return {"worktree": {"id": "control", "path": settings["control"]}}
     if command == ("worktree", "list"):
@@ -74,11 +82,132 @@ class PickerTests(unittest.TestCase):
         self.assertIn(b"remove embedded credentials", r.stderr)
         self.assertNotIn(b"fixture-user", r.stderr)
 
-    def test_unmatched_origin_explains_missing_prerequisite(self):
+    ORIGIN = "https://example.invalid/fixture.git"
+
+    def without_destination_clone(self):
+        self.git(self.source, "remote", "set-url", "origin", self.ORIGIN)
+        self.settings["repos"] = {}
+        return self.server_home / "source"
+
+    def test_local_origin_is_never_cloned_on_the_destination(self):
         self.git(self.repo, "remote", "set-url", "origin", "unmatched")
-        r = self.pick("", success=False)
-        self.assertIn("register a clone with the same origin", r.stderr.decode())
+        r = self.pick("1\ny\n", success=False)
+        errors = r.stderr.decode()
+        self.assertIn("register a clone with the same origin", errors)
+        self.assertIn("clones only network origins", errors)
+        self.assertNotIn("no clone yet", r.stdout.decode())
         self.assertFalse(self.output.exists())
+        self.assertFalse((self.root / "repo-adds").exists())
+
+    def test_workspaces_of_one_origin_share_one_destination_clone(self):
+        target = self.without_destination_clone()
+        self.git(self.root, "clone", str(self.repo), str(target))
+        self.git(target, "remote", "set-url", "origin", self.ORIGIN)
+        second = self.root / "second worktree"
+        self.git(self.source, "worktree", "add", "--detach", str(second))
+        self.settings["worktrees"].append(str(second))
+        output = self.pick("1,2\ny\n\n").stdout.decode()
+        self.assertEqual(output.count("[y/N]"), 1)
+        items = json.loads(self.output.read_text())["workspaces"]
+        self.assertEqual([i["remote_repo_id"] for i in items], ["added", "added"])
+        self.assertEqual(len((self.root / "repo-adds").read_text().splitlines()), 1)
+
+    def clone_directly(self, origin, location):
+        env = dict(self.env, HOME=str(self.server_home))
+        return subprocess.run([os.environ["OFFLOAD_TEST_BINARY"], "_clone", origin, location],
+                              env=env, capture_output=True, timeout=60)
+
+    def test_destination_clone_refuses_redirected_or_autoloaded_locations(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (self.server_home / "link").symlink_to(outside)
+        r = self.clone_directly(self.ORIGIN, "link/repo")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(b"is not a directory", r.stderr)
+        for location in ["bin", "Library/LaunchAgents/x", "a/./b", ".ssh/x"]:
+            with self.subTest(location=location):
+                r = self.clone_directly(self.ORIGIN, location)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(b"clone location" if location != "bin" and not location.startswith("Library")
+                              else b"load or run automatically", r.stderr)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(sorted(p.name for p in self.server_home.iterdir()), [".orca-offload", "link"])
+
+    def test_concurrent_destination_clone_is_refused_untouched(self):
+        import fcntl
+        state = self.server_home / ".orca-offload"
+        state.mkdir(mode=0o700)
+        staging = self.server_home / ".repo.orca-offload-clone"
+        staging.mkdir()
+        (staging / "in progress").write_text("another run")
+        with open(state / "clone.lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            r = self.clone_directly(self.ORIGIN, "repo")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(b"another clone is still running", r.stderr)
+        self.assertEqual((staging / "in progress").read_text(), "another run")
+
+    def test_failed_destination_clone_removes_the_directories_it_made(self):
+        r = self.clone_directly(self.ORIGIN, "new parent/deeper/repo")
+        self.assertNotEqual(r.returncode, 0)
+        errors = r.stderr.decode()
+        self.assertIn("git clone of", errors)
+        # Retried over SSH once, then explained.
+        self.assertIn("git@example.invalid:fixture.git", errors)
+        self.assertIn("known_hosts", errors)
+        self.assertEqual([p.name for p in self.server_home.iterdir()], [".orca-offload"])
+
+    def test_unregistered_destination_clone_is_added_after_confirmation(self):
+        target = self.without_destination_clone()
+        self.git(self.root, "clone", str(self.repo), str(target))
+        self.git(target, "remote", "set-url", "origin", self.ORIGIN)
+        output = self.pick("1\ny\n\n").stdout.decode()
+        self.assertIn("Clone it to ~/source on the destination", output)
+        item, = json.loads(self.output.read_text())["workspaces"]
+        self.assertEqual(item["remote_repo_id"], "added")
+        self.assertEqual(Path(item["remote_repo_path"]).resolve(), target.resolve())
+        self.assertEqual(len((self.root / "repo-adds").read_text().splitlines()), 1)
+        self.assertIn("Batch:", output)
+
+    def test_https_destination_clone_matches_ssh_source_origin(self):
+        self.git(self.source, "remote", "set-url", "origin", "git@example.invalid:owner/fixture.git")
+        self.git(self.repo, "remote", "set-url", "origin", "https://example.invalid/owner/fixture")
+        output = self.pick("1\n\n").stdout.decode()
+        item, = json.loads(self.output.read_text())["workspaces"]
+        self.assertEqual(item["remote_repo_id"], "fixture")
+        self.assertNotIn("no clone yet", output)
+        self.assertIn("Batch:", output)
+
+    def test_declined_clone_changes_nothing(self):
+        target = self.without_destination_clone()
+        for answers in ["1\nn\n", "1\n\n", "1\n"]:
+            with self.subTest(answers=answers):
+                result = self.pick(answers)
+                self.assertIn("Cancelled. Nothing was selected or transferred.", result.stderr.decode())
+                self.assertFalse(target.exists())
+                self.assertFalse(self.output.exists())
+                self.assertFalse((self.root / "repo-adds").exists())
+
+    def test_failed_clone_leaves_no_partial_repository(self):
+        target = self.without_destination_clone()
+        r = self.pick("1\ny\n", success=False)
+        errors = r.stderr.decode()
+        self.assertIn("could not clone this repository", errors)
+        self.assertIn("git clone of", errors)
+        self.assertIn("Could not resolve host: example.invalid. Over", errors)
+        self.assertFalse(target.exists())
+        self.assertEqual(list(self.server_home.glob(".orca-offload-clone-*")), [])
+        self.assertFalse(self.output.exists())
+        self.assertFalse((self.root / "repo-adds").exists())
+
+    def test_existing_unrelated_directory_is_not_reused(self):
+        target = self.without_destination_clone()
+        target.mkdir()
+        (target / "keep").write_text("mine")
+        r = self.pick("1\ny\n", success=False)
+        self.assertIn("already exists on the destination", r.stderr.decode())
+        self.assertEqual((target / "keep").read_text(), "mine")
+        self.assertFalse((self.root / "repo-adds").exists())
 
     def test_failed_preview_preserves_prior_config(self):
         self.git(self.repo, "checkout", "--orphan", "unrelated")

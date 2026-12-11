@@ -78,8 +78,8 @@ your phone through Orca Relay is not proof of this desktop-to-desktop route.
    Run `orca-offload doctor --paired` to repeat these checks later.
    Use the **destination's** receiver path printed by its installer above.
 
-4. Register a clone of the source project's Git origin on the destination. On
-   the source, install Mobile actions and create a disposable workspace:
+4. Register a clone of the source project's Git origin on the destination.
+   If the destination has none, the picker lists the workspace as having no clone yet. Selecting it offers to clone the origin there, under the destination home at the same place relative to home as on the source, and to add it to the destination's Orca. SSH and HTTPS forms of one origin (`git@host:owner/repo.git`, `https://host/owner/repo`) count as the same repository, and if cloning over one fails the destination tries the other, so the destination account needs to be able to fetch it over at least one of them. Local-path, `file://` and other transports are refused, so are hidden directories, `bin` and macOS `Library`/`Applications` as the location, and an existing directory at that place is reused only if it is already a clone of the same origin. On the source, install Mobile actions and create a disposable workspace:
 
    ```sh
    "$HOME/.local/bin/orca-offload" create-test-workspace SOURCE_REPO_ID

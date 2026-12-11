@@ -301,6 +301,14 @@ pub fn destination_report() -> Value {
         if let Some(name) = check["check"].as_str() {
             check["check"] = json!(name.replace("source_", "destination_"));
         }
+        // The same checks run here, so say whose Git and Orca they describe.
+        for field in ["detail", "next_step"] {
+            if let Some(text) = check[field].as_str() {
+                check[field] = json!(text
+                    .replace("Source ", "Destination ")
+                    .replace("on the source", "on the destination"));
+            }
+        }
     }
     json!({"revision": crate::setup::revision(), "checks":checks})
 }

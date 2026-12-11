@@ -232,10 +232,10 @@ pub fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> 
         response["job"] == job,
         "Paired job {job} acknowledgement mismatch; it may have started"
     );
-    let timeout = if args.first() == Some(&"_receive") {
-        1830
-    } else {
-        120
+    let timeout = match args.first() {
+        Some(&"_receive") => 1830,
+        Some(&"_clone") => crate::clone::CLONE_TIMEOUT_SECS + 30,
+        _ => 120,
     };
     let deadline = Instant::now() + Duration::from_secs(timeout);
     loop {

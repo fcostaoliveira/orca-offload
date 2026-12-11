@@ -137,13 +137,20 @@ fn candidate(source: &Path, repos: &[Value], terminals: &[Value]) -> Result<Cand
     let origin = transfer_origin(source)?;
     let matches: Vec<_> = repos
         .iter()
-        .filter(|r| r["origin"] == origin)
+        .filter(|r| {
+            r["origin"]
+                .as_str()
+                .is_some_and(|o| same_origin(o, &origin))
+        })
         .cloned()
         .collect();
-    ensure!(
-        !matches.is_empty(),
-        "register a clone with the same origin on the destination"
-    );
+    // No match is offered as a clone on the destination once selected, when
+    // the destination can clone this origin at all.
+    if matches.is_empty() {
+        if let Some(reason) = crate::clone::unclonable(&origin) {
+            bail!("register a clone with the same origin on the destination ({reason})");
+        }
+    }
     Ok(Candidate {
         item,
         repos: matches,
@@ -235,6 +242,11 @@ fn select_others(control: &Path, repos: &[Value]) -> Result<Vec<Candidate>> {
                         string(repo, "id")?
                     );
                 }
+                if c.repos.is_empty() {
+                    println!(
+                        "   Destination: no clone yet; selecting this offers to clone it there"
+                    );
+                }
                 candidates.push(c);
             }
             Err(e) if e.downcast_ref::<NoAgentTerminal>().is_some() => without_agent += 1,
@@ -284,13 +296,34 @@ pub(super) fn select_config(config: &mut Value, selection: Selection<'_>) -> Res
         }
     };
     let mut selected = Vec::new();
+    // Workspaces of one origin share the clone made for the first of them.
+    let mut cloned: Vec<Value> = Vec::new();
     for c in candidates {
         let mut item = c.item.clone();
-        let index = if c.repos.len() == 1 {
+        let repos = if c.repos.is_empty() {
+            let source = Path::new(string(&item, "source")?);
+            let origin = transfer_origin(source)?;
+            let earlier = cloned.iter().find(|repo| {
+                repo["origin"]
+                    .as_str()
+                    .is_some_and(|o| same_origin(o, &origin))
+            });
+            match earlier {
+                Some(repo) => vec![repo.clone()],
+                None => {
+                    let repo = crate::clone::offer(config, source)?;
+                    cloned.push(repo.clone());
+                    vec![repo]
+                }
+            }
+        } else {
+            c.repos
+        };
+        let index = if repos.len() == 1 {
             0
         } else {
             println!("Matching repositories for {}", item["source"]);
-            for (j, repo) in c.repos.iter().enumerate() {
+            for (j, repo) in repos.iter().enumerate() {
                 println!(
                     "  {}. {:?} ({:?})",
                     j + 1,
@@ -300,13 +333,13 @@ pub(super) fn select_config(config: &mut Value, selection: Selection<'_>) -> Res
             }
             choose(
                 "Select one destination repository, or q to cancel:",
-                c.repos.len(),
+                repos.len(),
                 false,
                 true,
             )?[0]
         };
-        item["remote_repo_id"] = c.repos[index]["id"].clone();
-        item["remote_repo_path"] = c.repos[index]["path"].clone();
+        item["remote_repo_id"] = repos[index]["id"].clone();
+        item["remote_repo_path"] = repos[index]["path"].clone();
         let root = Path::new(string(&item, "source")?);
         let available = untracked_selection(&item, root)?.1;
         if !available.is_empty() {
