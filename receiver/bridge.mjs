@@ -273,9 +273,19 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
     return path.join(directory(path.join(root(), kind)), id)
   }
   const uploadDir = id => named('uploads', id)
+  // An upload's metadata is committed by `begin` and removed only with the
+  // upload: by its job's release, by discard, or by the idle expiry. The
+  // source words its retry decision on this message.
+  function uploadMeta(id) {
+    try { return read(path.join(uploadDir(id), 'meta.json')) }
+    catch (error) {
+      assert(error.code !== 'ENOENT', 'Upload not found: it expired after 24 h idle, was discarded, or was never begun; start the transfer again')
+      throw error
+    }
+  }
   const receiptPath = id => named('receipts', id)
   function completeUpload(id) {
-    const dir = uploadDir(id), meta = read(path.join(dir, 'meta.json')), blob = path.join(dir, 'blob')
+    const dir = uploadDir(id), meta = uploadMeta(id), blob = path.join(dir, 'blob')
     assert(matches(blob, meta), 'Upload is incomplete or its checksum differs')
     return { blob, meta }
   }
@@ -437,7 +447,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       return { accepted: true }
     }
     if (op === 'chunk') {
-      const dir = uploadDir(id), meta = read(path.join(dir, 'meta.json'))
+      const dir = uploadDir(id), meta = uploadMeta(id)
       assert(Number.isSafeInteger(request.offset) && request.offset >= 0 && typeof request.hex === 'string'
         && request.hex.length <= CHUNK * 2 && /^(?:[a-f0-9]{2})+$/.test(request.hex), 'Invalid upload chunk')
       const bytes = Buffer.from(request.hex, 'hex')
@@ -458,7 +468,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       return { offset: request.offset + bytes.length }
     }
     if (op === 'seal') {
-      const dir = uploadDir(id), meta = read(path.join(dir, 'meta.json'))
+      const dir = uploadDir(id), meta = uploadMeta(id)
       const part = path.join(dir, 'part'), blob = path.join(dir, 'blob')
       const file = fs.existsSync(blob) ? blob : part
       assert(matches(file, meta), 'Upload checksum mismatch')
