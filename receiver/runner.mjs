@@ -57,7 +57,8 @@ export function runJob(dir, { home = os.homedir(), invoke = spawnSync, env = pro
     }
     const response = invoke(trustedHelper(home), spec.args, {
       cwd: home, env: cleanEnvironment(env), stdio: [fd ?? 'ignore', 'pipe', 'pipe'],
-      timeout: spec.args[0] === '_receive' ? 1800000 : 90000,
+      // _clone matches CLONE_TIMEOUT_SECS in src/clone.rs.
+      timeout: { _receive: 1800000, _clone: 900000 }[spec.args[0]] ?? 90000,
       maxBuffer: maxResult, encoding: 'utf8', killSignal: 'SIGKILL', detached: true
     })
     // The timeout and the output limit kill the helper alone. It leads its own

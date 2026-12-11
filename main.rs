@@ -17,6 +17,8 @@ use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
 #[path = "src/abandon.rs"]
 mod abandon;
+#[path = "src/clone.rs"]
+mod clone;
 #[path = "src/doctor.rs"]
 mod doctor;
 #[path = "src/hosts.rs"]
@@ -240,10 +242,10 @@ fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> {
     cmd.stdin(input.map(Stdio::from).unwrap_or_else(Stdio::null));
     let reply = rpc_output(
         &mut cmd,
-        if args.first() == Some(&"_receive") {
-            1800
-        } else {
-            90
+        match args.first() {
+            Some(&"_receive") => 1800,
+            Some(&"_clone") => clone::CLONE_TIMEOUT_SECS,
+            _ => 90,
         },
     )?;
     ensure!(
@@ -1928,6 +1930,7 @@ fn validate_cli(cmd: &str, values: &[String]) -> Result<()> {
             values.len() == 1 && !values[0].starts_with('-')
         }
         "_base" => values.len() == 3,
+        "_clone" => values.len() == 2,
         "_agent-doctor" => values.len() == 1 && matches!(values[0].as_str(), "codex" | "claude"),
         "_receive" => values.len() == 4,
         "abandon" => {
@@ -2159,6 +2162,7 @@ fn main_command() -> Result<()> {
         "start-selected" => setup::start()?,
         "pick" => picker::run(&args[1..])?,
         "_repos" => picker::print_repos()?,
+        "_clone" => clone::run(&args[1..])?,
         "create-test-workspace" => println!("{}", serde_json::to_string_pretty(&rehearsal::run(&args[1..])?)?),
         "_probe" => println!("{}", io::copy(&mut io::stdin().lock(), &mut io::sink())?),
         "_base" => {
