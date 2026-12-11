@@ -2,8 +2,10 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
+import tempfile
 import unittest
 
 import test_offload
@@ -182,13 +184,37 @@ class TransferSafetyTests(unittest.TestCase):
         head = self.git(self.source, "rev-parse", "HEAD").decode().strip()
         reply = json.loads(self.command(str(self.server), "_base", str(self.repo), "fixture",
                                         head).stdout)
-        probe = self.root / "CaseProbe"
-        probe.touch()
-        self.assertEqual(reply["capabilities"]["case_insensitive"],
-                         (self.root / "caseprobe").exists())
-        self.assertIsInstance(reply["capabilities"]["utf8_names_only"], bool)
-        self.assertEqual(list(Path(self.git(self.repo, "rev-parse", "--absolute-git-dir")
-                                   .decode().strip()).glob("orca-offload-probe-*")), [])
+        git_dir = Path(self.git(self.repo, "rev-parse", "--absolute-git-dir").decode().strip())
+        self.assertEqual(reply["capabilities"]["probed"], [str(git_dir)])
+        self.assert_capabilities_match(reply["capabilities"], git_dir)
+
+    def assert_capabilities_match(self, capabilities, directory):
+        """Compare the report with what this filesystem does with the same names."""
+        scratch = Path(tempfile.mkdtemp(dir=directory))
+        self.addCleanup(shutil.rmtree, scratch)
+        (scratch / "CaseProbe").touch()
+        (scratch / "caf\u00e9").touch()
+        try:
+            os.close(os.open(os.fsencode(scratch) + b"/raw-\xff", os.O_CREAT | os.O_WRONLY))
+            rejects_raw_names = False
+        except OSError:
+            rejects_raw_names = True
+        self.assertEqual(capabilities["case_insensitive"], (scratch / "caseprobe").exists())
+        self.assertEqual(capabilities["normalization_insensitive"],
+                         (scratch / "cafe\u0301").exists())
+        self.assertEqual(capabilities["utf8_names_only"], rejects_raw_names)
+        self.assertEqual(list(Path(directory).glob(".orca-offload-probe-*")), [])
+
+    def test_capabilities_are_measured_where_worktrees_are_created(self):
+        # Orca keeps worktrees outside the repository, possibly on another volume.
+        volume = self.root / "worktree volume"
+        volume.mkdir()
+        self.git(self.repo, "worktree", "add", "-q", "-b", "earlier", str(volume / "earlier"))
+        head = self.git(self.source, "rev-parse", "HEAD").decode().strip()
+        reply = json.loads(self.command(str(self.server), "_base", str(self.repo), "fixture",
+                                        head).stdout)
+        self.assertEqual(reply["capabilities"]["probed"], [str(volume)])
+        self.assert_capabilities_match(reply["capabilities"], volume)
 
     def test_case_colliding_paths_are_refused_before_close(self):
         (self.source / "Readme").write_text("one")
@@ -201,7 +227,78 @@ class TransferSafetyTests(unittest.TestCase):
             self.skipTest("the fixture filesystem is itself case-insensitive")
         self.git(self.source, "add", "Readme", "README")
         self.report_capabilities(case_insensitive=True)
-        self.assert_refused_before_close("case-insensitive and cannot hold both paths of: README and Readme")
+        self.assert_refused_before_close("ignores letter case and cannot hold both paths of: README and Readme")
+
+    def test_names_that_differ_only_in_normalization_are_refused_before_close(self):
+        composed, decomposed = "caf\u00e9.txt", "cafe\u0301.txt"
+        (self.source / composed).write_text("one")
+        (self.source / decomposed).write_text("two")
+        if (self.source / composed).read_text() != "one":
+            self.skipTest("the fixture filesystem is itself normalization-insensitive")
+        self.git(self.source, "add", composed)
+        self.item["include_untracked"] = ["selected file", decomposed]
+        self.write_config(self.item)
+        self.report_capabilities(normalization_insensitive=True)
+        self.assert_refused_before_close(
+            f"ignores Unicode normalization and cannot hold both paths of: {decomposed} and {composed}")
+
+    def test_name_colliding_with_the_destination_commit_is_refused_before_close(self):
+        # The destination worktree starts from its own commit, which has the old name.
+        (self.repo / "Guide").write_text("guide")
+        self.git(self.repo, "add", "Guide")
+        self.git(self.repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                 "commit", "-q", "-m", "Guide")
+        self.git(self.source, "pull", "-q", "--rebase", "--autostash", str(self.repo), "HEAD")
+        self.git(self.source, "mv", "Guide", "GUIDE")
+        self.git(self.source, "commit", "-q", "-m", "Rename")
+        self.report_capabilities(case_insensitive=True)
+        self.assert_refused_before_close("cannot hold both paths of: GUIDE and Guide")
+
+    # --- batches an older helper left past the checkpoint ---
+
+    def left_by_older_helper(self):
+        """A closed source whose upload failed, without the newer helper's records."""
+        self.fail_destination_restore()
+        batch = self.start()
+        record = self.settled(batch)
+        self.assertIn("was reset and nothing was launched", record["error"])
+        self.assertEqual(record["phase"], "snapshotted")
+        self.assertEqual(self.closed(), ["test-terminal"])
+        (self.root / "fail-restore").unlink()
+        state, = batch.glob("*/state.json")
+        saved = json.loads(state.read_text())
+        for key in ("preflight", "destination_capabilities", "error"):
+            saved.pop(key, None)
+        state.write_text(json.dumps(saved))
+        return batch
+
+    def retried(self, batch):
+        self.cli("retry", batch.name)
+        return self.settled(batch)
+
+    def test_resumed_older_batch_is_checked_against_the_destination_before_upload(self):
+        (self.source / "Readme").write_text("one")
+        (self.source / "README").write_text("two")
+        if (self.source / "Readme").read_text() != "one":
+            self.skipTest("the fixture filesystem is itself case-insensitive")
+        self.git(self.source, "add", "Readme", "README")
+        batch = self.left_by_older_helper()
+        self.report_capabilities(case_insensitive=True)
+        record = self.retried(batch)
+        self.assertIn("cannot hold both paths of: README and Readme", record["error"])
+        self.assertNotIn("preflight", record)
+        self.assertFalse((self.root / "launches").exists())
+
+    def test_resumed_older_batch_refuses_an_older_destination_helper(self):
+        batch = self.left_by_older_helper()
+        self.report_capabilities(omit=True)
+        record = self.retried(batch)
+        self.assertIn("destination helper is older than this one", record["error"])
+        self.assertFalse((self.root / "launches").exists())
+
+    def test_resumed_older_batch_that_fits_is_transferred(self):
+        record = self.retried(self.left_by_older_helper())
+        self.assertEqual((record["phase"], record["preflight"]), ("launched", "passed"))
 
     def test_case_colliding_paths_transfer_to_a_case_sensitive_destination(self):
         (self.source / "Readme").write_text("one")
@@ -260,6 +357,36 @@ class TransferSafetyTests(unittest.TestCase):
     def test_modified_filter_managed_file_is_refused_before_close(self):
         self.configure_pointer_filter()
         (self.source / ".gitattributes").write_text("binary filter=big\n")
+        self.assert_refused_before_close("binary (filter=big)")
+
+    def committed_filtered_change(self):
+        self.configure_pointer_filter()
+        (self.source / ".gitattributes").write_text("*.bin filter=big\n")
+        (self.source / "model.bin").write_bytes(b"COMMITTED-PAYLOAD" * 10)
+        self.git(self.source, "add", ".gitattributes", "model.bin")
+        self.git(self.source, "commit", "-m", "Unpushed filtered content")
+
+    def test_uncommitted_attributes_edit_cannot_hide_a_committed_filter(self):
+        # The destination checks HEAD out with the attributes committed there.
+        self.committed_filtered_change()
+        (self.source / ".gitattributes").write_text("")
+        self.assert_refused_before_close("model.bin (filter=big)")
+
+    def test_worktree_attributes_edit_cannot_hide_a_staged_filter(self):
+        self.configure_pointer_filter()
+        (self.source / ".gitattributes").write_text("*.bin filter=big\n")
+        (self.source / "staged.bin").write_bytes(b"STAGED-PAYLOAD")
+        self.git(self.source, "add", ".gitattributes", "staged.bin")
+        (self.source / ".gitattributes").write_text("")
+        self.assert_refused_before_close("staged.bin (filter=big)")
+
+    def test_filter_set_only_in_the_source_repository_is_refused(self):
+        # info/attributes never leaves the source, but its clean filter already
+        # shaped the blobs that would be sent.
+        self.configure_pointer_filter()
+        info = Path(self.git(self.source, "rev-parse", "--absolute-git-dir").decode().strip()) / "info"
+        info.mkdir(exist_ok=True)
+        (info / "attributes").write_text("binary filter=big\n")
         self.assert_refused_before_close("binary (filter=big)")
 
     def test_filter_managed_files_unchanged_since_the_shared_commit_transfer(self):

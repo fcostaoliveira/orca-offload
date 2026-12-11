@@ -23,23 +23,71 @@ fn names(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
     raw.split(|byte| *byte == 0).filter(|name| !name.is_empty())
 }
 
-/// What the destination filesystem can hold, measured beside the registered
-/// repository. Reported by `_base` so the source can refuse before it closes.
-pub fn capabilities(repo: &Path) -> Result<Value> {
+/// Directories that already hold this repository's linked worktrees. Orca does
+/// not say where it will put the next one, so the places it used before stand
+/// in for it; without any, the repository's own Git directory does.
+fn worktree_directories(repo: &Path) -> Result<Vec<PathBuf>> {
+    let listing = g(repo, &["worktree", "list", "--porcelain"])?;
+    let mut found = BTreeSet::new();
+    // The first entry is the registered checkout itself, not a linked worktree.
+    for line in listing
+        .lines()
+        .filter(|line| line.starts_with("worktree "))
+        .skip(1)
+    {
+        let parent = Path::new(&line["worktree ".len()..]).parent();
+        if let Some(directory) = parent.and_then(|parent| parent.canonicalize().ok()) {
+            found.insert(directory);
+        }
+    }
+    if found.is_empty() {
+        found.insert(PathBuf::from(g(
+            repo,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?));
+    }
+    Ok(found.into_iter().collect())
+}
+
+/// What one directory's filesystem does with names, measured by creating them.
+fn probe(directory: &Path) -> Result<(bool, bool, bool)> {
     use std::os::unix::ffi::OsStrExt;
-    let common = g(
-        repo,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
     let probe = tempfile::Builder::new()
-        .prefix("orca-offload-probe-")
-        .tempdir_in(&common)
-        .context("cannot probe the destination repository's filesystem")?;
+        .prefix(".orca-offload-probe-")
+        .tempdir_in(directory)?;
+    let exists = |name: &str| probe.path().join(name).symlink_metadata().is_ok();
     File::create(probe.path().join("CaseProbe"))?;
-    let case_insensitive = probe.path().join("caseprobe").symlink_metadata().is_ok();
+    File::create(probe.path().join("caf\u{e9}"))?;
     let raw_name = std::ffi::OsStr::from_bytes(b"raw-\xff");
-    let utf8_names_only = File::create(probe.path().join(raw_name)).is_err();
-    Ok(json!({"case_insensitive": case_insensitive, "utf8_names_only": utf8_names_only}))
+    Ok((
+        exists("caseprobe"),
+        exists("cafe\u{301}"),
+        File::create(probe.path().join(raw_name)).is_err(),
+    ))
+}
+
+/// What the destination filesystem can hold, measured where this repository's
+/// worktrees are created. Reported by `_base` so the source can refuse before
+/// it closes. A property found in any probed directory is reported.
+pub fn capabilities(repo: &Path) -> Result<Value> {
+    let mut probed = Vec::new();
+    let (mut case, mut normalization, mut utf8) = (false, false, false);
+    for directory in worktree_directories(repo)? {
+        if let Ok(found) = probe(&directory) {
+            case |= found.0;
+            normalization |= found.1;
+            utf8 |= found.2;
+            probed.push(directory);
+        }
+    }
+    ensure!(
+        !probed.is_empty(),
+        "cannot probe the filesystem that holds the destination repository's worktrees"
+    );
+    Ok(
+        json!({"case_insensitive": case, "normalization_insensitive": normalization,
+               "utf8_names_only": utf8, "probed": probed}),
+    )
 }
 
 /// Capabilities from a `_base` reply. A destination helper that predates them
@@ -47,15 +95,43 @@ pub fn capabilities(repo: &Path) -> Result<Value> {
 pub fn reported(reply: &Value) -> Result<Value> {
     let capabilities = &reply["capabilities"];
     ensure!(
-        capabilities["case_insensitive"].is_boolean()
-            && capabilities["utf8_names_only"].is_boolean(),
+        ["case_insensitive", "normalization_insensitive", "utf8_names_only"]
+            .iter()
+            .all(|key| capabilities[*key].is_boolean()),
         "the destination helper is older than this one and does not report its filesystem capabilities; install the same orca-offload release on both hosts, then retry"
     );
     Ok(capabilities.clone())
 }
 
-/// Pairs of paths that a case-insensitive filesystem would store as one name.
-pub fn case_collisions(paths: &BTreeSet<Vec<u8>>) -> Vec<(String, String)> {
+/// The name a filesystem compares. Case-insensitive APFS and HFS+ also ignore
+/// canonical Unicode normalization, so both foldings apply to every comparison.
+/// Upper-then-lower casing covers the full case folds that lowercasing alone
+/// misses (`ß` and `SS`); it can only report more pairs than the filesystem
+/// merges, never fewer.
+pub fn fold(name: &str, case: bool, normalization: bool) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let decompose = |text: &str| -> String {
+        if normalization {
+            text.nfd().collect()
+        } else {
+            text.to_owned()
+        }
+    };
+    let name = decompose(name);
+    if case {
+        decompose(&name.to_uppercase().to_lowercase())
+    } else {
+        name
+    }
+}
+
+/// Pairs of paths that the destination filesystem would store as one name.
+pub fn collisions(
+    paths: &BTreeSet<Vec<u8>>,
+    case: bool,
+    normalization: bool,
+) -> Vec<(String, String)> {
+    let fold = |name: &str| fold(name, case, normalization);
     let mut files: BTreeMap<String, String> = BTreeMap::new();
     let mut directories: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut found = Vec::new();
@@ -63,15 +139,15 @@ pub fn case_collisions(paths: &BTreeSet<Vec<u8>>) -> Vec<(String, String)> {
         let name = String::from_utf8_lossy(raw).into_owned();
         for (at, _) in name.match_indices('/') {
             directories
-                .entry(name[..at].to_lowercase())
+                .entry(fold(&name[..at]))
                 .or_default()
                 .insert(name[..at].to_owned());
         }
-        match files.get(&name.to_lowercase()) {
+        match files.get(&fold(&name)) {
             Some(first) if *first != name => found.push((first.clone(), name)),
             Some(_) => {}
             None => {
-                files.insert(name.to_lowercase(), name);
+                files.insert(fold(&name), name);
             }
         }
     }
@@ -86,13 +162,14 @@ pub fn case_collisions(paths: &BTreeSet<Vec<u8>>) -> Vec<(String, String)> {
     found
 }
 
-/// Every path the transfer writes on the destination: HEAD, the index and the
-/// selected untracked files.
-fn transferred_paths(item: &Value, root: &Path) -> Result<BTreeSet<Vec<u8>>> {
+/// Every name the destination worktree holds during the restore: the commit it
+/// starts from, then HEAD, the index and the selected untracked files.
+fn transferred_paths(item: &Value, root: &Path, base: &str) -> Result<BTreeSet<Vec<u8>>> {
     let mut paths = BTreeSet::new();
     for args in [
         &["ls-files", "-z"][..],
         &["ls-tree", "-r", "-z", "--name-only", "HEAD"][..],
+        &["ls-tree", "-r", "-z", "--name-only", base][..],
     ] {
         let raw = output(&mut git(root, args))?;
         paths.extend(names(&raw).map(<[u8]>::to_vec));
@@ -110,9 +187,10 @@ fn transferred_paths(item: &Value, root: &Path) -> Result<BTreeSet<Vec<u8>>> {
 
 /// Refuses, while the source is still open, a tree the destination filesystem
 /// cannot hold. These failures repeat on every retry.
-pub fn fits_destination(item: &Value, capabilities: &Value) -> Result<()> {
+pub fn fits_destination(item: &Value, capabilities: &Value, base: &str) -> Result<()> {
+    ensure!(valid_commit_id(base), "invalid Git commit ID");
     let root = Path::new(string(item, "source")?);
-    let paths = transferred_paths(item, root)?;
+    let paths = transferred_paths(item, root, base)?;
     if capabilities["utf8_names_only"] == true {
         let unrepresentable: Vec<String> = paths
             .iter()
@@ -121,15 +199,22 @@ pub fn fits_destination(item: &Value, capabilities: &Value) -> Result<()> {
             .collect();
         ensure!(
             unrepresentable.is_empty(),
-            "the destination filesystem cannot store these file names, which are not valid UTF-8: {}. Rename them on the source before offloading; the source session was left open",
+            "the destination filesystem cannot store these file names, which are not valid UTF-8: {}. Rename them on the source before offloading",
             listed(unrepresentable)
         );
     }
-    if capabilities["case_insensitive"] == true {
-        let collisions = case_collisions(&paths);
+    let case = capabilities["case_insensitive"] == true;
+    let normalization = capabilities["normalization_insensitive"] == true;
+    if case || normalization {
+        let collisions = collisions(&paths, case, normalization);
         ensure!(
             collisions.is_empty(),
-            "the destination filesystem is case-insensitive and cannot hold both paths of: {}. Rename one of each pair and commit the rename before offloading; the source session was left open",
+            "the destination filesystem ignores {} and cannot hold both paths of: {}. Rename one of each pair and commit the rename before offloading. If one of a pair exists only in the commit the destination already has, fetch the source commit in the destination repository first",
+            match (case, normalization) {
+                (true, true) => "letter case and Unicode normalization",
+                (true, false) => "letter case",
+                _ => "Unicode normalization",
+            },
             listed(collisions.into_iter().map(|(a, b)| format!("{a} and {b}")))
         );
     }
@@ -141,7 +226,7 @@ pub fn fits_destination(item: &Value, capabilities: &Value) -> Result<()> {
 /// arrive as pointer text. Paths unchanged since `base`, a commit the
 /// destination already has, are restored by its own checkout.
 pub fn no_filtered_changes(root: &Path, head: &str, base: &str) -> Result<()> {
-    use std::io::{Seek, Write};
+    use std::io::Write;
     let changed = |extra: &[&str]| -> Result<Vec<u8>> {
         let mut args = vec![
             "diff",
@@ -170,29 +255,63 @@ pub fn no_filtered_changes(root: &Path, head: &str, base: &str) -> Result<()> {
     if candidates.is_empty() {
         return Ok(());
     }
-    let mut input = tempfile::tempfile()?;
+    let mut input = tempfile::NamedTempFile::new()?;
     for name in &candidates {
         input.write_all(name)?;
         input.write_all(b"\0")?;
     }
-    input.rewind()?;
-    let attributes =
-        output(git(root, &["check-attr", "-z", "--stdin", "filter"]).stdin(Stdio::from(input)))?;
-    let fields: Vec<&[u8]> = attributes.split(|byte| *byte == 0).collect();
-    let filtered: Vec<String> = fields
-        .chunks(3)
-        .filter(|row| row.len() == 3 && !matches!(row[2], b"unspecified" | b"unset"))
-        .map(|row| {
+    // The destination checks out HEAD with the attributes committed there, the
+    // staged patch was cleaned under the index's and the unstaged patch under
+    // the worktree's. An uncommitted .gitattributes edit changes only the last,
+    // so a filter named by any of the three refuses the path.
+    //
+    // Every lookup also reads the source's own $GIT_DIR/info/attributes and
+    // global attributes file. Those never reach the destination, but the
+    // source's clean filter has already turned the content into its filtered
+    // form in the blobs being sent, so refusing on them is correct.
+    let head_index = tempfile::Builder::new().prefix("attributes-").tempdir()?;
+    let head_index = head_index.path().join("index");
+    output(git(root, &["read-tree", "HEAD"]).env("GIT_INDEX_FILE", &head_index))?;
+    let mut filters: BTreeMap<Vec<u8>, BTreeSet<String>> = BTreeMap::new();
+    for (arguments, index) in [
+        (&["check-attr", "-z", "--stdin", "filter"][..], None),
+        (
+            &["check-attr", "--cached", "-z", "--stdin", "filter"][..],
+            None,
+        ),
+        (
+            &["check-attr", "--cached", "-z", "--stdin", "filter"][..],
+            Some(&head_index),
+        ),
+    ] {
+        let mut command = git(root, arguments);
+        if let Some(index) = index {
+            command.env("GIT_INDEX_FILE", index);
+        }
+        let attributes = output(command.stdin(Stdio::from(input.reopen()?)))?;
+        let fields: Vec<&[u8]> = attributes.split(|byte| *byte == 0).collect();
+        for row in fields.chunks(3) {
+            if row.len() == 3 && !matches!(row[2], b"unspecified" | b"unset") {
+                filters
+                    .entry(row[0].to_vec())
+                    .or_default()
+                    .insert(String::from_utf8_lossy(row[2]).into_owned());
+            }
+        }
+    }
+    let filtered: Vec<String> = filters
+        .into_iter()
+        .map(|(name, found)| {
             format!(
                 "{} (filter={})",
-                String::from_utf8_lossy(row[0]),
-                String::from_utf8_lossy(row[2])
+                String::from_utf8_lossy(&name),
+                found.into_iter().collect::<Vec<_>>().join("/")
             )
         })
         .collect();
     ensure!(
         filtered.is_empty(),
-        "these changed files use a Git filter (Git LFS, git-crypt or another filter attribute), so the snapshot would carry only their filtered form, not their content: {}. Push them and fetch that commit in the destination repository, or revert them, then retry; the source session was left open",
+        "these changed files use a Git filter (Git LFS, git-crypt or another filter attribute), so the snapshot would carry only their filtered form, not their content: {}. Push them and fetch that commit in the destination repository, or revert them, then retry",
         listed(filtered)
     );
     Ok(())

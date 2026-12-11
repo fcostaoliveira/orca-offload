@@ -1621,6 +1621,20 @@ fn checkpoint(
     }
     Ok(true)
 }
+/// Refuses a tree the destination cannot hold, or a destination helper too old
+/// to say. Records a pass so a later resume need not ask again.
+fn destination_preflight(c: &Value, item: &Value, s: &mut Value) -> Result<()> {
+    if let Some(record) = s.as_object_mut() {
+        record.remove("preflight");
+    }
+    if s["destination_capabilities"].is_null() {
+        // Queued by a helper that predates the capability report.
+        s["destination_capabilities"] = base(c, item)?.1;
+    }
+    safety::fits_destination(item, &s["destination_capabilities"], string(s, "base")?)?;
+    s["preflight"] = json!("passed");
+    Ok(())
+}
 fn work(batch: &Path, queued: bool) -> Result<()> {
     let worker_lock = OpenOptions::new()
         .create(true)
@@ -1694,11 +1708,8 @@ fn work(batch: &Path, queued: bool) -> Result<()> {
                 Some("checkpointing" | "awaiting-review")
             ) {
                 validate_source(item)?;
-                if s["destination_capabilities"].is_null() {
-                    // Queued by a helper that predates the capability report.
-                    s["destination_capabilities"] = base(&c, item)?.1;
-                }
-                safety::fits_destination(item, &s["destination_capabilities"])?;
+                // The source is open and its tree can still change: check every pass.
+                destination_preflight(&c, item, &mut s)?;
                 check_destination_agent(&c, item)?;
                 let mut warning = None;
                 let closed = checkpoint(&c, item, &dir, string(&s, "base")?, &mut warning)?;
@@ -1737,6 +1748,12 @@ fn work(batch: &Path, queued: bool) -> Result<()> {
                 // Abandon reads this: until the upload is attempted, the
                 // destination cannot have launched anything for this transfer.
                 s["transfer"] = json!("not-started");
+                save(&record, &s)?;
+            }
+            if s["preflight"] != "passed" {
+                // A batch an older helper left past the checkpoint never ran the
+                // preflight. Its source is closed, so its tree is what was captured.
+                destination_preflight(&c, item, &mut s)?;
                 save(&record, &s)?;
             }
             let started = Instant::now();
@@ -1861,7 +1878,7 @@ fn preview(c: &Value) -> Result<()> {
         );
         let p = tmp.path().join("preview.zip");
         let (known, capabilities) = base(c, item)?;
-        safety::fits_destination(item, &capabilities)?;
+        safety::fits_destination(item, &capabilities, &known)?;
         let head = g(Path::new(string(item, "source")?), &["rev-parse", "HEAD"])?;
         let excluded = snapshot(item, &known, "Preview only", &p)?;
         picker::changes(item)?;
