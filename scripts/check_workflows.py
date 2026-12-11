@@ -7,6 +7,29 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = re.compile(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}\Z")
+# Shell that lets a failed command pass: an alternative after `||`, errexit or
+# pipefail switched off, or a line that ends by discarding its status.
+NEUTERED = re.compile(r"\|\||\bset\s+\+|\bset\s+-o\s+(?:no)|;\s*(?:true|:|exit\s+0)\s*(?:#.*)?$", re.MULTILINE)
+# The release job, as reviewed: every command of every step, in order. Gates are
+# compared as whole commands, so appending `|| true`, a comment or another
+# command to one is a difference, not a match.
+ANCESTRY = ['git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main']
+PACKAGE = ['python3 scripts/package_release.py artifacts release "$GITHUB_SHA" "$GITHUB_REF_NAME"']
+VERSION = ['mkdir "$RUNNER_TEMP/packaged"',
+           'tar -xzf release/orca-offload-Linux-X64.tar.gz -C "$RUNNER_TEMP/packaged" orca-offload',
+           'test "$("$RUNNER_TEMP/packaged/orca-offload" --version)" = "orca-offload $GITHUB_REF_NAME ($GITHUB_SHA)"']
+SCANNER = ["go install github.com/zricethezav/gitleaks/v8@v8.24.3"]
+SCAN = ["python3 scripts/audit_retained.py --directory release"]
+PUBLISH = ['sh scripts/publish_release.sh "$GITHUB_REF_NAME" release']
+RELEASE_COMMANDS = [ANCESTRY, PACKAGE, VERSION, SCANNER, SCAN, PUBLISH]
+STATIC_INSTALLED = ['if [[ "$RUNNER_OS" == Linux ]]; then',
+                    'python3 scripts/check_static.py "$install_dir/orca-offload"',
+                    "fi"]
+
+
+def lines(step):
+    """A step's commands, one per line, without indentation or blank lines."""
+    return [line.strip() for line in step.get("run", "").splitlines() if line.strip()]
 
 
 def load_workflows(root=ROOT):
@@ -37,12 +60,20 @@ def check(workflows):
 
     for name, workflow in workflows.items():
         walk(workflow, name)
+        require("defaults" not in workflow, f"{name}: default shells and directories are not allowed")
         require("pull_request_target" not in workflow.get("on", {}), f"{name}: unsafe PR trigger")
         require(workflow.get("permissions") == {"contents": "read"}, f"{name}: default permissions must be read-only")
         jobs = workflow.get("jobs", {})
         for job_name, job in jobs.items():
             if "uses" not in job:
                 require(0 < int(job.get("timeout-minutes", 0)) <= 30, f"{name}/{job_name}: bounded timeout required")
+            require("defaults" not in job, f"{name}/{job_name}: default shells and directories are not allowed")
+            for step in job.get("steps", []):
+                # GitHub's default shell, and `bash`, stop at the first failing
+                # command; a custom shell template need not.
+                require(step.get("shell", "bash") == "bash", f"{name}/{job_name}: only the default bash shell is allowed")
+                require(not NEUTERED.search(step.get("run", "")),
+                        f"{name}/{job_name}: a step must not ignore a failing command: {step.get('name', step.get('run', ''))[:60]}")
             for permission in job.get("permissions", {}).values():
                 if permission == "write":
                     require((name, job_name) == ("rust.yml", "release"), f"{name}/{job_name}: unexpected write permission")
@@ -64,24 +95,30 @@ def check(workflows):
             "release must only publish version tag pushes")
     steps = release.get("steps", [])
     commands = [step.get("run", "") for step in steps]
+    scripts = [lines(step) for step in steps]
 
     def position(command, message):
-        found = [index for index, run in enumerate(commands) if command in run]
+        found = [index for index, script in enumerate(scripts) if script == command]
         require(len(found) == 1, message)
         return found[0] if found else -1
 
-    publish = position("sh scripts/publish_release.sh \"$GITHUB_REF_NAME\" release",
-                       "release must publish through the rerun-safe script")
+    publish = position(PUBLISH, "release must publish through the rerun-safe script")
     gates = [
-        position("git merge-base --is-ancestor \"$GITHUB_SHA\" refs/remotes/origin/main",
-                 "release must require the tagged commit on main"),
-        position("python3 scripts/package_release.py artifacts release \"$GITHUB_SHA\" \"$GITHUB_REF_NAME\"",
-                 "release must package verified artifacts for this tag"),
-        position("--version)\" = \"orca-offload $GITHUB_REF_NAME ($GITHUB_SHA)\"",
-                 "release must compare the helper's reported version with the tag"),
-        position("python3 scripts/audit_retained.py --directory release",
-                 "release must scan the assets it publishes"),
+        position(ANCESTRY, "release must require the tagged commit on main"),
+        position(PACKAGE, "release must package verified artifacts for this tag"),
+        position(VERSION, "release must compare the helper's reported version with the tag"),
+        position(SCAN, "release must scan the assets it publishes"),
     ]
+    require([script for script in scripts if script] == RELEASE_COMMANDS,
+            "release commands must be exactly the reviewed ones; update RELEASE_COMMANDS with the workflow")
+    for index, step in enumerate(steps):
+        allowed = {"name", "run"} if "run" in step else {"name", "uses", "with"}
+        if index == publish:
+            allowed.add("env")
+            require(step.get("env") == {"GH_TOKEN": "${{ github.token }}"}, "only the release token may be passed to the publisher")
+        # `if` and `continue-on-error` are reported by their own check below.
+        require(set(step) - {"if", "continue-on-error"} <= allowed,
+                f"release step has unreviewed settings: {sorted(set(step) - allowed)}")
     require(publish >= 0 and all(0 <= gate < publish for gate in gates) and gates == sorted(gates),
             "release gates must all run, in order, before publishing")
     require(publish == len(steps) - 1, "publishing must be the last release step")
@@ -94,12 +131,18 @@ def check(workflows):
                 and step.get("with", {}).get("fetch-depth") == "0"
                 and step.get("with", {}).get("persist-credentials") == "false" for step in steps[:1]),
             "release must check out full history without persisted credentials")
-    for label in ("native", "installed"):
-        linux = [step for step in rust[label].get("steps", [])
-                 if "python3 scripts/check_static.py" in step.get("run", "")]
-        require(len(linux) == 1 and linux[0].get("continue-on-error", "false") == "false"
-                and ("runner.os == 'Linux'" == linux[0].get("if") or "RUNNER_OS\" == Linux" in linux[0]["run"]),
-                f"{label}: Linux helpers must be checked for static linking")
+    native = [step for step in rust["native"].get("steps", []) if "check_static.py" in step.get("run", "")]
+    require(len(native) == 1 and lines(native[0]) == ["python3 scripts/check_static.py target/release/orca-offload"]
+            and native[0].get("if") == "runner.os == 'Linux'"
+            and native[0].get("continue-on-error", "false") == "false",
+            "native: Linux helpers must be checked for static linking")
+    installed = [lines(step) for step in rust["installed"].get("steps", [])
+                 if "check_static.py" in step.get("run", "") and "if" not in step
+                 and step.get("continue-on-error", "false") == "false"]
+    require(len(installed) == 1 and installed[0][:1] == ["set -euo pipefail"]
+            and any(installed[0][at:at + 3] == STATIC_INSTALLED for at in range(len(installed[0])))
+            and sum(line.startswith("set ") for line in installed[0]) == 1,
+            "installed: Linux helpers must be checked for static linking")
     require(any("unknown-linux-musl" in step.get("run", "") for step in rust["native"].get("steps", [])),
             "native: Linux helpers must be built for the static musl target")
     require(rust["audit"].get("uses") == "./.github/workflows/publication.yml", "release audit must run at caller commit")

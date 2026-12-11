@@ -115,6 +115,86 @@ class WorkflowPolicy(unittest.TestCase):
                 self.assertTrue(any(error in e for e in check(workflows)), check(workflows))
 
 
+    # Each entry weakens one command so that its failure no longer fails the step.
+    NEUTERS = {
+        "alternative": lambda line: line + " || true",
+        "alternative colon": lambda line: line + " || :",
+        "alternative echo": lambda line: line + " || echo ignored",
+        "errexit off": lambda line: "set +e\n" + line,
+        "errexit off by name": lambda line: "set +o errexit\n" + line,
+        "status discarded": lambda line: line + "; true",
+        "exit zero": lambda line: line + "; exit 0",
+        "conditional chain": lambda line: line + " && echo passed\necho done",
+        "if wrapper": lambda line: "if " + line + "; then echo passed; fi",
+        "negated": lambda line: "! " + line,
+        "background": lambda line: line + " &",
+        "comment": lambda line: line + " # reviewed",
+        "extra command": lambda line: line + "\necho done",
+        "commented out": lambda line: "# " + line + "\ntrue",
+    }
+    GATES = (("release", "merge-base --is-ancestor", "commit on main"),
+             ("release", "package_release.py", "package verified artifacts"),
+             ("release", "--version)", "reported version"),
+             ("release", "audit_retained.py --directory release", "scan the assets"),
+             ("release", "publish_release.sh", "rerun-safe script"),
+             ("native", "check_static.py", "native: Linux helpers must be checked"),
+             ("installed", "check_static.py", "installed: Linux helpers must be checked"))
+
+    def test_a_gate_whose_failure_is_ignored_is_rejected(self):
+        for job, text, error in self.GATES:
+            for label, neuter in self.NEUTERS.items():
+                with self.subTest(job=job, gate=text, neuter=label):
+                    workflows = copy.deepcopy(self.workflows)
+                    changed = 0
+                    for step in workflows["rust.yml"]["jobs"][job]["steps"]:
+                        rows = step.get("run", "").split("\n")
+                        for index, row in enumerate(rows):
+                            if text in row:
+                                indent = row[:len(row) - len(row.lstrip())]
+                                rows[index] = "\n".join(indent + part for part in neuter(row.strip()).split("\n"))
+                                changed += 1
+                        if "run" in step:
+                            step["run"] = "\n".join(rows)
+                    self.assertEqual(changed, 1)
+                    self.assertTrue(any(error in e for e in check(workflows)), check(workflows))
+
+    def test_shell_settings_that_hide_failures_are_rejected(self):
+        for job, text, _ in self.GATES:
+            for change in ({"shell": "bash {0}"}, {"shell": "sh"}, {"working-directory": "/tmp"},
+                           {"env": {"GITHUB_SHA": "main"}}):
+                if job != "release" and "shell" not in change:
+                    continue
+                with self.subTest(job=job, gate=text, change=change):
+                    workflows = copy.deepcopy(self.workflows)
+                    step, = [step for step in workflows["rust.yml"]["jobs"][job]["steps"]
+                             if text in step.get("run", "")]
+                    step.update(change)
+                    errors = check(workflows)
+                    self.assertTrue(any("default bash shell" in e or "unreviewed settings" in e
+                                        or "only the release token" in e for e in errors), errors)
+        for scope in (self.workflows["rust.yml"], self.workflows["rust.yml"]["jobs"]["release"]):
+            scope["defaults"] = {"run": {"shell": "bash {0}"}}
+            self.assertTrue(any("default shells" in e for e in check(self.workflows)))
+            del scope["defaults"]
+
+    def test_inserted_release_commands_are_rejected(self):
+        self.release_steps().insert(1, {"run": "git update-ref refs/remotes/origin/main HEAD"})
+        self.assertTrue(any("exactly the reviewed ones" in e for e in check(self.workflows)))
+
+    def test_ignored_failures_are_rejected_in_every_workflow(self):
+        for name, job in (("ci.yml", "integration"), ("publication.yml", "disclosure"),
+                          ("publication.yml", "dependencies"), ("rust.yml", "native")):
+            for label in ("alternative", "errexit off", "status discarded", "exit zero"):
+                with self.subTest(workflow=name, job=job, neuter=label):
+                    workflows = copy.deepcopy(self.workflows)
+                    step = [step for step in workflows[name]["jobs"][job]["steps"] if "run" in step][-1]
+                    rows = step["run"].rstrip("\n").split("\n")
+                    rows[-1] = self.NEUTERS[label](rows[-1])
+                    step["run"] = "\n".join(rows)
+                    self.assertTrue(any("must not ignore a failing command" in e for e in check(workflows)),
+                                    check(workflows))
+
+
 class StaticHelper(unittest.TestCase):
     def test_dynamic_and_static_programs_are_told_apart(self):
         import shutil
