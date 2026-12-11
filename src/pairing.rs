@@ -42,14 +42,23 @@ pub(super) fn validate_saved_host(c: &Value) -> Result<()> {
     Ok(())
 }
 
-fn rpc(c: &Value, mut request: Value) -> Result<Value> {
+fn request(c: &Value, mut request: Value) -> Result<Value> {
     validate(c)?;
     request["protocol"] = json!(1);
     let data = serde_json::to_string(&request)?;
     let response = orca(&[
-        "plugin", "dev", "request", string(c, "orca_receiver")?, "offload.rpc",
-        "--data", &data, "--timeout-ms", "10000", "--environment", string(c, "orca_environment")?,
-    ]).context("Paired receiver request failed. Pair the destination on this source and load its approved receiver development plugin; no SSH fallback was attempted")?;
+        "plugin",
+        "dev",
+        "request",
+        string(c, "orca_receiver")?,
+        "offload.rpc",
+        "--data",
+        &data,
+        "--timeout-ms",
+        "10000",
+        "--environment",
+        string(c, "orca_environment")?,
+    ])?;
     ensure!(
         response["name"] == "offload.rpc",
         "unexpected paired receiver response"
@@ -61,53 +70,117 @@ fn rpc(c: &Value, mut request: Value) -> Result<Value> {
     Ok(response["result"].clone())
 }
 
+// One attempt, for requests that open a conversation with the receiver or
+// must not be repeated. A failure here is most often a setup problem.
+fn rpc(c: &Value, body: Value) -> Result<Value> {
+    request(c, body).context("Paired receiver request failed. Pair the destination on this source and load its approved receiver development plugin; no SSH fallback was attempted")
+}
+
+const ATTEMPTS: u32 = 4;
+
+// begin, chunk, seal, poll, release and discard have the same effect however
+// often the receiver sees them. A transfer makes thousands of these requests,
+// each a separate Orca CLI call, usually after the source terminal is closed,
+// so one that fails in transit is repeated before the handoff is given up.
+// `run` is never sent through here: its outcome may be unknown.
+fn rpc_idempotent(c: &Value, body: Value) -> Result<Value> {
+    let op = body["op"].as_str().unwrap_or("request").to_owned();
+    let mut attempt = 1;
+    loop {
+        match request(c, body.clone()) {
+            Ok(value) => return Ok(value),
+            Err(error) if attempt == ATTEMPTS => {
+                return Err(error.context(format!("Paired receiver request `{op}` failed {ATTEMPTS} times in a row; the last error follows. No SSH fallback was attempted")))
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(250 << attempt)),
+        }
+        attempt += 1;
+    }
+}
+
+// Cleanup the handoff does not depend on. The receiver refuses whatever is not
+// safe to drop, and one that predates these requests rejects them.
+fn cleanup(result: Result<Value>, what: &str) {
+    if let Err(error) = result {
+        eprintln!(
+            "{what} was left on the paired receiver: {}",
+            clean(&format!("{error:#}"))
+        );
+    }
+}
+
+// One attempt: a refusal is the expected answer when a job owns the upload,
+// and the receiver expires an abandoned upload by itself.
+fn discard(c: &Value, uid: &str, what: &str) {
+    cleanup(request(c, json!({"op":"discard","id":uid})), what);
+}
+
+fn send_upload(c: &Value, mut file: File, uid: &str) -> Result<()> {
+    let length = file.metadata()?.len();
+    ensure!(length <= MAX_UPLOAD_BYTES, "paired upload exceeds 512 MiB");
+    file.seek(SeekFrom::Start(0))?;
+    let checksum = hash(&mut file)?;
+    file.seek(SeekFrom::Start(0))?;
+    ensure!(
+        rpc_idempotent(
+            c,
+            json!({"op":"begin","id":uid,"size":length,"sha256":checksum})
+        )?["accepted"]
+            == true,
+        "paired receiver did not accept upload"
+    );
+    let mut offset = 0u64;
+    let mut buffer = vec![0u8; CHUNK];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        let mut hex = String::with_capacity(count * 2);
+        use std::fmt::Write;
+        for byte in &buffer[..count] {
+            write!(&mut hex, "{byte:02x}")?;
+        }
+        let response = rpc_idempotent(c, json!({"op":"chunk","id":uid,"offset":offset,"hex":hex}))?;
+        offset += count as u64;
+        ensure!(
+            response["offset"].as_u64() == Some(offset),
+            "paired upload acknowledgement mismatch"
+        );
+    }
+    ensure!(offset == length, "input changed during upload");
+    ensure!(
+        rpc_idempotent(c, json!({"op":"seal","id":uid}))?["sha256"] == checksum,
+        "paired upload checksum acknowledgement mismatch"
+    );
+    Ok(())
+}
+
 pub fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> {
     validate_saved_host(c)?;
     let job = id();
     let mut upload = None;
-    if let Some(mut file) = input {
-        let length = file.metadata()?.len();
-        ensure!(length <= MAX_UPLOAD_BYTES, "paired upload exceeds 512 MiB");
-        file.seek(SeekFrom::Start(0))?;
-        let checksum = hash(&mut file)?;
-        file.seek(SeekFrom::Start(0))?;
+    if let Some(file) = input {
         let uid = id();
-        ensure!(
-            rpc(
-                c,
-                json!({"op":"begin","id":uid,"size":length,"sha256":checksum})
-            )?["accepted"]
-                == true,
-            "paired receiver did not accept upload"
-        );
-        let mut offset = 0u64;
-        let mut buffer = vec![0u8; CHUNK];
-        loop {
-            let count = file.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            let mut hex = String::with_capacity(count * 2);
-            use std::fmt::Write;
-            for byte in &buffer[..count] {
-                write!(&mut hex, "{byte:02x}")?;
-            }
-            let response = rpc(c, json!({"op":"chunk","id":uid,"offset":offset,"hex":hex}))?;
-            offset += count as u64;
-            ensure!(
-                response["offset"].as_u64() == Some(offset),
-                "paired upload acknowledgement mismatch"
-            );
+        if let Err(error) = send_upload(c, file, &uid) {
+            // No job was submitted, so nothing can still need these bytes. Left
+            // in place they would keep their full declared size reserved.
+            discard(c, &uid, "An incomplete upload");
+            return Err(error);
         }
-        ensure!(offset == length, "input changed during upload");
-        ensure!(
-            rpc(c, json!({"op":"seal","id":uid}))?["sha256"] == checksum,
-            "paired upload checksum acknowledgement mismatch"
-        );
         upload = Some(uid);
     }
-    let response = rpc(c, json!({"op":"run","id":job,"args":args,"upload":upload}))
-        .with_context(|| format!("Paired job {job} may have started; inspect ~/.orca-offload/paired/jobs/{job} on the destination before retrying"))?;
+    let response = match rpc(c, json!({"op":"run","id":job,"args":args,"upload":upload})) {
+        Ok(response) => response,
+        Err(error) => {
+            // The receiver keeps an upload that a committed job names, so this
+            // only removes the input of a job that was refused.
+            if let Some(uid) = &upload {
+                discard(c, uid, "An unused upload");
+            }
+            return Err(error.context(format!("Paired job {job} may have started; inspect ~/.orca-offload/paired/jobs/{job} on the destination before retrying")));
+        }
+    };
     ensure!(
         response["job"] == job,
         "paired job acknowledgement mismatch"
@@ -119,18 +192,23 @@ pub fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> 
     };
     let deadline = Instant::now() + Duration::from_secs(timeout);
     loop {
-        let response = rpc(c, json!({"op":"poll","id":job}))
+        let response = rpc_idempotent(c, json!({"op":"poll","id":job}))
             .with_context(|| format!("Paired job {job} may still be running; inspect its destination receipt before retrying"))?;
         if response["done"] == true {
-            ensure!(
-                response["ok"] == true,
-                "Paired job {job} failed: {}",
-                response["error"]
-            );
+            if response["ok"] != true {
+                // The error is reported below and recorded with the batch. The
+                // job's directory and upload would otherwise stay reserved on
+                // the receiver until someone removed them by hand.
+                cleanup(
+                    rpc_idempotent(c, json!({"op":"release","id":job,"failed":true})),
+                    "The failed job's state",
+                );
+                bail!("Paired job {job} failed: {}", response["error"]);
+            }
             let stdout = string(&response, "stdout")?.as_bytes().to_vec();
             // Losing cleanup acknowledgement must not turn a successful receive
             // into a failed handoff. The durable receiver receipt remains.
-            if let Err(error) = rpc(c, json!({"op":"release","id":job})) {
+            if let Err(error) = rpc_idempotent(c, json!({"op":"release","id":job})) {
                 eprintln!(
                     "Paired job {job} succeeded; upload cleanup needs attention: {}",
                     clean(&error.to_string())
@@ -163,26 +241,14 @@ fn mib(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / (1 << 20) as f64)
 }
 
-const STATUS_ATTEMPTS: u32 = 4;
-
-// Ask the running receiver what it is and how much quota is left. `size` is the
-// upload to plan for; without it the receiver assumes its readiness default.
-fn receiver_status(c: &Value, size: Option<u64>) -> Result<Value> {
+// Asks the running receiver what it is and how much quota is left. `size` is
+// the upload to plan for; without it the receiver assumes its readiness default.
+fn status_request(size: Option<u64>) -> Value {
     let mut request = json!({"op":"status"});
     if let Some(size) = size {
         request["size"] = json!(size);
     }
-    // Read-only, so a request lost in transit is repeated. Otherwise one relay
-    // hiccup would read as a receiver that lacks this operation.
-    let mut attempt = 1;
-    loop {
-        match rpc(c, request.clone()) {
-            Ok(status) => return Ok(status),
-            Err(error) if attempt == STATUS_ATTEMPTS => return Err(error),
-            Err(_) => std::thread::sleep(Duration::from_millis(250 << attempt)),
-        }
-        attempt += 1;
-    }
+    request
 }
 
 // The receiver computes both figures from its own reservation rules. They are
@@ -259,7 +325,8 @@ fn quota_check(c: &Value, status: &Value) -> Value {
 /// quota only after the close, when a rejection would strand the handoff.
 /// `bytes` is the size of the snapshot to upload, when it is already known.
 pub fn require_capacity(c: &Value, bytes: Option<u64>) -> Result<()> {
-    let status = receiver_status(c, bytes).with_context(|| {
+    // Read-only, so a request lost in transit is repeated before refusing.
+    let status = rpc_idempotent(c, status_request(bytes)).with_context(|| {
         format!(
             "Could not confirm the paired receiver's free quota; the source terminal was left open. If the destination is reachable, its running receiver predates this build. {}",
             reload_step(c)
@@ -286,7 +353,9 @@ pub fn report(c: &Value) -> Result<Value> {
     // An old receiver has no status operation. Whether this failure is that or a
     // lost connection is decided by the helper request below, which every
     // receiver version answers.
-    let status = receiver_status(c, None);
+    // Repeated like any read-only request: one relay hiccup must not read as
+    // a receiver that lacks this operation.
+    let status = rpc_idempotent(c, status_request(None));
     let mut receiver = match &status {
         Ok(status) => vec![plugin_check(c, status), quota_check(c, status)],
         Err(error) => vec![

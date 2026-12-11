@@ -5,7 +5,7 @@ import * as fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { createReceiver, dispatch, validateCall, MAX_UPLOAD } from './bridge.mjs'
+import { createReceiver, dispatch, validateCall, MAX_UPLOAD, MAX_RESULT } from './bridge.mjs'
 
 const id = 'a'.repeat(32)
 const hash = 'b'.repeat(64)
@@ -76,12 +76,12 @@ test('same-process upload reservations and ID collisions fail closed without all
   }
 })
 
-test('runner rejects bounded output just beyond its 8 MiB limit', () => {
+test('runner rejects output just beyond its result limit', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'receiver-output-'))
   try {
     fs.mkdirSync(path.join(home, '.local/bin'), { recursive: true })
     const helper = path.join(home, '.local/bin/orca-offload')
-    fs.writeFileSync(helper, `#!${process.execPath}\nprocess.stdout.write(Buffer.alloc(8 * 1024 * 1024 + 65536, 120))\n`, { mode: 0o700 })
+    fs.writeFileSync(helper, `#!${process.execPath}\nprocess.stdout.write(Buffer.alloc(${MAX_RESULT} + 65536, 120))\n`, { mode: 0o700 })
     const job = path.join(home, '.orca-offload/paired/jobs', id)
     fs.mkdirSync(job, { mode: 0o700, recursive: true })
     fs.writeFileSync(path.join(job, 'request.json'), JSON.stringify({ args: ['--revision'], upload: null }))

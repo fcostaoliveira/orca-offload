@@ -6,7 +6,7 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { createReceiver, cleanEnvironment, validateCall, write, sourceDigest, READY_UPLOAD, MAX_UPLOAD } from './bridge.mjs'
+import { createReceiver, cleanEnvironment, validateCall, write, sourceDigest, processIdentity, READY_UPLOAD, MAX_UPLOAD, MAX_RESULT } from './bridge.mjs'
 import { runJob, trustedHelper } from './runner.mjs'
 
 const id = n => n.toString(16).padStart(32, '0')
@@ -312,4 +312,167 @@ test('status identifies the receiver sources loaded at module start, not the fil
   const { running, disk } = JSON.parse(child.stdout)
   assert.equal(running, digest)
   assert.notEqual(disk, digest)
+})
+
+// A runner that has exited: its PID is free, or held by some other process.
+function exited() {
+  const child = spawnSync(process.execPath, ['-e', ''])
+  return { pid: child.pid, start: 'f'.repeat(16) }
+}
+const started = (f, n, owner) => fs.writeFileSync(path.join(f.job(n), 'started'), owner === '' ? '' : JSON.stringify(owner))
+const later = (f, ms) => createReceiver({ ...f.settings, now: () => Date.now() + ms })
+
+test('discard frees an abandoned upload but never the input of a job', t => {
+  const f = fixture(t, { quota: 400000 })
+  f.request('begin', 1, { size: 300000, sha256: hash('') })
+  assert.throws(() => f.request('begin', 2, { size: 300000, sha256: hash('') }), /quota/)
+  assert.deepEqual(f.request('discard', 1), { discarded: true })
+  assert.equal(fs.existsSync(path.join(f.root, 'uploads', id(1))), false)
+  f.request('begin', 2, { size: 300000, sha256: hash('') })
+  assert.deepEqual(f.request('discard', 1), { discarded: true }) // repeat or unknown: nothing to do
+  assert.deepEqual(f.request('discard', 2), { discarded: true })
+  const upload = f.upload(3)
+  f.request('run', 4, { args: ['_probe'], upload })
+  assert.throws(() => f.request('discard', 3), /belongs to a job/)
+  assert.equal(fs.existsSync(path.join(f.root, 'uploads', upload, 'blob')), true)
+  assert.throws(() => f.request('discard', 0, { id: '../jobs' }), /Invalid request ID/)
+})
+
+test('a job whose runner died is reported failed and stops reserving', { skip: !processIdentity() && 'no process start time on this platform' }, t => {
+  const f = fixture(t, { quota: 200000, maxResult: 1024 })
+  const upload = f.upload(100)
+  f.request('run', 1, { args: ['_probe'], upload })
+  // A running runner, and one from a receiver that recorded no owner, keep the job open.
+  for (const owner of [{ pid: process.pid, start: processIdentity() }, '']) {
+    started(f, 1, owner)
+    assert.deepEqual(f.request('poll', 1), { done: false })
+    assert.throws(() => f.request('run', 2, { args: ['--revision'] }), /quota/)
+    assert.throws(() => f.request('release', 1), /has not finished/)
+    assert.throws(() => f.request('release', 1, { failed: true }), /has not finished/)
+  }
+  started(f, 1, exited())
+  const result = f.request('poll', 1)
+  assert.deepEqual([result.done, result.ok], [true, false])
+  assert.match(result.error, /Runner exited without recording a result/)
+  assert.deepEqual(f.request('run', 1, { args: ['_probe'], upload }), { job: id(1) })
+  assert.equal(f.launches.length, 1) // never relaunched
+  f.request('run', 2, { args: ['--revision'] }) // the reservation is gone
+})
+
+test('a new request finds dead runners without anyone polling them', { skip: !processIdentity() && 'no process start time on this platform' }, t => {
+  const f = fixture(t, { quota: 200000, maxResult: 1024 })
+  f.request('run', 1, { args: ['--revision'] })
+  started(f, 1, exited())
+  // 137216 bytes were reserved for the result this runner can no longer write.
+  assert.ok(createReceiver(f.settings)({ protocol: 1, op: 'status', size: 0 }).used < 100000)
+  f.request('run', 2, { args: ['--revision'] })
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.job(1), 'result.json'), 'utf8')).ok, false)
+})
+
+test('a job whose runner never started expires, and a late runner cannot run it', t => {
+  const f = fixture(t, { quota: 200000, maxResult: 1024 }); helper(f)
+  f.request('run', 1, { args: ['--revision'] })
+  assert.deepEqual(later(f, 59000)({ protocol: 1, op: 'poll', id: id(1) }), { done: false })
+  const result = later(f, 61000)({ protocol: 1, op: 'poll', id: id(1) })
+  assert.deepEqual([result.done, result.ok], [true, false])
+  assert.match(result.error, /did not start.*not run/)
+  // The expiry owns the job now: the runner that finally starts must not act.
+  assert.throws(() => runJob(f.job(1), { home: f.home, invoke: () => assert.fail('must not invoke') }), /EEXIST/)
+  assert.deepEqual(f.request('poll', 1), result)
+  f.request('run', 2, { args: ['--revision'] })
+  // A runner that did start is never expired, however long it takes.
+  started(f, 2, '')
+  assert.deepEqual(later(f, 86400000)({ protocol: 1, op: 'poll', id: id(2) }), { done: false })
+})
+
+test('the source can release a failed job after reporting it, and the receipt keeps the outcome', t => {
+  const f = fixture(t)
+  const upload = f.upload(100)
+  f.request('run', 1, { args: ['_probe'], upload })
+  write(path.join(f.job(1), 'result.json'), { ok: false, error: 'fixture failure' })
+  assert.throws(() => f.request('release', 1), /Keep failed job state/)
+  assert.throws(() => f.request('release', 1, { failed: 'yes' }), /Invalid release/)
+  assert.deepEqual(f.request('release', 1, { failed: true }), { released: true })
+  assert.equal(fs.existsSync(f.job(1)), false)
+  assert.equal(fs.existsSync(path.join(f.root, 'uploads', upload)), false)
+  const poll = f.request('poll', 1)
+  assert.deepEqual([poll.done, poll.ok, poll.released], [true, false, true])
+  assert.deepEqual(f.request('run', 1, { args: ['_probe'], upload }), { job: id(1) })
+  assert.equal(f.request('poll', 1).ok, false)
+  assert.deepEqual(f.request('release', 1, { failed: true }), { released: true })
+  assert.equal(f.launches.length, 1)
+  // The flag permits releasing a failure; it does not turn a success into one.
+  f.request('run', 2, { args: ['--revision'] }); f.done(2)
+  f.request('release', 2, { failed: true })
+  assert.deepEqual(f.request('poll', 2), { done: true, ok: true, released: true })
+})
+
+test('an upload nobody ran or wrote to for a day is expired; one that belongs to a job is kept', t => {
+  const f = fixture(t, { quota: 500000 })
+  f.request('begin', 1, { size: 300000, sha256: hash('') })
+  const owned = f.upload(2)
+  f.request('run', 3, { args: ['_probe'], upload: owned })
+  const hour = 3600000
+  assert.throws(() => later(f, 23 * hour)({ protocol: 1, op: 'begin', id: id(4), size: 300000, sha256: hash('') }), /quota/)
+  assert.equal(fs.existsSync(path.join(f.root, 'uploads', id(1))), true)
+  assert.deepEqual(later(f, 25 * hour)({ protocol: 1, op: 'begin', id: id(4), size: 300000, sha256: hash('') }), { accepted: true })
+  assert.equal(fs.existsSync(path.join(f.root, 'uploads', id(1))), false)
+  assert.equal(fs.existsSync(path.join(f.root, 'uploads', owned, 'blob')), true)
+})
+
+test('seal refuses an upload that is not a regular file', t => {
+  const f = fixture(t)
+  const data = 'harmless fixture', outside = path.join(f.home, 'elsewhere')
+  fs.writeFileSync(outside, data)
+  f.request('begin', 1, { size: data.length, sha256: hash(data) })
+  const part = path.join(f.root, 'uploads', id(1), 'part')
+  fs.unlinkSync(part); fs.symlinkSync(outside, part)
+  assert.throws(() => f.request('seal', 1), /not a regular file/)
+  assert.equal(fs.existsSync(path.join(f.root, 'uploads', id(1), 'blob')), false)
+})
+
+test('runner records which process owns the job before it invokes the helper', t => {
+  const f = fixture(t); helper(f)
+  f.request('run', 1, { args: ['--revision'] })
+  runJob(f.job(1), { home: f.home, invoke: () => {
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.job(1), 'started'), 'utf8')),
+      { pid: process.pid, start: processIdentity() })
+    assert.deepEqual(f.request('poll', 1), { done: false })
+    return { status: 0, stdout: 'fixture' }
+  } })
+  assert.deepEqual(fs.readdirSync(f.job(1)).sort(), ['request.json', 'result.json', 'started'])
+  assert.deepEqual(f.request('poll', 1), { done: true, ok: true, stdout: 'fixture' })
+})
+
+test('a helper that times out is killed together with the processes it started', async t => {
+  const f = fixture(t)
+  fs.mkdirSync(path.join(f.home, '.local/bin'), { recursive: true })
+  const marker = path.join(f.home, 'written-after-the-job-failed')
+  fs.writeFileSync(path.join(f.home, '.local/bin/orca-offload'),
+    `#!/bin/sh\n(sleep 1; echo late > '${marker}') >/dev/null 2>&1 &\nsleep 30\n`, { mode: 0o700 })
+  f.request('run', 1, { args: ['_repos'] })
+  // The production call with only its 90 s limit shortened.
+  const result = runJob(f.job(1), { home: f.home, invoke: (file, args, options) => spawnSync(file, args, { ...options, timeout: 300 }) })
+  assert.equal(result.ok, false)
+  assert.match(result.error, /ETIMEDOUT/)
+  await new Promise(resolve => setTimeout(resolve, 1500))
+  assert.equal(fs.existsSync(marker), false)
+})
+
+test('a stored result always fits in the reply the source can read', t => {
+  const source = fs.readFileSync(new URL('../src/rpc.rs', import.meta.url), 'utf8')
+  const [, expression] = /const OUTPUT_LIMIT: usize = ([0-9* ]+);/.exec(source)
+  const limit = expression.split('*').reduce((product, factor) => product * Number(factor), 1)
+  assert.ok(limit > 0)
+  // Control characters are the worst case: six bytes each once JSON-escaped.
+  const f = fixture(t, { maxResult: MAX_RESULT }); helper(f)
+  for (const [n, reply] of [[1, { status: 0, stdout: '\u0001'.repeat(MAX_RESULT) }],
+    [2, { status: 1, stderr: '\u0001'.repeat(MAX_RESULT + 1000) }]]) {
+    f.request('run', n, { args: ['--revision'] })
+    runJob(f.job(n), { home: f.home, invoke: () => reply })
+    // Orca's CLI wraps the handler's reply in its own JSON envelope.
+    const reply_ = JSON.stringify({ ok: true, result: { name: 'offload.rpc', result: f.request('poll', n) } })
+    assert.ok(Buffer.byteLength(reply_) > 5 * MAX_RESULT)
+    assert.ok(Buffer.byteLength(reply_) + 65536 <= limit, `${Buffer.byteLength(reply_)} of ${limit}`)
+  }
 })

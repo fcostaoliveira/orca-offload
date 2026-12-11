@@ -4,7 +4,7 @@ import * as fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 export const MAX_UPLOAD = 512 * 1024 * 1024
@@ -39,12 +39,71 @@ export function write(p, value) {
   fs.renameSync(tmp, p)
   syncDirectory(path.dirname(p))
 }
-function digest(p) {
-  const hash = createHash('sha256'), buf = Buffer.alloc(CHUNK)
-  const fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
-  try { let n; while ((n = fs.readSync(fd, buf)) > 0) hash.update(buf.subarray(0, n)) }
-  finally { fs.closeSync(fd) }
-  return hash.digest('hex')
+// Size and digest come from one descriptor that never follows a link, so the
+// bytes checked are the bytes of the regular file at this name.
+function matches(p, meta) {
+  let fd
+  try { fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW) }
+  catch (error) {
+    assert(error.code !== 'ELOOP' && error.code !== 'EMLINK', 'Upload is not a regular file')
+    throw error
+  }
+  try {
+    const stat = fs.fstatSync(fd)
+    assert(stat.isFile(), 'Upload is not a regular file')
+    if (stat.size !== meta.size) return false
+    const hash = createHash('sha256'), buf = Buffer.alloc(CHUNK)
+    let n
+    while ((n = fs.readSync(fd, buf)) > 0) hash.update(buf.subarray(0, n))
+    return hash.digest('hex') === meta.sha256
+  } finally { fs.closeSync(fd) }
+}
+
+// A PID alone does not name a process: the number is reused after a reboot and,
+// eventually, within one boot. Pair it with a token for when the process
+// started. null means this platform could not tell.
+let bootId
+function startToken(pid) {
+  try {
+    if (process.platform === 'linux') {
+      // Field 22 is the start time in clock ticks since boot; the per-boot ID
+      // keeps equal tick counts of different boots apart. The command name may
+      // contain spaces and parentheses, so split after its closing one.
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8')
+      const ticks = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]
+      if (!/^[0-9]+$/.test(ticks || '')) return null
+      bootId ??= fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()
+      return createHash('sha256').update(`${bootId}:${ticks}`).digest('hex').slice(0, 16)
+    }
+    const ps = spawnSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)],
+      { encoding: 'utf8', timeout: 2000, env: { LC_ALL: 'C', TZ: 'UTC' } })
+    if (ps.error) return null
+    const started = (ps.stdout || '').trim()
+    if (ps.status !== 0 || !started) return ps.status === 1 && !started ? false : null
+    return createHash('sha256').update(`lstart:${started}`).digest('hex').slice(0, 16)
+  } catch (error) {
+    return ['ENOENT', 'ESRCH'].includes(error.code) ? false : null
+  }
+}
+let ownToken
+export function processIdentity() {
+  if (ownToken === undefined) ownToken = startToken(process.pid) || null
+  return ownToken
+}
+// true: that process is gone. false: it is running. null: the PID is in use
+// but nothing shows whether by the same process.
+export function processGone(pid, token) {
+  try { process.kill(pid, 0) }
+  catch (error) {
+    // EPERM: the PID now belongs to another account. Everything that shares
+    // this private state runs as its owner, so the recorded process is gone.
+    if (error.code === 'ESRCH' || error.code === 'EPERM') return true
+    throw error
+  }
+  if (!token) return null
+  const actual = startToken(pid)
+  if (actual === false) return true
+  return actual === null ? null : actual !== token
 }
 function usage(p) {
   let total = 0
@@ -90,7 +149,21 @@ export function validateCall(args, input) {
   if (args[0] === '_receive') assert(validId.test(args[1]) && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(args[2]) && validHash.test(args[4]), 'Invalid transfer identity')
 }
 
-export const MAX_RESULT = 8 * 1024 * 1024
+// The source reads a poll reply through a pipe bounded at 8 MiB (OUTPUT_LIMIT
+// in src/rpc.rs). JSON escaping can turn each byte into six, so a larger
+// result could be stored here and never be read there.
+export const MAX_RESULT = 1024 * 1024
+// The source gives each request 10 s (--timeout-ms in src/pairing.rs). Give up
+// waiting for admission first, so it receives the busy message and not a
+// transport timeout.
+export const ADMISSION_TIMEOUT_MS = 7000
+// A runner starts within milliseconds of its launch.
+const START_GRACE_MS = 60 * 1000
+// An upload in progress is written every few seconds. A day also covers a
+// source that slept in the middle of one.
+const UPLOAD_IDLE_MS = 24 * 60 * 60 * 1000
+const RUNNER_LOST = 'Runner exited without recording a result; the helper may or may not have finished. Inspect remote state before retrying.'
+const RUNNER_NEVER_STARTED = 'Runner did not start, so the helper was not run. It is safe to retry.'
 const JOB_OVERHEAD = 64 * 1024
 const UPLOAD_OVERHEAD = 16384
 // Largest request.json the status estimate allows for; real ones are far smaller.
@@ -121,22 +194,35 @@ const fingerprint = spec => createHash('sha256').update(JSON.stringify({ args: s
 // before choosing a ticket, then waits for earlier (ticket, unique name) pairs.
 // Unique owner directories avoid the stale-unlink race of a shared PID lock:
 // cleanup can never unlink a successor's lock. No external lock utility needed
-// on Linux or macOS. A reused PID is treated as live, conservatively failing busy.
-export function acquireAdmission(root, timeoutMs = 10000) {
+// on Linux or macOS.
+//
+// A ticket directory is named PID-UUID-START. START identifies the process that
+// holds the PID (see startToken), so a ticket left by a process that died is
+// recognized even after its PID was reused. Tickets without START come from
+// earlier receivers or platforms that cannot tell; those are trusted while
+// their PID is in use, unless they predate this boot.
+const ticketName = /^([1-9][0-9]*)-[a-f0-9-]{36}(?:-([a-f0-9]{16}))?$/
+export function acquireAdmission(root, timeoutMs = ADMISSION_TIMEOUT_MS) {
   const locks = directory(path.join(root, '.admission'))
-  const owner = `${process.pid}-${randomUUID()}`, mine = path.join(locks, owner)
+  const token = processIdentity()
+  const owner = `${process.pid}-${randomUUID()}${token ? `-${token}` : ''}`, mine = path.join(locks, owner)
   const started = performance.now(), sleeper = new Int32Array(new SharedArrayBuffer(4))
   const pause = () => {
     assert(performance.now() - started < timeoutMs, 'Receiver admission busy; retry after the active request finishes')
     Atomics.wait(sleeper, 0, 0, 5)
   }
   function peer(name) {
-    assert(/^[1-9][0-9]*-[a-f0-9-]{36}$/.test(name), 'Invalid receiver admission state; inspect lock directory')
+    // Only ticket directories contend. A stray file, such as a .DS_Store left
+    // by browsing here, is nobody's ticket and must not block requests.
+    const parsed = ticketName.exec(name)
+    if (!parsed) return null
     const dir = path.join(locks, name)
     try {
-      try { process.kill(Number(name.split('-')[0]), 0) }
-      catch (error) {
-        if (error.code !== 'ESRCH') throw error
+      let gone = processGone(Number(parsed[1]), parsed[2])
+      // No process survives a reboot. The clock is consulted only when the
+      // start token cannot decide.
+      if (gone === null) gone = fs.lstatSync(dir).mtimeMs < Date.now() - os.uptime() * 1000 - 5000
+      if (gone) {
         fs.rmSync(dir, { recursive: true, force: true })
         return null
       }
@@ -176,7 +262,8 @@ export function acquireAdmission(root, timeoutMs = 10000) {
 // Test limits and launch injection are local construction options, not protocol
 // fields or inherited environment variables.
 export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 1024,
-  uploadLimit = 1024, maxResult = MAX_RESULT, launch = spawn, env = process.env } = {}) {
+  uploadLimit = 1024, maxResult = MAX_RESULT, launch = spawn, env = process.env,
+  startGraceMs = START_GRACE_MS, uploadIdleMs = UPLOAD_IDLE_MS, now = Date.now } = {}) {
   function root() {
     return directory(path.join(directory(path.join(home, '.orca-offload')), 'paired'))
   }
@@ -188,11 +275,73 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
   const receiptPath = id => named('receipts', id)
   function completeUpload(id) {
     const dir = uploadDir(id), meta = read(path.join(dir, 'meta.json')), blob = path.join(dir, 'blob')
-    const fd = fs.openSync(blob, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
-    try { assert(fs.fstatSync(fd).isFile() && fs.fstatSync(fd).size === meta.size, 'Upload is incomplete') }
-    finally { fs.closeSync(fd) }
-    assert(digest(blob) === meta.sha256, 'Upload checksum mismatch')
+    assert(matches(blob, meta), 'Upload is incomplete or its checksum differs')
     return { blob, meta }
+  }
+  // Create `name` with its content in one step, failing if it exists. Whoever
+  // creates a job's `started` owns the job: a runner, or the expiry below.
+  function claim(file, value) {
+    const tmp = `${file}.${process.pid}.tmp`
+    fs.rmSync(tmp, { force: true })
+    const fd = fs.openSync(tmp, 'wx', 0o600)
+    try { fs.writeFileSync(fd, JSON.stringify(value)); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+    try { fs.linkSync(tmp, file); return true }
+    catch (error) { if (error.code === 'EEXIST') return false; throw error }
+    finally { fs.rmSync(tmp, { force: true }) }
+  }
+  // Give a job that can no longer produce a result a failed one, so it stops
+  // holding a running reservation and its caller stops waiting. Only a job
+  // whose runner is provably gone, or never began, is touched.
+  function settle(dir) {
+    const result = path.join(dir, 'result.json'), spec = path.join(dir, 'request.json')
+    if (fs.existsSync(result) || !fs.existsSync(spec)) return
+    const started = path.join(dir, 'started')
+    let text
+    try { text = fs.readFileSync(started, 'utf8') }
+    catch (error) { if (error.code !== 'ENOENT') throw error }
+    if (text === undefined) {
+      if (now() - fs.lstatSync(spec).mtimeMs < startGraceMs) return
+      // Taking `started` first means a runner that begins late finds the job
+      // owned and exits without running the helper.
+      if (!claim(started, { expired: true })) return
+      syncDirectory(dir)
+      write(result, { ok: false, error: RUNNER_NEVER_STARTED })
+      return
+    }
+    let owner
+    try { owner = JSON.parse(text) } catch { return } // written by an earlier runner: unknown
+    if (owner?.expired === true) return write(result, { ok: false, error: RUNNER_NEVER_STARTED })
+    if (!Number.isSafeInteger(owner?.pid) || owner.pid <= 0 || typeof owner.start !== 'string') return
+    // Decide that the runner is gone before looking again for its result: a
+    // dead process cannot commit one afterwards.
+    if (processGone(owner.pid, owner.start) === true && !fs.existsSync(result)) write(result, { ok: false, error: RUNNER_LOST })
+  }
+  // Before admitting new work, stop charging for work that cannot continue.
+  function reclaim() {
+    const jobs = directory(path.join(root(), 'jobs')), uploads = directory(path.join(root(), 'uploads'))
+    const referenced = new Set()
+    for (const name of fs.readdirSync(jobs)) {
+      if (!validId.test(name)) continue
+      const dir = path.join(jobs, name), spec = path.join(dir, 'request.json')
+      settle(dir)
+      if (fs.existsSync(spec)) referenced.add(read(spec).upload)
+    }
+    let removed = false
+    for (const name of fs.readdirSync(uploads)) {
+      if (!validId.test(name) || referenced.has(name)) continue
+      // An upload belongs to its job once one names it. Without a job, the
+      // source that began it either continues writing or has given up.
+      const dir = path.join(uploads, name)
+      let newest = 0
+      for (const file of ['.', 'meta.json', 'part', 'blob']) {
+        try { newest = Math.max(newest, fs.lstatSync(path.join(dir, file)).mtimeMs) }
+        catch (error) { if (error.code !== 'ENOENT') throw error }
+      }
+      if (now() - newest < uploadIdleMs) continue
+      fs.rmSync(dir, { recursive: true, force: true })
+      removed = true
+    }
+    if (removed) syncDirectory(uploads)
   }
   function accounted() {
     let total = usage(root())
@@ -248,6 +397,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       // Count the state directories a first request would create, so the
       // answer does not shift between two otherwise idle calls.
       for (const kind of ['uploads', 'jobs', 'receipts']) directory(path.join(root(), kind))
+      reclaim()
       const used = accounted(), free = Math.max(0, quota - used)
       return { sources: loadedSources, quota, used, free, size, required, fits: free >= required }
     }
@@ -275,6 +425,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       // Reserve declared sizes, not just bytes already received, so concurrent
       // uploads cannot each pass the quota before their first chunk arrives.
       const uploads = path.dirname(dir)
+      reclaim()
       assert(fs.readdirSync(uploads).length < uploadLimit, 'Receiver upload limit reached')
       capacity(request.size + UPLOAD_OVERHEAD)
       fs.mkdirSync(dir, { mode: 0o700 })
@@ -309,9 +460,21 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       const dir = uploadDir(id), meta = read(path.join(dir, 'meta.json'))
       const part = path.join(dir, 'part'), blob = path.join(dir, 'blob')
       const file = fs.existsSync(blob) ? blob : part
-      assert(fs.statSync(file).size === meta.size && digest(file) === meta.sha256, 'Upload checksum mismatch')
+      assert(matches(file, meta), 'Upload checksum mismatch')
       if (file === part) { fs.renameSync(part, blob); syncDirectory(dir) }
       return { sha256: meta.sha256 }
+    }
+    if (op === 'discard') {
+      // The source gave up on an upload. Only one that no job names can go:
+      // a job's input is released with that job.
+      const dir = uploadDir(id), jobs = directory(path.join(root(), 'jobs'))
+      for (const other of fs.readdirSync(jobs)) {
+        const spec = path.join(jobs, other, 'request.json')
+        if (fs.existsSync(spec)) assert(read(spec).upload !== id, 'Upload belongs to a job; release that job instead')
+      }
+      fs.rmSync(dir, { recursive: true, force: true })
+      syncDirectory(path.dirname(dir))
+      return { discarded: true }
     }
     if (op === 'run') {
       validateCall(request.args, request.upload)
@@ -348,6 +511,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
           if (fs.existsSync(spec)) assert(read(spec).upload !== request.upload, 'Upload already belongs to another job')
         }
       }
+      reclaim()
       assert(fs.readdirSync(path.dirname(dir)).length < jobLimit, 'Receiver job limit reached; release completed jobs')
       capacity(jobReserve + Buffer.byteLength(JSON.stringify(specification)))
       fs.mkdirSync(dir, { mode: 0o700 })
@@ -374,9 +538,14 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       return { job: id }
     }
     if (op === 'poll') {
-      if (fs.existsSync(receiptPath(id))) return { done: true, ok: true, released: true }
+      if (fs.existsSync(receiptPath(id))) {
+        return read(receiptPath(id)).failed === true
+          ? { done: true, ok: false, released: true, error: 'Job failed and its state was released.' }
+          : { done: true, ok: true, released: true }
+      }
       const dir = named('jobs', id)
       assert(fs.existsSync(path.join(dir, 'request.json')), 'Unknown job')
+      settle(dir)
       const result = path.join(dir, 'result.json')
       return fs.existsSync(result) ? { done: true, ...read(result) } : { done: false }
     }
@@ -385,10 +554,18 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
         cleanupReceipt(id, read(receiptPath(id)))
         return { released: true }
       }
-      const dir = named('jobs', id), result = read(path.join(dir, 'result.json'))
-      assert(result.ok === true, 'Keep failed job state for inspection')
+      // `failed` is the source saying it has reported this job's error and no
+      // longer needs the retained state. Without it a failed job is kept.
+      assert(request.failed === undefined || typeof request.failed === 'boolean', 'Invalid release request')
+      const dir = named('jobs', id)
+      assert(fs.existsSync(path.join(dir, 'request.json')), 'Unknown job')
+      settle(dir)
+      assert(fs.existsSync(path.join(dir, 'result.json')), 'Job has not finished')
+      const result = read(path.join(dir, 'result.json'))
+      assert(result.ok === true || request.failed === true, 'Keep failed job state for inspection')
       const spec = read(path.join(dir, 'request.json'))
-      const receipt = { request: fingerprint(spec), upload: spec.upload || null }
+      // The receipt keeps the outcome: a later poll must not report success.
+      const receipt = { request: fingerprint(spec), upload: spec.upload || null, ...(result.ok === true ? {} : { failed: true }) }
       // Commit replay protection BEFORE deleting request, result, or upload.
       write(receiptPath(id), receipt)
       cleanupReceipt(id, receipt)
