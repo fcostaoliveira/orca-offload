@@ -147,6 +147,10 @@ executable or shell command. Payloads are uploaded in 32 KiB chunks, bounded to
 identical chunks are accepted; conflicts and out-of-order chunks are rejected.
 This CLI transport favors compatibility over throughput: every chunk makes a
 separate Orca request. The Preview probe includes that overhead.
+A request that the receiver treats the same however often it arrives (upload
+begin, chunk and seal, job poll and release) is sent up to four times, with a
+pause of 0.5, 1 and 2 seconds between attempts, before the handoff is given
+up. The request that starts a job is sent once.
 Paired Preview uses a 128 KiB probe (SSH keeps its 2 MiB probe); its estimate is
 approximate and includes helper startup and RPC overhead.
 
@@ -155,9 +159,18 @@ under `~/.orca-offload/paired/jobs/ID`, independently of the plugin worker.
 Replaying the same job ID cannot launch a second job. If acknowledgement is lost,
 Offload reports the ID and uncertainty instead of silently resubmitting. Inspect
 the destination job receipt and, for a handoff, `~/.orca-offload/incoming/TRANSFER_ID`
-before using batch retry. A runner or machine crash can leave an unresolved job;
-it is not automatically restarted. The existing receiver refuses to repeat an
-uncertain workspace creation/agent launch.
+before using batch retry. A job is never restarted. The runner records its
+process in the job directory, and the receiver reports a job as failed when:
+
+- its runner exited without a result (crash, kill, reboot). The helper may or
+  may not have finished, so inspect before retrying;
+- its runner had not started 60 seconds after the request. The receiver then
+  takes the job over first, so a runner that starts late cannot run the
+  helper, and a retry is safe.
+
+A helper that exceeds its time limit (90 seconds, or 30 minutes for a receive)
+or its output limit is killed together with every process it started. The
+existing receiver refuses to repeat an uncertain workspace creation/agent launch.
 
 Successful jobs release their uploaded blobs and full job directories after
 committing compact request-hash receipts in `paired/receipts/ID`. Repeated `run`
@@ -165,15 +178,30 @@ and `release` requests remain safe; polling a released job returns
 `{done:true,ok:true,released:true}` without its discarded stdout. Release only
 after consuming the result. Receipts are never automatically evicted.
 
-Failed or interrupted jobs/uploads stay for inspection. The 1 GiB quota includes
-state files, declared upload bytes, bounded result reservations, receipts, and a
-4 KiB charge per filesystem entry. Results allow at most 8 MiB of output; each
-running job conservatively reserves six times that for JSON escaping plus
-bookkeeping. Once its result is committed, a job is charged that result's
+The source releases a failed job, with its upload, only after it has saved the
+job's error in the batch's `state.json` (or printed it, for a direct command);
+the receipt remembers the failure. If the source stops before that, the
+destination keeps the job and its error. It discards an
+upload it could not finish or whose job was refused. What a source that
+stopped responding leaves behind is handled by the receiver: an upload that no
+job uses and nobody has written to for 24 hours is removed, and a job that can
+no longer produce a result is given a failed one as described above. Until
+then an unfinished upload reserves its full declared size, not the bytes
+received. A request for an upload that is gone is answered with `Upload not
+found … start the transfer again`, and the source does not repeat it. A finished
+job that no source collected for 24 hours, for example one whose batch was
+abandoned or whose source stopped, is released by the receiver with its upload;
+its receipt keeps whether it failed and the start of its error.
+
+The 1 GiB quota includes state files, declared upload bytes, bounded result
+reservations, receipts, and a 4 KiB charge per filesystem entry. Results allow
+at most 1 MiB of output, so that a result still fits in the 8 MiB reply the
+source can read after JSON escaping; each running job conservatively reserves
+six times that plus bookkeeping. Once its result is committed, a job is charged that result's
 actual size instead, so retained completed jobs, including those kept by
 receivers before v0.5.2, do not exhaust the quota. The `receiver_quota` check of
 `pair` and `doctor --paired` fails unless the free quota covers one running
-job's reservation (about 48 MiB) plus a 64 MiB upload, about 112 MiB in all.
+job's reservation (about 6 MiB) plus a 64 MiB upload, about 70 MiB in all.
 A handoff asks again with its actual snapshot size just before it closes the
 source terminal, and stops with the terminal still open if the upload and its
 job would not fit. That answer reserves nothing, so a concurrent handoff from
@@ -181,8 +209,10 @@ another source can still take the space first. There are at most 1,024 unrelease
 and 1,024 uploads; releasing successful jobs frees those slots. Empty metadata
 directories and interrupted temporary writes recover on retry with the same ID.
 A committed job request is never relaunched, including a crash before runner
-startup; inspect uncertain jobs manually. After checking that no transfer/runner
-is active, remove obsolete failed/uncertain job and upload directories manually.
+startup. Jobs started by a receiver of v0.5.4 or earlier recorded no runner process;
+if such a runner died, its job keeps its reservation. After checking that no
+transfer/runner is active, remove those job directories, with their uploads,
+manually.
 Receipts consume quota over time; deleting one removes its replay protection, so
 never remove it while requests may still be in flight. Both endpoints must remain
 running for a transfer;
@@ -204,9 +234,12 @@ that account between validation and execution is outside this boundary.
 Custom installations requiring additional environment variables need explicit
 allowlist review. Receiver requests sharing HOME serialize admission and state
 changes through private filesystem tickets, including across Orca profiles.
-Detached helpers still run concurrently after admission. Dead owners are cleaned
-up automatically; live or reused PIDs are never evicted on a timeout, which instead
-returns a busy message so the caller can retry later. Profiles share quotas and job identities, not
+Detached helpers still run concurrently after admission. A ticket names its
+owner by PID and process start time, so a ticket left by a process that died is
+removed even after a reboot or after its PID was reused, including by another
+account. A live owner is never evicted. A request that cannot be admitted
+within 7 seconds returns a busy message, before the source's 10-second request
+limit; the source repeats requests that are safe to repeat. Profiles share quotas and job identities, not
 isolated receiver storage. See [the exercised concurrency boundary](receiver/CONCURRENCY.md).
 
 ## Validation
@@ -228,6 +261,6 @@ orca plugin test receiver --json
 
 The acceptance suite uses actual receiver processes, Rust helpers and Git, with
 a simulated Orca CLI transport. It covers file integrity, staged and unstaged
-edits, no SSH fallback, request loss, worker exit, replay, invalid config, and
-receiver input bounds. A two-host live pairing/Relay rehearsal remains necessary;
+edits, no SSH fallback, lost and repeated requests, worker exit, replay,
+invalid config, a receiver from another release, and receiver input bounds. A two-host live pairing/Relay rehearsal remains necessary;
 passing these tests is not proof of a particular network route or Mobile version.

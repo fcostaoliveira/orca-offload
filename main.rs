@@ -1741,7 +1741,7 @@ fn work(batch: &Path, queued: bool) -> Result<()> {
             }
             Ok(())
         })();
-        if let Err(e) = result {
+        if let Err(e) = &result {
             s["error"] = json!(clean(&format!("{e:#}")));
             // Advice saved for an earlier state is stale once a pass fails;
             // the error names its own next step.
@@ -1750,6 +1750,10 @@ fn work(batch: &Path, queued: bool) -> Result<()> {
             }
         }
         save(&record, &s)?;
+        // Only now that the error is on disk may the destination drop its copy.
+        if let Err(e) = &result {
+            pairing::release_reported(e);
+        }
     }
     if let Some(request) = request {
         save(
@@ -2195,6 +2199,8 @@ fn main() {
             return;
         }
         eprintln!("{}", clean(&format!("{e:#}")));
+        // A direct command has no batch record; the terminal is its report.
+        pairing::release_reported(&e);
         std::process::exit(1);
     }
 }

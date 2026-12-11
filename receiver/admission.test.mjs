@@ -4,7 +4,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
-import { acquireAdmission, cleanEnvironment, directory, createReceiver } from './bridge.mjs'
+import { randomUUID } from 'node:crypto'
+import { acquireAdmission, cleanEnvironment, directory, createReceiver, processIdentity, ADMISSION_TIMEOUT_MS } from './bridge.mjs'
 
 const bridge = new URL('./bridge.mjs', import.meta.url).href
 const id = n => n.toString(16).padStart(32, '0')
@@ -130,4 +131,73 @@ test('exceptions release admission so another receiver can proceed', t => {
   const home = fixture(t), dispatch = createReceiver({ home, quota: 100000 })
   assert.throws(() => dispatch({ protocol: 1, op: 'unknown' }), /Unknown/)
   assert.deepEqual(dispatch({ protocol: 1, op: 'begin', id: id(1), size: 0, sha256: '0'.repeat(64) }), { accepted: true })
+})
+
+// A ticket that a process of this fixture never held, left as if its owner died.
+function strand(root, name, { ticket = 1, ageMs = 0 } = {}) {
+  const dir = path.join(directory(path.join(root, '.admission')), name)
+  fs.mkdirSync(dir, { mode: 0o700 })
+  fs.writeFileSync(path.join(dir, 'ticket.json'), String(ticket))
+  if (ageMs) { const when = new Date(Date.now() - ageMs); fs.utimesSync(dir, when, when) }
+  return dir
+}
+const identified = { skip: processIdentity() ? false : 'no process start time on this platform' }
+
+test('a ticket whose PID now belongs to another account does not block requests', { skip: process.getuid() === 0 && 'runs as root' }, t => {
+  const home = fixture(t), root = directory(path.join(home, 'state'))
+  // PID 1 is alive and not ours: signalling it is refused, not "no such process".
+  const stale = [strand(root, `1-${randomUUID()}`), strand(root, `1-${randomUUID()}-${'0'.repeat(16)}`)]
+  acquireAdmission(root, 50)()
+  for (const dir of stale) assert.equal(fs.existsSync(dir), false)
+  const dispatch = createReceiver({ home })
+  strand(path.join(home, '.orca-offload/paired'), `1-${randomUUID()}`)
+  assert.deepEqual(dispatch({ protocol: 1, op: 'begin', id: id(1), size: 0, sha256: '0'.repeat(64) }), { accepted: true })
+})
+
+test('a ticket whose PID was reused by a live process of this account is recognized as stale', identified, t => {
+  const home = fixture(t), root = directory(path.join(home, 'state'))
+  // The parent is alive and ours, but did not start when this ticket says.
+  const stale = strand(root, `${process.ppid}-${randomUUID()}-${'0'.repeat(16)}`)
+  const before = performance.now()
+  acquireAdmission(root, 2000)()
+  assert.ok(performance.now() - before < 1500)
+  assert.equal(fs.existsSync(stale), false)
+})
+
+test('a live owner is identified by its start time and never evicted', identified, t => {
+  const home = fixture(t), root = directory(path.join(home, 'state'))
+  const release = acquireAdmission(root)
+  const [name] = fs.readdirSync(path.join(root, '.admission'))
+  assert.equal(name.split('-').at(-1), processIdentity())
+  assert.match(name, new RegExp(`^${process.pid}-[a-f0-9-]{36}-[a-f0-9]{16}$`))
+  assert.throws(() => acquireAdmission(root, 20), /busy/)
+  assert.deepEqual(fs.readdirSync(path.join(root, '.admission')), [name])
+  release()
+})
+
+test('a ticket without a start time is trusted while its PID lives, unless it predates this boot', t => {
+  const home = fixture(t), root = directory(path.join(home, 'state'))
+  const current = strand(root, `${process.ppid}-${randomUUID()}`)
+  assert.throws(() => acquireAdmission(root, 20), /busy/)
+  assert.equal(fs.existsSync(current), true)
+  fs.rmSync(current, { recursive: true })
+  const earlier = strand(root, `${process.ppid}-${randomUUID()}`, { ageMs: os.uptime() * 1000 + 86400000 })
+  acquireAdmission(root, 50)()
+  assert.equal(fs.existsSync(earlier), false)
+})
+
+test('names that are not tickets neither block requests nor get removed', t => {
+  const home = fixture(t), dispatch = createReceiver({ home })
+  dispatch({ protocol: 1, op: 'begin', id: id(1), size: 0, sha256: '0'.repeat(64) })
+  const locks = path.join(home, '.orca-offload/paired/.admission')
+  fs.writeFileSync(path.join(locks, '.DS_Store'), '')
+  fs.mkdirSync(path.join(locks, 'notes'))
+  assert.deepEqual(dispatch({ protocol: 1, op: 'begin', id: id(2), size: 0, sha256: '0'.repeat(64) }), { accepted: true })
+  assert.deepEqual(fs.readdirSync(locks).sort(), ['.DS_Store', 'notes'])
+})
+
+test('admission gives up before the source stops waiting for the request', () => {
+  const source = fs.readFileSync(new URL('../src/pairing.rs', import.meta.url), 'utf8')
+  const [, clientTimeout] = /"--timeout-ms",\s*"([0-9]+)"/.exec(source)
+  assert.ok(ADMISSION_TIMEOUT_MS + 2000 <= Number(clientTimeout), `${ADMISSION_TIMEOUT_MS} vs ${clientTimeout}`)
 })
