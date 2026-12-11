@@ -164,3 +164,120 @@ fn archive_directory_budget_is_independent_of_payload_size() {
         .to_string()
         .contains("ZIP directory exceeds byte limit"));
 }
+
+fn paths(names: &[&str]) -> std::collections::BTreeSet<Vec<u8>> {
+    names.iter().map(|name| name.as_bytes().to_vec()).collect()
+}
+
+fn pair(a: &str, b: &str) -> (String, String) {
+    (a.to_owned(), b.to_owned())
+}
+
+#[test]
+fn case_insensitive_destinations_cannot_hold_paths_that_fold_together() {
+    let collisions = |names: &[&str]| safety::collisions(&paths(names), true, true);
+    assert_eq!(
+        collisions(&["README", "Readme", "src/a"]),
+        [pair("README", "Readme")]
+    );
+    // A differently cased parent still names one file.
+    assert_eq!(
+        collisions(&["Lib/Mod.rs", "lib/mod.rs"]),
+        [pair("Lib/Mod.rs", "lib/mod.rs")]
+    );
+    // A file and a directory cannot share one folded name.
+    assert_eq!(
+        collisions(&["Build", "build/out"]),
+        [pair("Build", "build/")]
+    );
+    // Full case folding, which lowercasing alone misses.
+    assert_eq!(
+        collisions(&["STRASSE", "Stra\u{df}e"]),
+        [pair("STRASSE", "Stra\u{df}e")]
+    );
+}
+
+#[test]
+fn normalization_insensitive_destinations_cannot_hold_both_spellings_of_a_name() {
+    let (composed, decomposed) = ("caf\u{e9}.txt", "cafe\u{301}.txt");
+    for case in [true, false] {
+        assert_eq!(
+            safety::collisions(&paths(&[composed, decomposed]), case, true),
+            [pair(decomposed, composed)]
+        );
+    }
+    // Case and normalization together, a directory against a file, and
+    // singleton equivalents: the Kelvin sign and the angstrom sign.
+    let collisions = |names: &[&str]| safety::collisions(&paths(names), true, true);
+    assert_eq!(
+        collisions(&["CAFE\u{301}", "caf\u{e9}"]),
+        [pair("CAFE\u{301}", "caf\u{e9}")]
+    );
+    assert_eq!(
+        collisions(&["caf\u{e9}", "cafe\u{301}/menu"]),
+        [pair("caf\u{e9}", "cafe\u{301}/")]
+    );
+    assert_eq!(collisions(&["\u{212a}", "k"]), [pair("k", "\u{212a}")]);
+    assert_eq!(
+        collisions(&["\u{c5}", "\u{212b}"]),
+        [pair("\u{c5}", "\u{212b}")]
+    );
+    // A filesystem that compares bytes holds both.
+    assert!(safety::collisions(&paths(&[composed, decomposed, "A", "a"]), false, false).is_empty());
+    assert!(safety::collisions(&paths(&[composed, decomposed]), true, false).is_empty());
+}
+
+#[test]
+fn ordinary_trees_have_no_collisions() {
+    // Differently spelled directories merge without losing a file, and a file
+    // replaced by a directory of the same name is an ordinary change.
+    assert!(safety::collisions(
+        &paths(&[
+            "Lib/a",
+            "lib/b",
+            "docs",
+            "docs/index.md",
+            "a/b/c",
+            "a/b/d",
+            "caf\u{e9}/x",
+            "cafe\u{301}/y"
+        ]),
+        true,
+        true
+    )
+    .is_empty());
+}
+
+#[test]
+fn old_destination_helper_is_refused_by_name() {
+    let error = safety::reported(&json!({"head": "x", "origin": "y"})).unwrap_err();
+    assert!(error.to_string().contains("destination helper is older"));
+    // A reply without the normalization report predates that check.
+    let partial = json!({"capabilities": {"case_insensitive": true, "utf8_names_only": false}});
+    assert!(safety::reported(&partial).is_err());
+    let reply = json!({"capabilities": {"case_insensitive": true,
+        "normalization_insensitive": true, "utf8_names_only": false}});
+    assert_eq!(safety::reported(&reply).unwrap(), reply["capabilities"]);
+}
+
+#[test]
+fn manifest_branch_is_optional_and_bounded() {
+    assert_eq!(safety::manifest_branch(&json!({})).unwrap(), None);
+    assert_eq!(
+        safety::manifest_branch(&json!({"branch": null})).unwrap(),
+        None
+    );
+    assert_eq!(
+        safety::manifest_branch(&json!({"branch": "feature/x"})).unwrap(),
+        Some("feature/x")
+    );
+    for rejected in [
+        json!(""),
+        json!("-D"),
+        json!("a\nb"),
+        json!(7),
+        json!("x".repeat(256)),
+    ] {
+        assert!(safety::manifest_branch(&json!({"branch": rejected})).is_err());
+    }
+}
