@@ -515,6 +515,14 @@ class PairingTests(unittest.TestCase):
         # does, just before the source polls it.
         self.before_request(f"""        released = fixture / "released-early"
         job_dir = Path({str(self.server_home)!r}) / ".orca-offload/paired/jobs" / str(data.get("id"))
+        if (data["op"] == "poll" and not released.exists() and (job_dir / "request.json").exists()
+                and "_receive" in (job_dir / "request.json").read_text()):
+            # Hold this poll until the job has finished, so the release always
+            # lands between the result and the poll that would have read it.
+            import time
+            waited = time.monotonic() + 8
+            while not (job_dir / "result.json").exists() and time.monotonic() < waited:
+                time.sleep(.05)
         if (data["op"] == "poll" and not released.exists() and (job_dir / "result.json").exists()
                 and "_receive" in (job_dir / "request.json").read_text()):
             released.touch()
