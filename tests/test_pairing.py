@@ -397,6 +397,12 @@ class PairingTests(unittest.TestCase):
         rows = self.wait(batch, lambda rows: any(row.get("error") or row["phase"] == "launched" for row in rows))
         self.assertEqual(next(iter(rows.values()))["phase"], "launched", rows)
 
+    def eventually(self, condition, seconds=15):
+        deadline = time.monotonic() + seconds
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "condition was not reached")
+            time.sleep(.05)
+
     def paired_state(self, kind):
         return sorted(p.name for p in (self.server_home / ".orca-offload/paired" / kind).iterdir())
 
@@ -436,7 +442,8 @@ class PairingTests(unittest.TestCase):
                                "if sys.argv[1:2] == ['_receive']:\n sys.exit('fixture receive failure')"))
         _, record = self.handoff()
         self.assertIn("fixture receive failure", record["error"])
-        self.assertEqual((self.paired_state("jobs"), self.paired_state("uploads")), ([], []))
+        # The release follows the saved error, so it can still be in flight.
+        self.eventually(lambda: (self.paired_state("jobs"), self.paired_state("uploads")) == ([], []))
         receipts = [json.loads(p.read_text()) for p in (self.server_home / ".orca-offload/paired/receipts").iterdir()]
         self.assertEqual([r.get("failed") for r in receipts].count(True), 1)
 
@@ -454,5 +461,51 @@ class PairingTests(unittest.TestCase):
                                "if sys.argv[1:2] == ['_receive']:\n sys.exit('fixture receive failure')"))
         batch, record = self.handoff()
         self.assertIn("fixture receive failure", record["error"])
-        self.assertIn("The failed job's state was left on the paired receiver", (batch / "worker.log").read_text())
+        self.eventually(lambda: "The failed job's state was left on the paired receiver"
+                        in (batch / "worker.log").read_text())
         self.assertEqual(len(self.paired_state("jobs")), 1)
+
+    def before_request(self, code):
+        """Run `code` inside the simulated Orca for each receiver request; `data` is the request."""
+        text = self.orca.read_text()
+        hook = '        data = json.loads(option("--data"))\n'
+        self.assertEqual(text.count(hook), 1)
+        self.orca.write_text(text.replace(hook, hook + code))
+
+    def fail_receive(self):
+        text = self.server.read_text()
+        self.server.write_text(text.replace("import os, runpy, sys", "import os, runpy, sys\n"
+                               "if sys.argv[1:2] == ['_receive']:\n sys.exit('fixture receive failure')"))
+
+    def test_source_records_a_failed_job_before_the_destination_drops_it(self):
+        self.fail_receive()
+        # The source worker dies at the moment it asks the receiver to drop the
+        # failed job: the request never arrives and nothing runs afterwards.
+        self.before_request("""        if data["op"] == "release" and data.get("failed"):
+            import signal
+            (fixture / "release-requested").touch()
+            os.kill(os.getppid(), signal.SIGKILL)
+            sys.exit("worker killed")
+""")
+        batch = self.start()
+        self.wait(batch, lambda rows: (self.root / "release-requested").exists())
+        time.sleep(.5)
+        record, = [json.loads(p.read_text()) for p in batch.glob("*/state.json")]
+        self.assertIn("fixture receive failure", record.get("error", ""), record)
+        # The destination still has its copy too: the release never took effect.
+        self.assertEqual(len(self.paired_state("jobs")), 1)
+
+    def test_expired_upload_is_reported_once_and_not_retried(self):
+        log = self.root / "chunk-requests"
+        self.before_request(f"""        if data["op"] == "chunk":
+            import shutil
+            with open({str(log)!r}, "a") as chunk_log:
+                chunk_log.write("chunk\\n")
+            shutil.rmtree(Path({str(self.server_home)!r}) / ".orca-offload/paired/uploads" / data["id"], ignore_errors=True)
+""")
+        _, record = self.handoff()
+        self.assertIn("expired after 24 h idle", record["error"])
+        self.assertIn("start the transfer again", record["error"])
+        self.assertNotIn("failed 4 times", record["error"])
+        self.assertNotIn("ENOENT", record["error"])
+        self.assertEqual(log.read_text().splitlines(), ["chunk"])

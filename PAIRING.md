@@ -178,15 +178,18 @@ and `release` requests remain safe; polling a released job returns
 `{done:true,ok:true,released:true}` without its discarded stdout. Release only
 after consuming the result. Receipts are never automatically evicted.
 
-The source releases a failed job, with its upload, once it has recorded the
-job's error in the batch; the receipt remembers the failure. It discards an
+The source releases a failed job, with its upload, only after it has saved the
+job's error in the batch's `state.json` (or printed it, for a direct command);
+the receipt remembers the failure. If the source stops before that, the
+destination keeps the job and its error. It discards an
 upload it could not finish or whose job was refused. What a source that
 stopped responding leaves behind is handled by the receiver: an upload that no
 job uses and nobody has written to for 24 hours is removed, and a job that can
 no longer produce a result is given a failed one as described above. Until
 then an unfinished upload reserves its full declared size, not the bytes
-received. A failed job that its source never released stays, with its upload,
-for inspection.
+received. A request for an upload that is gone is answered with `Upload not
+found … start the transfer again`, and the source does not repeat it. A failed
+job that its source never released stays, with its upload, for inspection.
 
 The 1 GiB quota includes state files, declared upload bytes, bounded result
 reservations, receipts, and a 4 KiB charge per filesystem entry. Results allow

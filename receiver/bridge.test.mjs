@@ -476,3 +476,15 @@ test('a stored result always fits in the reply the source can read', t => {
     assert.ok(Buffer.byteLength(reply_) + 65536 <= limit, `${Buffer.byteLength(reply_)} of ${limit}`)
   }
 })
+
+test('requests for an upload that expired or never existed say so instead of a raw file error', t => {
+  const f = fixture(t)
+  f.request('begin', 1, { size: 4, sha256: hash('abcd') })
+  later(f, 25 * 3600000)({ protocol: 1, op: 'status' }) // the idle expiry removes it
+  const gone = /Upload not found: it expired after 24 h idle.*start the transfer again/
+  assert.throws(() => f.request('chunk', 1, { offset: 0, hex: '61' }), gone)
+  assert.throws(() => f.request('seal', 1), gone)
+  assert.throws(() => f.request('run', 2, { args: ['_probe'], upload: id(1) }), gone)
+  assert.throws(() => f.request('seal', 3), gone)
+  assert.equal(fs.existsSync(f.job(2)), false)
+})

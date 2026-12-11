@@ -78,6 +78,48 @@ fn rpc(c: &Value, body: Value) -> Result<Value> {
 
 const ATTEMPTS: u32 = 4;
 
+// The receiver's answer when an upload no longer exists, which after `begin`
+// means it sat idle past the expiry. Asking again cannot bring it back.
+const UPLOAD_GONE: &str = "start the transfer again";
+
+/// A job the destination helper ran and failed. The job's directory on the
+/// receiver, with the only other copy of this error and its upload, is kept
+/// until `release_reported` is called.
+#[derive(Debug)]
+pub struct FailedJob {
+    destination: Value,
+    job: String,
+    message: String,
+}
+
+impl std::fmt::Display for FailedJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FailedJob {}
+
+/// Call only after `error` has been recorded where it outlasts this process
+/// (the batch's state.json, or the terminal for a direct command). A failed
+/// job would otherwise keep its upload reserved on the receiver; releasing it
+/// earlier would lose the error if this process died in between.
+pub fn release_reported(error: &anyhow::Error) {
+    let Some(failed) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<FailedJob>())
+    else {
+        return;
+    };
+    cleanup(
+        rpc_idempotent(
+            &failed.destination,
+            json!({"op":"release","id":failed.job,"failed":true}),
+        ),
+        "The failed job's state",
+    );
+}
+
 // begin, chunk, seal, poll, release and discard have the same effect however
 // often the receiver sees them. A transfer makes thousands of these requests,
 // each a separate Orca CLI call, usually after the source terminal is closed,
@@ -89,6 +131,11 @@ fn rpc_idempotent(c: &Value, body: Value) -> Result<Value> {
     loop {
         match request(c, body.clone()) {
             Ok(value) => return Ok(value),
+            Err(error) if format!("{error:#}").contains(UPLOAD_GONE) => {
+                return Err(error.context(format!(
+                    "Paired receiver refused `{op}`. No SSH fallback was attempted"
+                )))
+            }
             Err(error) if attempt == ATTEMPTS => {
                 return Err(error.context(format!("Paired receiver request `{op}` failed {ATTEMPTS} times in a row; the last error follows. No SSH fallback was attempted")))
             }
@@ -196,14 +243,15 @@ pub fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> 
             .with_context(|| format!("Paired job {job} may still be running; inspect its destination receipt before retrying"))?;
         if response["done"] == true {
             if response["ok"] != true {
-                // The error is reported below and recorded with the batch. The
-                // job's directory and upload would otherwise stay reserved on
-                // the receiver until someone removed them by hand.
-                cleanup(
-                    rpc_idempotent(c, json!({"op":"release","id":job,"failed":true})),
-                    "The failed job's state",
-                );
-                bail!("Paired job {job} failed: {}", response["error"]);
+                // Not released here. The receiver's copy of this error goes
+                // with the job, so the caller first records the error where
+                // it will survive, then calls release_reported.
+                return Err(FailedJob {
+                    destination: c.clone(),
+                    job: job.clone(),
+                    message: format!("Paired job {job} failed: {}", response["error"]),
+                }
+                .into());
             }
             let stdout = string(&response, "stdout")?.as_bytes().to_vec();
             // Losing cleanup acknowledgement must not turn a successful receive
