@@ -509,3 +509,28 @@ class PairingTests(unittest.TestCase):
         self.assertNotIn("failed 4 times", record["error"])
         self.assertNotIn("ENOENT", record["error"])
         self.assertEqual(log.read_text().splitlines(), ["chunk"])
+
+    def test_result_released_before_it_was_read_asks_for_a_retry_and_does_not_launch_twice(self):
+        # The receiver releases the finished receive job, as its one-day expiry
+        # does, just before the source polls it.
+        self.before_request(f"""        released = fixture / "released-early"
+        job_dir = Path({str(self.server_home)!r}) / ".orca-offload/paired/jobs" / str(data.get("id"))
+        if (data["op"] == "poll" and not released.exists() and (job_dir / "result.json").exists()
+                and "_receive" in (job_dir / "request.json").read_text()):
+            released.touch()
+            early = dict(os.environ, HOME={str(self.server_home)!r}, ORCA_CLI_COMMAND={str(self.orca)!r})
+            subprocess.run(["node", {str(DRIVER)!r}], input=json.dumps(dict(data, op="release")),
+                           capture_output=True, text=True, env=early, timeout=10, check=True)
+""")
+        batch, record = self.handoff()
+        self.assertTrue((self.root / "released-early").exists())
+        for expected in ("Paired job", "finished on the destination", "already released",
+                         "Nothing is wrong with the destination", "Retry"):
+            self.assertIn(expected, record["error"])
+        self.assertNotIn("stdout", record["error"])
+        self.assertNotEqual(record["phase"], "launched")
+        self.assertNotEqual(record.get("transfer"), "not-started")
+        self.cli("retry", batch.name)
+        rows = self.wait(batch, lambda rows: any(row["phase"] == "launched" for row in rows))
+        self.assertNotIn("error", next(iter(rows.values())))
+        self.assertEqual(len((self.root / "launches").read_text().splitlines()), 1)

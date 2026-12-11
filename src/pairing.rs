@@ -253,6 +253,12 @@ pub fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> 
                 }
                 .into());
             }
+            // The receiver releases a finished job nobody collected for a day,
+            // and a released job has no output left. The helper did succeed,
+            // but its result is what the caller needs, so this is not success.
+            if response["released"] == true && response["stdout"].is_null() {
+                bail!("Paired job {job} finished on the destination, but the receiver had already released it, so its result can no longer be read. Nothing is wrong with the destination. Retry: a receive is idempotent per transfer, so it reads the result again without launching twice");
+            }
             let stdout = string(&response, "stdout")?.as_bytes().to_vec();
             // Losing cleanup acknowledgement must not turn a successful receive
             // into a failed handoff. The durable receiver receipt remains.
