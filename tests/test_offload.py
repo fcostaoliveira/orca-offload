@@ -43,7 +43,7 @@ class OffloadTests(unittest.TestCase):
         # Authentication is exercised at the subprocess boundary without using
         # the developer's credentials or requiring real agent installations.
         self.env["PATH"] = str(self.root) + os.pathsep + self.env["PATH"]
-        for agent in ("codex", "claude"):
+        for agent in ("codex", "claude", "vibe"):
             executable = self.root / agent
             executable.write_text("#!/bin/sh\nexit 0\n")
             executable.chmod(0o700)

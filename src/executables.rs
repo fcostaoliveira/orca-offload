@@ -14,7 +14,7 @@ use std::{
 };
 
 static PROFILE: OnceLock<(PathBuf, Value)> = OnceLock::new();
-const TOOLS: &[&str] = &["orca", "git", "ssh", "codex", "claude", "python3"];
+const TOOLS: &[&str] = &["orca", "git", "ssh", "codex", "claude", "vibe", "python3"];
 // Every transfer needs these. An agent that is not installed, or python3 on a
 // host that never installs helpers, keeps a placeholder pin and is reported by
 // the doctor commands instead of blocking every Quick Command.
@@ -88,7 +88,7 @@ fn capture() -> Result<Value> {
     let mut tools = json!({});
     for name in TOOLS.iter().copied().filter(|n| *n != "orca") {
         tools[name] = json!(search(name, &dirs).unwrap_or_else(|| {
-            if matches!(name, "codex" | "claude") {
+            if matches!(name, "codex" | "claude" | "vibe") {
                 home.join(".local/bin").join(name)
             } else {
                 Path::new("/usr/bin").join(name)

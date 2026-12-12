@@ -316,17 +316,27 @@ pub fn destination_report() -> Value {
 // Agent authentication is checked after selection, before checkpoint/close, and
 // again before destination creation. Pairing itself must work without Codex.
 pub fn agent_report(agent: &str) -> Result<Value> {
-    ensure!(matches!(agent, "codex" | "claude"), "unsupported agent");
-    let args: &[&str] = if agent == "claude" {
-        &["auth", "status", "--json"]
+    let spec = crate::agents::find(agent).context("unsupported agent")?;
+    let (binary, args) = (spec.binary, spec.login_check);
+    let (ok, next) = if spec.login_verified {
+        (format!("Destination {binary} reports an authenticated login."),
+         format!("Install {binary} and sign in under the destination Orca account; verify `{binary} {}` there.", args.join(" ")))
     } else {
-        &["login", "status"]
+        (format!("Destination {binary} is installed. It has no sign-in status command, so its login is not checked: sign in there before the handoff."),
+         format!("Install {binary} under the destination Orca account and sign in there; verify `{binary} {}` there.", args.join(" ")))
     };
     let mut check = runtime_check(
-        &format!("destination_{agent}"), crate::executables::command(agent).args(args), false, |_| true,
-        &format!("Destination {agent} reports an authenticated login."),
-        &format!("Install {agent} and sign in under the destination Orca account; verify `{agent} {}` there.", args.join(" ")),
+        &format!("destination_{agent}"),
+        crate::executables::command(binary).args(args),
+        false,
+        |_| true,
+        &ok,
+        &next,
     );
+    if !spec.login_verified && check["code"] == "agent_login_required" {
+        check["code"] = json!("agent_unavailable");
+        check["detail"] = json!(format!("Destination {binary} did not run."));
+    }
     check["agent"] = json!(agent);
     Ok(check)
 }
@@ -465,18 +475,31 @@ pub fn report(target: &str) -> Result<Value> {
 }
 
 pub fn cli(args: &[String]) -> Result<()> {
+    let fix = args.len() >= 2 && args[1] == "--fix";
+    let rest = &args[if fix { 2 } else { 1 }.min(args.len())..];
     ensure!(
-        matches!(args, [_] | [_, _]) && (args.len() == 1 || args[1] == "--json"),
-        "usage: doctor SSH_TARGET [--json] | doctor --paired [--json]"
+        !args.is_empty()
+            && (!fix || args[0] == "--paired")
+            && matches!(rest, [] | [_])
+            && rest.iter().all(|flag| flag == "--json"),
+        "usage: doctor SSH_TARGET [--json] | doctor --paired [--fix] [--json]"
     );
+    let json_output = !rest.is_empty();
+    let mut exit = 0;
     let report = if args[0] == "--paired" {
         let selected = crate::pairing::saved()?
             .context("Select a destination with orca-offload pair first")?;
-        crate::pairing::report(&selected)?
+        if fix {
+            let (report, code) = crate::fix::run(&selected)?;
+            exit = code;
+            report
+        } else {
+            crate::pairing::report(&selected)?
+        }
     } else {
         report(&args[0])?
     };
-    if args.get(1).is_some() {
+    if json_output {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else if let Some(checks) = report["checks"].as_array() {
         for check in checks {
@@ -490,6 +513,9 @@ pub fn cli(args: &[String]) -> Result<()> {
                 println!("  {}", crate::clean(next));
             }
         }
+    }
+    if exit != 0 {
+        std::process::exit(exit);
     }
     if report["ready"] != true {
         bail!("connection check incomplete");

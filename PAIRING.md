@@ -71,7 +71,7 @@ your phone through Orca Relay is not proof of this desktop-to-desktop route.
    this build's revision, that the receiver has quota free for a handoff, and
    Git and Orca runtime readiness. Only then does it save the destination
    preference. Preview checks the destination login for
-   each selected agent (Claude or Codex), and Start checks again before checkpointing.
+   each selected agent (Claude, Codex or Mistral Vibe), and Start checks again before checkpointing.
    Pairing does not
    itself exchange pairing codes. It invalidates any previous Mobile selection.
    A failure never attempts SSH and never changes the saved preference.
@@ -118,6 +118,24 @@ Rerunning the release `install.sh` on the destination does the same and asks
 before approving. A receiver from v0.5.4 or earlier cannot report its digest
 or quota; the check then fails with the same step, and a handoff stops before
 closing the source terminal.
+
+From the source, `orca-offload doctor --paired --fix` does all of this for a
+release build. When `paired_helper_revision` fails it opens a terminal on the
+destination through Orca, downloads this build's own release `install.sh`,
+verifies it against the release `SHA256SUMS` and runs it with `--no-setup`;
+then it loads the receiver there. If Orca asks for approval, `--fix` shows what
+the receiver would be granted, prints the exact `orca plugin dev load …
+--approve …` command for you to run, and exits with status 3. It never approves
+the receiver itself: approval grants code execution on the destination, and a
+prompt cannot tell your answer from one typed by an agent. The installer it runs
+there uses `--no-agents`, so the destination's agent CLIs are left as they are. It repairs only these two checks: logins,
+quota and Git stay with the destination's owner. The receiver must be at the
+installer's location, `~/.local/share/orca-offload/receiver`, and a
+development build refuses because it has no release to download.
+
+`doctor --paired` first asks the destination's Orca for its status. A
+destination that is asleep or offline is one failing `destination_online` check,
+reported in seconds, instead of several retried receiver requests.
 
 `pair --clear` removes Offload's preference and invalidates the previous Preview,
 returning `setup` to SSH selection. It does not revoke the Orca pairing grant or

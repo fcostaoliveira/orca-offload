@@ -42,6 +42,35 @@ class AgentTests(unittest.TestCase):
             self.assertEqual(json.loads(z.read("manifest.json"))["agent"], "claude")
         self.assertEqual(len((self.root / "sent").read_text().splitlines()), 1)
 
+    def vibe(self):
+        p = self.root / "orca.json"
+        settings = json.loads(p.read_text())
+        settings.update(agentIdentity="mistral-vibe", omitVerdict=True)
+        p.write_text(json.dumps(settings))
+        self.item["agent"] = "mistral-vibe"
+        self.write_config(self.item)
+        # A Vibe-only destination needs neither Codex nor Claude.
+        for other in ("codex", "claude"):
+            (self.root / other).write_text("#!/bin/sh\nexit 127\n")
+
+    def test_vibe_snapshot_and_launch_preserve_provider(self):
+        self.vibe()
+        batch = self.start()
+        rows = self.wait(batch, lambda rows: any(r.get("error") or r["phase"] == "launched" for r in rows))
+        transfer, record = next(iter(rows.items()))
+        self.assertEqual(record["phase"], "launched", record)
+        self.assertEqual((self.root / "launched-agents").read_text().splitlines(), ["mistral-vibe"])
+        with ZipFile(batch / transfer / "snapshot.zip") as z:
+            self.assertEqual(json.loads(z.read("manifest.json"))["agent"], "mistral-vibe")
+
+    def test_missing_vibe_blocks_preview_and_close(self):
+        self.vibe()
+        (self.root / "vibe").write_text("#!/bin/sh\nexit 127\n")
+        preview = self.cli("preview", self.config, success=False)
+        self.assertIn(b"Destination mistral-vibe is not ready", preview.stderr)
+        self.assertFalse((self.root / "sent").exists())
+        self.assertFalse((self.root / "closed").exists())
+
     def test_missing_claude_login_blocks_preview_and_close(self):
         self.claude()
         (self.root / "claude").write_text("#!/bin/sh\nexit 1\n")

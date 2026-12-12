@@ -1,0 +1,12 @@
+{
+  "name": "orca-offload",
+  "owner": { "name": "fcostaoliveira" },
+  "metadata": { "description": "Orca Offload: hand a live coding session off to another machine." },
+  "plugins": [
+    {
+      "name": "orca-offload",
+      "source": "./plugins/orca-offload",
+      "description": "Hand this session off to another machine with Orca Offload, and keep resumed sources from redoing handed-off work."
+    }
+  ]
+}

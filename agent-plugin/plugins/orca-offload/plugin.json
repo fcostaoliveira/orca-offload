@@ -1,0 +1,17 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "orca-offload",
+  "version": "0.0.0-dev",
+  "description": "Hand this session off to another machine with Orca Offload.",
+  "author": { "name": "fcostaoliveira" },
+  "repository": "https://github.com/fcostaoliveira/orca-offload",
+  "license": "MIT",
+  "extensions": {
+    "ai.mistral.vibe": {
+      "schemaVersion": 1,
+      "displayName": "Orca Offload",
+      "toolNamespace": "orcaOffload",
+      "defaultEnabled": true
+    }
+  }
+}

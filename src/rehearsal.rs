@@ -11,15 +11,16 @@ pub fn run(args: &[String]) -> Result<Value> {
         [flag, agent] if flag == "--agent" => create(None, agent),
         [repo, flag, agent] if !repo.is_empty() && !repo.starts_with('-') && flag == "--agent" => create(Some(repo), agent),
         _ => bail!(
-            "usage: create-test-workspace [REPO_ID] [--agent codex|claude] | create-test-workspace --inspect WORKTREE_ID"
+            "usage: create-test-workspace [REPO_ID] [--agent codex|claude|mistral-vibe] | create-test-workspace --inspect WORKTREE_ID"
         ),
     }
 }
 
 fn create(repo: Option<&str>, agent: &str) -> Result<Value> {
     ensure!(
-        matches!(agent, "codex" | "claude"),
-        "agent must be codex or claude"
+        crate::agents::supported(agent),
+        "agent must be {}",
+        crate::agents::IDS
     );
     let name = format!("offload-test-{}", &id()[..12]);
     let mut args = vec![
@@ -99,11 +100,12 @@ fn inspect(worktree: &str) -> Result<Value> {
         || terminal["worktreePath"] != path
         || terminal["agentIdentity"]
             .as_str()
-            .is_none_or(|agent| !matches!(agent, "codex" | "claude"))
+            .is_none_or(|agent| !crate::agents::supported(agent))
     {
-        report["detail"] = json!(
-            "Cannot verify that this is the test workspace's local Claude or Codex terminal."
-        );
+        report["detail"] = json!(format!(
+            "Cannot verify that this is the test workspace's local {} terminal.",
+            crate::agents::NAMES
+        ));
         return Ok(report);
     }
     let handle = string(terminal, "handle")?;

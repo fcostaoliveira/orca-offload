@@ -17,10 +17,18 @@ use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
 #[path = "src/abandon.rs"]
 mod abandon;
+#[path = "src/agent_plugins.rs"]
+mod agent_plugins;
+#[path = "src/agents.rs"]
+mod agents;
 #[path = "src/clone.rs"]
 mod clone;
+#[path = "src/context.rs"]
+mod context;
 #[path = "src/doctor.rs"]
 mod doctor;
+#[path = "src/fix.rs"]
+mod fix;
 #[path = "src/hosts.rs"]
 mod hosts;
 #[path = "src/incoming.rs"]
@@ -141,6 +149,8 @@ fn g(root: &Path, args: &[&str]) -> Result<String> {
 /// machine-readable error detail, such as the request ID to reissue.
 struct OrcaFailure {
     message: String,
+    /// Orca's machine-readable error code, empty when it reported none.
+    code: String,
     data: Value,
     /// A result printed alongside a failing exit status, such as a refused send.
     result: Value,
@@ -171,6 +181,7 @@ fn orca_reply(args: &[&str]) -> Result<std::result::Result<Value, OrcaFailure>> 
                     detail
                 }
             ),
+            code: envelope["error"]["code"].as_str().unwrap_or("").to_owned(),
             data: envelope["error"]["data"].take(),
             result: envelope["result"].take(),
         }));
@@ -184,6 +195,7 @@ fn orca_reply(args: &[&str]) -> Result<std::result::Result<Value, OrcaFailure>> 
                 }
                 None => "Orca CLI returned an unsuccessful response".to_owned(),
             },
+            code: envelope["error"]["code"].as_str().unwrap_or("").to_owned(),
             data: envelope["error"]["data"].take(),
             result: Value::Null,
         }));
@@ -1216,11 +1228,14 @@ fn terminal_inventory(args: &[&str]) -> Result<Vec<Value>> {
 fn workspace_agent(item: &Value) -> Result<&str> {
     let agent = match item.get("agent") {
         None => "codex", // Configurations and snapshots from the original Codex-only helper.
-        Some(value) => value.as_str().context("agent must be codex or claude")?,
+        Some(value) => value
+            .as_str()
+            .with_context(|| format!("agent must be {}", agents::IDS))?,
     };
     ensure!(
-        matches!(agent, "codex" | "claude"),
-        "unsupported agent: {agent}; use codex or claude"
+        agents::supported(agent),
+        "unsupported agent: {agent}; use {}",
+        agents::IDS
     );
     Ok(agent)
 }
@@ -1243,7 +1258,8 @@ fn source_agent(item: &Value, terminals: &[Value]) -> Result<Value> {
     let mut agents = terminals.iter().filter(|t| !t["agentIdentity"].is_null());
     let (Some(terminal), None) = (agents.next(), agents.next()) else {
         bail!(
-            "expected one local Claude or Codex terminal in {}",
+            "expected one local {} terminal in {}",
+            agents::NAMES,
             source.display()
         );
     };
@@ -1965,14 +1981,17 @@ fn validate_cli(cmd: &str, values: &[String]) -> Result<()> {
         | "pair" => true,
         "pick" => values.len() == 3,
         "install-helpers" => values.len() == 1 || (values.len() == 3 && values[1] == "--revision"),
-        "setup" | "offload-here" | "start-selected" | "_repos" | "--revision" | "--version"
-        | "--help" | "-h" | "_probe" | "_paired-doctor" => values.is_empty(),
+        "offload-here" => values.is_empty() || values == ["--follow"],
+        "session-context" => values.is_empty() || values == ["--vibe"],
+        "agents" => values == ["install"] || values == ["remove"],
+        "setup" | "start-selected" | "_repos" | "--revision" | "--version" | "--help" | "-h"
+        | "_probe" | "_paired-doctor" => values.is_empty(),
         "preview" | "start" | "_worker" | "_worker-queued" => {
             values.len() == 1 && !values[0].starts_with('-')
         }
         "_base" => values.len() == 3,
         "_clone" => values.len() == 2,
-        "_agent-doctor" => values.len() == 1 && matches!(values[0].as_str(), "codex" | "claude"),
+        "_agent-doctor" => values.len() == 1 && agents::supported(&values[0]),
         "_receive" => values.len() == 4,
         "abandon" => {
             valid_id(values.first().map(String::as_str).unwrap_or_default()).is_ok()
@@ -2109,7 +2128,7 @@ fn validate_config(c: &Value) -> Result<()> {
     Ok(())
 }
 
-fn queue_or_preview(mut c: Value, dry_run: bool) -> Result<()> {
+fn queue_or_preview(mut c: Value, dry_run: bool) -> Result<Option<String>> {
     let state = state()?;
     let batches = state.join("batches");
     validate_config(&c)?;
@@ -2125,7 +2144,7 @@ fn queue_or_preview(mut c: Value, dry_run: bool) -> Result<()> {
         item["id"] = json!(id());
     }
     if dry_run {
-        return preview(&c);
+        return preview(&c).map(|()| None);
     }
     fs::create_dir_all(&batches)?;
     let _lock = lock(&state.join("batches.lock"))?;
@@ -2146,10 +2165,12 @@ fn queue_or_preview(mut c: Value, dry_run: bool) -> Result<()> {
                 // even when the declined item's source close was requested.
                 let declined = previous["phase"] == "review-declined"
                     && transfer.join("review-declined.json").is_file();
+                let owner = dir.file_name().and_then(|n| n.to_str()).unwrap_or("?");
                 ensure!(
                     previous["phase"] == "launched" || declined,
-                    "existing batch owns this workspace: {}",
-                    dir.display()
+                    "existing batch owns this workspace: {} (phase {}). Follow it with `orca-offload status {owner}`. If it will not finish, `orca-offload abandon {owner}` releases the workspace; abandon refuses when the destination may already have launched the agent.",
+                    dir.display(),
+                    clean(previous["phase"].as_str().unwrap_or("queued"))
                 );
             }
         }
@@ -2163,7 +2184,25 @@ fn queue_or_preview(mut c: Value, dry_run: bool) -> Result<()> {
     spawn(&batch)?;
     println!("Queued batch {name}");
     eprintln!("Check progress with `orca-offload status {name}`. At awaiting-review, choose Review checkpoints on the source or run `orca-offload review {name}`. Only explicit checkpoint approval permits source close and transfer. A handoff is complete when every workspace reports launched. An error needs attention.");
-    Ok(())
+    Ok(Some(name))
+}
+
+/// Each workspace's saved state, as Status reports it.
+fn batch_rows(dir: &Path) -> Result<Vec<Value>> {
+    let c = load(&dir.join("config.json"))?;
+    let mut rows = Vec::new();
+    for item in list(&c, "workspaces")? {
+        let p = dir.join(valid_id(string(item, "id")?)?).join("state.json");
+        let mut r = if p.exists() {
+            load(&p)?
+        } else {
+            json!({"phase":"queued"})
+        };
+        r["source"] = item["source"].clone();
+        mobile::add_destination(&mut r, &c)?;
+        rows.push(r);
+    }
+    Ok(rows)
 }
 
 fn main_command() -> Result<()> {
@@ -2187,7 +2226,7 @@ fn main_command() -> Result<()> {
     let batches = state.join("batches");
     match cmd {
         "--help" | "-h" => println!(
-            "orca-offload --version | --revision | pair ENVIRONMENT ABS_RECEIVER_DIRECTORY | pair --clear | setup | offload-here | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | doctor --paired [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] [--agent codex|claude] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | review [ID] | status [ID] [--json] | retry [ID] | abandon ID [--force]"
+            "orca-offload --version | --revision | pair ENVIRONMENT ABS_RECEIVER_DIRECTORY | pair --clear | setup | offload-here [--follow] | session-context [--vibe] | agents install|remove | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | doctor --paired [--fix] [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] [--agent codex|claude|mistral-vibe] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | review [ID] | status [ID] [--json] | retry [ID] | abandon ID [--force]"
         ),
         "--revision" => println!("{}", setup::revision()),
         "pair" => pairing::pair(&args[1..])?,
@@ -2199,7 +2238,9 @@ fn main_command() -> Result<()> {
         "doctor" => doctor::cli(&args[1..])?,
         "install-helpers" => setup::install(&args[1..])?,
         "setup" => setup::run()?,
-        "offload-here" => setup::offload_here()?,
+        "offload-here" => setup::offload_here(&args[1..])?,
+        "session-context" => context::run(&args[1..])?,
+        "agents" => agent_plugins::run(&args[1..])?,
         "start-selected" => setup::start()?,
         "pick" => picker::run(&args[1..])?,
         "_repos" => picker::print_repos()?,
@@ -2242,7 +2283,6 @@ fn main_command() -> Result<()> {
                     .into(),
             };
             let dir = batches.join(valid_id(&name)?);
-            let c = load(&dir.join("config.json"))?;
             let abandoned = dir.join("abandoned.json").try_exists()?;
             if cmd == "review" {
                 return review::run(&dir);
@@ -2253,18 +2293,7 @@ fn main_command() -> Result<()> {
                 println!("Queued retry for {name}");
                 return Ok(());
             }
-            let mut rows = Vec::new();
-            for item in list(&c, "workspaces")? {
-                let p = dir.join(valid_id(string(item, "id")?)?).join("state.json");
-                let mut r = if p.exists() {
-                    load(&p)?
-                } else {
-                    json!({"phase":"queued"})
-                };
-                r["source"] = item["source"].clone();
-                mobile::add_destination(&mut r, &c)?;
-                rows.push(r);
-            }
+            let rows = batch_rows(&dir)?;
             let v = json!({"batch_id":name,"abandoned":abandoned,"workspaces":rows});
             if args.iter().any(|x| x == "--json") {
                 println!("{v}");

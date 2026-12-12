@@ -35,7 +35,15 @@ class PairingTests(unittest.TestCase):
         self.orca.write_text(original.replace("def main():", f'''def main():
     if command == ("host", "list"):
         return {{"hosts":[{{"kind":"environment","id":"env-fixture","name":"Mac mini"}}]}}
+    if arguments[:2] in (["terminal", "create"], ["plugin", "dev"]) and "--environment" in arguments \
+            and arguments[2:3] != ["request"]:
+        with (fixture / "orca-calls").open("a") as calls:
+            print(" ".join(arguments), file=calls)
     if arguments[0] == "status":
+        if "--environment" in arguments and (fixture / "offline").exists():
+            print(json.dumps({{"id":"local","ok":False,"error":{{"code":"remote_runtime_unavailable",
+                "message":"Could not connect to the remote Orca runtime: the host did not answer."}}}}))
+            sys.exit(1)
         return {{"runtime":{{"state":"ready","reachable":True}}}}
     if arguments[:3] == ["plugin", "dev", "request"]:
         assert option("--environment") == "env-fixture", arguments
@@ -345,6 +353,45 @@ class PairingTests(unittest.TestCase):
         self.cli("pair", "--clear")
         self.cli("pair", "Mac mini", RECEIVER, success=False)
         self.assertFalse((self.client_home / ".orca-offload/paired-destination.json").exists())
+
+    def test_offline_destination_is_one_check_and_nothing_is_asked_of_it(self):
+        self.cli("pair", "Mac mini", RECEIVER)
+        (self.root / "offline").touch()
+        for command in (("doctor", "--paired", "--json"), ("doctor", "--paired", "--fix", "--json")):
+            with self.subTest(command=command):
+                checks = self.checks(*command)
+                online = checks["destination_online"]
+                self.assertEqual((online["status"], online["code"]), ("fail", "destination_offline"))
+                self.assertIn("did not answer", online["detail"])
+                self.assertIn("Wake the destination", online["next_step"])
+                self.assertNotIn("receiver_plugin", checks)
+                self.assertNotIn("paired_helper_revision", checks)
+        # Pairing with an unreachable destination is refused the same way.
+        self.cli("pair", "--clear")
+        self.assertFalse(self.checks("pair", "Mac mini", RECEIVER)["destination_online"]["status"] == "pass")
+        self.assertFalse((self.client_home / ".orca-offload/paired-destination.json").exists())
+
+    def test_fix_leaves_a_ready_destination_alone(self):
+        self.cli("pair", "Mac mini", RECEIVER)
+        checks = self.checks("doctor", "--paired", "--fix", "--json", success=True)
+        self.assertEqual(checks["destination_online"]["status"], "pass")
+
+    def test_fix_does_not_download_for_a_development_build(self):
+        self.cli("pair", "Mac mini", RECEIVER)
+        def edit(receiver):
+            with (receiver / "runner.mjs").open("a") as file:
+                file.write("// an earlier release\n")
+        self.run_receiver_copy(edit)
+        result = self.cli("doctor", "--paired", "--fix", success=False)
+        self.assertIn(b"development build", result.stderr)
+        # Nothing was started or loaded on the destination.
+        self.assertFalse((self.root / "orca-calls").exists())
+
+    def test_fix_usage_is_paired_only(self):
+        for args in (("doctor", "host", "--fix"), ("doctor", "--paired", "--json", "--fix"),
+                     ("doctor", "--paired", "--fix", "--json", "--json")):
+            with self.subTest(args=args):
+                self.assertIn(b"usage: doctor", self.cli(*args, success=False).stderr)
 
     def test_receiver_without_status_operation_asks_for_an_update(self):
         def edit(receiver):

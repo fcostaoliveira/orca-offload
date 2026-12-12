@@ -8,12 +8,15 @@ set -eu
 main() {
     offload_version=latest
     offload_setup=yes
+    offload_agents=yes
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --version) [ "$#" -ge 2 ] || exit 2; offload_version=$2; shift 2 ;;
             --no-setup) offload_setup=no; shift ;;
+            --no-agents) offload_agents=no; shift ;;
             --help)
-                echo 'Usage: install.sh [--version vX.Y.Z] [--no-setup]'
+                echo 'Usage: install.sh [--version vX.Y.Z] [--no-setup] [--no-agents]'
+                echo '--no-agents: do not add the Orca Offload plugin to Claude Code, Codex and Mistral Vibe.'
                 echo 'Exit status 3: files are installed, but nobody could be asked to approve the receiver.'
                 exit 0 ;;
             *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -108,6 +111,11 @@ main() {
     ln -sfn "$offload_release/receiver" "$offload_share/receiver"
     echo "Installed Orca Offload $offload_revision ($offload_os-$offload_arch)."
     echo "Receiver: $offload_share/receiver"
+    # The skill and session hook for the agent CLIs found here. Never fatal: the
+    # helper works without them, and the command can be rerun on its own.
+    if [ "$offload_agents" = yes ]; then
+        "$HOME/.local/bin/orca-offload" agents install || echo 'The agent plugins were not fully set up; see above. Rerun `orca-offload agents install` once resolved.' >&2
+    fi
     [ "$offload_setup" = yes ] || exit 0
 
     # Use Orca's own executable, never the Linux screen reader named /usr/bin/orca.

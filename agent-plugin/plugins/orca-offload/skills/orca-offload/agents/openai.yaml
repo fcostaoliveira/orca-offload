@@ -1,0 +1,6 @@
+interface:
+  display_name: "Orca Offload"
+  short_description: "Hand this session off to another machine"
+  default_prompt: "Use $orca-offload to move this session to my paired machine."
+policy:
+  allow_implicit_invocation: true
