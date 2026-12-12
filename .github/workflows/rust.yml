@@ -107,7 +107,9 @@ jobs:
     name: Installed artifact · ${{ matrix.os }}
     needs: native
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # The full suite runs here too; on macos-15-intel it takes about as long
+    # as in the native job, which allows 25.
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
