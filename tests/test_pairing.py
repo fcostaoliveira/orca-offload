@@ -376,14 +376,18 @@ class PairingTests(unittest.TestCase):
         checks = self.checks("doctor", "--paired", "--fix", "--json", success=True)
         self.assertEqual(checks["destination_online"]["status"], "pass")
 
-    def test_fix_does_not_download_for_a_development_build(self):
+    def test_fix_refuses_what_it_cannot_reinstall(self):
         self.cli("pair", "Mac mini", RECEIVER)
         def edit(receiver):
             with (receiver / "runner.mjs").open("a") as file:
                 file.write("// an earlier release\n")
         self.run_receiver_copy(edit)
         result = self.cli("doctor", "--paired", "--fix", success=False)
-        self.assertIn(b"development build", result.stderr)
+        # A development build has no release to download. A release build (the
+        # tag's CI run) gets further and refuses this fixture's receiver, which
+        # is not where install.sh puts it.
+        release = b" (" in self.cli("--version").stdout
+        self.assertIn(b"not where install.sh puts it" if release else b"development build", result.stderr)
         # Nothing was started or loaded on the destination.
         self.assertFalse((self.root / "orca-calls").exists())
 
