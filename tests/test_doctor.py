@@ -107,9 +107,11 @@ esac
 
     def test_agent_login_is_checked_only_for_selected_agent(self):
         self.doctor(success=True, CODEX_STATUS="127")
-        for agent in ("codex", "claude"):
-            for status, expected in ((0, "ok"), (1, "agent_login_required"), (127, "command_missing")):
-                self.fixture(agent, f"echo sensitive-fixture >&2; exit {status}")
+        for agent, binary, refused in (("codex", "codex", "agent_login_required"),
+                                       ("claude", "claude", "agent_login_required"),
+                                       ("mistral-vibe", "vibe", "agent_unavailable")):
+            for status, expected in ((0, "ok"), (1, refused), (127, "command_missing")):
+                self.fixture(binary, f"echo sensitive-fixture >&2; exit {status}")
                 reply = subprocess.run([BINARY, "_agent-doctor", agent], env=self.env,
                                        capture_output=True, text=True, check=True)
                 check = json.loads(reply.stdout)

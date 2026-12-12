@@ -85,6 +85,14 @@ class WedgeTests(unittest.TestCase):
         self.assertIn(f"cd '{self.source}' && claude --continue", output)
         self.assertTrue((batch / "abandoned.json").exists())
 
+    def test_abandon_after_close_request_names_the_vibe_resume_command(self):
+        self.settings(agentIdentity="mistral-vibe")
+        self.item = dict(self.item, agent="mistral-vibe")
+        self.write_config(self.item)
+        batch, _, _ = self.closed_with_lost_reply()
+        output = self.cli("abandon", batch.name).stdout.decode()
+        self.assertIn(f"cd '{self.source}' && vibe --continue", output)
+
     def test_decline_after_close_request_says_so_and_releases_the_workspace(self):
         batch, transfer, _ = self.closed_with_lost_reply()
         output = self.cli("review", batch.name, payload=b"no\n").stdout.decode()
@@ -206,7 +214,7 @@ class WedgeTests(unittest.TestCase):
         self.settings(idleWorktrees=[str(self.source)])
         self.cli("review", batch.name, payload=b"yes\n")
         row = self.failed(batch)
-        self.assertIn("expected one local Claude or Codex terminal", row["error"])
+        self.assertIn("expected one local Claude, Codex or Mistral Vibe terminal", row["error"])
         self.assertIn(f"abandon {batch.name}", row["error"])
         self.assertIn("left open; nothing to resume", self.cli("abandon", batch.name).stdout.decode())
 

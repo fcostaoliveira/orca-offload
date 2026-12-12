@@ -1,0 +1,13 @@
+{
+  "description": "Tell a session starting in a handed-off or handing-off workspace where its task is.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          { "type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/session-context.sh\"", "timeout": 10 }
+        ]
+      }
+    ]
+  }
+}

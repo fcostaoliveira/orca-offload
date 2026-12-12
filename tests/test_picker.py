@@ -271,7 +271,7 @@ class PickerTests(unittest.TestCase):
         self.settings["idleWorktrees"] = idle
         result = self.pick("1\n\n")
         errors = result.stderr.decode()
-        self.assertIn("Not listed: 3 workspaces without a live Claude or Codex terminal.", errors)
+        self.assertIn("Not listed: 3 workspaces without a live Claude, Codex or Mistral Vibe terminal.", errors)
         self.assertNotIn("idle 0", errors + result.stdout.decode())
         self.assertNotIn("Skipping", errors)
 
@@ -308,6 +308,14 @@ class PickerTests(unittest.TestCase):
         self.pick("1\n\n")
         item, = json.loads(self.output.read_text())["workspaces"]
         self.assertEqual(item["agent"], "claude")
+        self.assertFalse((self.root / "sent").exists())
+        self.assertFalse((self.root / "closed").exists())
+
+    def test_mistral_vibe_is_selected_and_pinned(self):
+        self.settings.update(agentIdentity="mistral-vibe", omitVerdict=True)
+        self.pick("1\n\n")
+        item, = json.loads(self.output.read_text())["workspaces"]
+        self.assertEqual(item["agent"], "mistral-vibe")
         self.assertFalse((self.root / "sent").exists())
         self.assertFalse((self.root / "closed").exists())
 

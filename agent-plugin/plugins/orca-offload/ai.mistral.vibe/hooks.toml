@@ -1,0 +1,6 @@
+[[hooks]]
+name = "orca-offload-session-context"
+type = "session_start"
+match = "startup|resume|clear"
+command = "sh \"${PLUGIN_ROOT}/hooks/session-context.sh\" --vibe"
+timeout = 10.0

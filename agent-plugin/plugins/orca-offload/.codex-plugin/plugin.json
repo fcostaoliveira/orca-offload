@@ -1,0 +1,22 @@
+{
+  "name": "orca-offload",
+  "version": "0.0.0-dev",
+  "description": "Hand this session off to another machine with Orca Offload.",
+  "author": { "name": "fcostaoliveira", "url": "https://github.com/fcostaoliveira" },
+  "homepage": "https://github.com/fcostaoliveira/orca-offload",
+  "repository": "https://github.com/fcostaoliveira/orca-offload",
+  "license": "MIT",
+  "keywords": ["orca", "handoff", "offload", "remote"],
+  "skills": "./skills/",
+  "hooks": "./hooks/hooks.json",
+  "interface": {
+    "displayName": "Orca Offload",
+    "shortDescription": "Hand this session off to another machine",
+    "longDescription": "Checks and repairs the paired Orca destination, starts the handoff in its own Orca tab, writes the checkpoint the destination agent resumes from, and tells resumed source sessions where the task went. Approvals always stay with you.",
+    "developerName": "fcostaoliveira",
+    "category": "Developer Tools",
+    "capabilities": ["Interactive", "Read", "Write"],
+    "websiteURL": "https://github.com/fcostaoliveira/orca-offload",
+    "defaultPrompt": ["Offload this session to my paired machine with $orca-offload"]
+  }
+}

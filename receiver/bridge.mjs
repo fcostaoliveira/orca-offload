@@ -143,7 +143,7 @@ export function validateCall(args, input) {
   assert(Array.isArray(args) && args.every(s => typeof s === 'string' && s.length <= 8192 && !s.includes('\0')), 'Invalid helper arguments')
   const counts = { '--revision': 1, '_repos': 1, '_paired-doctor': 1, '_agent-doctor': 2, '_base': 4, '_probe': 1, '_receive': 5, '_abandon-transfer': 3, '_clone': 3 }
   assert(Object.hasOwn(counts, args[0]) && args.length === counts[args[0]], 'Helper operation is not allowed')
-  if (args[0] === '_agent-doctor') assert(['codex', 'claude'].includes(args[1]), 'Unsupported agent')
+  if (args[0] === '_agent-doctor') assert(['codex', 'claude', 'mistral-vibe'].includes(args[1]), 'Unsupported agent')
   // The helper validates the origin and location fully; refuse option-like
   // arguments here as well.
   // Mirrors valid_relative in src/clone.rs, including the autoloaded directories.

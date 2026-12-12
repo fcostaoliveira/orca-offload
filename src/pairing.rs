@@ -401,9 +401,44 @@ pub fn require_capacity(c: &Value, bytes: Option<u64>) -> Result<()> {
     Ok(())
 }
 
+pub const OFFLINE_STEP: &str = "Wake the destination and keep it awake, check that its Orca is running and that both machines are online (for example in `tailscale status`), then retry.";
+
+/// One cheap request before the receiver is asked anything: an unreachable
+/// destination otherwise costs several retried requests and ends in an error
+/// instead of a check that says what to do.
+fn online_check(c: &Value) -> Result<Value> {
+    let environment = string(c, "orca_environment")?;
+    Ok(match crate::orca_reply(&["status", "--environment", environment])? {
+        Ok(_) => check("destination_online", "pass", "ok", "The destination's Orca answered.", ""),
+        Err(failure) if failure.code.starts_with("remote_") => check(
+            "destination_online",
+            "fail",
+            "destination_offline",
+            &clean(&failure.message),
+            OFFLINE_STEP,
+        ),
+        Err(failure) => check(
+            "destination_online",
+            "fail",
+            "destination_unreachable",
+            &clean(&failure.message),
+            "Check that this environment is still listed by `orca host list` and that Orca can open a terminal there, then retry.",
+        ),
+    })
+}
+
 pub fn report(c: &Value) -> Result<Value> {
     validate(c)?;
     let mut checks = doctor::local_checks();
+    let online = online_check(c)?;
+    let offline = online["status"] != "pass";
+    checks.push(online);
+    if offline {
+        return Ok(
+            json!({"transport":"orca", "orca_environment":c["orca_environment"],
+            "ready":false, "checks":checks}),
+        );
+    }
     // An old receiver has no status operation. Whether this failure is that or a
     // lost connection is decided by the helper request below, which every
     // receiver version answers.

@@ -32,11 +32,21 @@ pub fn revision() -> String {
         include_str!("mobile.rs"),
         include_str!("pairing.rs"),
         include_str!("executables.rs"),
+        include_str!("agents.rs"),
+        include_str!("abandon.rs"),
+        include_str!("clone.rs"),
+        include_str!("fix.rs"),
+        include_str!("context.rs"),
+        include_str!("agent_plugins.rs"),
+        include_str!("safety.rs"),
         include_str!("../receiver/bridge.mjs"),
         include_str!("../receiver/runner.mjs"),
         include_str!("../receiver/worker.ts"),
         include_str!("../scripts/install_helpers.py"),
-    ] {
+    ]
+    .into_iter()
+    .chain(crate::agent_plugins::sources())
+    {
         digest.update((source.len() as u64).to_le_bytes());
         digest.update(source.as_bytes());
     }
@@ -154,8 +164,13 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-pub fn offload_here() -> Result<()> {
+pub fn offload_here(args: &[String]) -> Result<()> {
     use std::io::Write;
+    let follow_batch = match args {
+        [] => false,
+        [flag] if flag == "--follow" => true,
+        _ => bail!("usage: offload-here [--follow]"),
+    };
     let selected = guided_preview(picker::Selection::CurrentWorkspace)?;
     print!(
         "Prepare this handoff? The agent will checkpoint, then wait for Review checkpoints before closing or transferring. [y/N] "
@@ -166,7 +181,103 @@ pub fn offload_here() -> Result<()> {
     if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
         return Err(Cancelled.into());
     }
-    queue_or_preview(selected, false)
+    let batch = queue_or_preview(selected, false)?.context("no batch was queued")?;
+    if follow_batch {
+        follow(&batch)?;
+    }
+    Ok(())
+}
+
+/// Follow one batch in this terminal until it needs nothing more from it:
+/// review here when the checkpoint is ready, then report the launch. Stopping
+/// the follow stops nothing; the batch runs on its own worker.
+pub fn follow(batch: &str) -> Result<()> {
+    let dir = state()?.join("batches").join(valid_id(batch)?);
+    println!("Following batch {batch}. Ctrl-C stops following only; the handoff continues (`orca-offload status {batch}`).");
+    let mut last = String::new();
+    let mut reviewed = false;
+    loop {
+        ensure!(
+            !dir.join("abandoned.json").try_exists()?,
+            "Batch {batch} was abandoned."
+        );
+        let rows = batch_rows(&dir)?;
+        let phase = |row: &Value| row["phase"].as_str().unwrap_or("queued").to_owned();
+        let summary = rows
+            .iter()
+            .map(|row| {
+                format!(
+                    "{}: {}",
+                    clean(row["source"].as_str().unwrap_or("?")),
+                    clean(&phase(row))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        if summary != last {
+            println!("{summary}");
+            last = summary;
+        }
+        // A declined review records why in `error`, but it is an answer, not a
+        // failure to retry.
+        if let Some(error) = rows
+            .iter()
+            .filter(|row| phase(row) != "review-declined")
+            .find_map(|row| row["error"].as_str().filter(|e| !e.is_empty()))
+        {
+            bail!("{}\nAfter correcting it, `orca-offload retry {batch}` continues; `orca-offload status {batch}` shows every workspace.", clean(error));
+        }
+        if rows
+            .iter()
+            .all(|row| matches!(phase(row).as_str(), "launched" | "review-declined"))
+        {
+            for row in &rows {
+                if phase(row) == "launched" {
+                    println!(
+                        "Launched on the destination: {} (workspace {}).",
+                        clean(row["source"].as_str().unwrap_or("?")),
+                        clean(row["worktree_id"].as_str().unwrap_or("unknown"))
+                    );
+                } else {
+                    println!(
+                        "Declined; nothing was transferred: {}.",
+                        clean(row["source"].as_str().unwrap_or("?"))
+                    );
+                }
+            }
+            return Ok(());
+        }
+        let items = list(&load(&dir.join("config.json"))?, "workspaces")?.clone();
+        let waiting = rows
+            .iter()
+            .zip(&items)
+            .any(|(row, item)| phase(row).starts_with("awaiting-review") && !decided(&dir, item));
+        if waiting {
+            ensure!(
+                !reviewed,
+                "The checkpoint review is still pending. Run `orca-offload review {batch}` when ready; nothing is closed or transferred until you approve it."
+            );
+            match review::run(&dir) {
+                Ok(()) => reviewed = true,
+                // The worker still holds the batch while it finishes the checkpoint.
+                Err(error) if format!("{error:#}").contains("still being prepared") => {}
+                Err(error) => return Err(error),
+            }
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// Whether this workspace's checkpoint already has an answer.
+fn decided(dir: &Path, item: &Value) -> bool {
+    item["id"]
+        .as_str()
+        .and_then(|id| valid_id(id).ok())
+        .is_some_and(|id| {
+            let transfer = dir.join(id);
+            transfer.join("review-approved.json").exists()
+                || transfer.join("review-declined.json").exists()
+        })
 }
 
 fn guided_preview(selection: picker::Selection<'_>) -> Result<Value> {

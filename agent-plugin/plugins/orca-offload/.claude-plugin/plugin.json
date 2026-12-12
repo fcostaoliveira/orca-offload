@@ -1,0 +1,10 @@
+{
+  "name": "orca-offload",
+  "version": "0.0.0-dev",
+  "description": "Hand this session off to another machine with Orca Offload: checks and repairs the destination, starts the handoff in its own tab, writes the checkpoint, and tells resumed sessions where the task went.",
+  "author": { "name": "fcostaoliveira" },
+  "homepage": "https://github.com/fcostaoliveira/orca-offload",
+  "repository": "https://github.com/fcostaoliveira/orca-offload",
+  "license": "MIT",
+  "keywords": ["orca", "handoff", "offload", "remote"]
+}

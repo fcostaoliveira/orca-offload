@@ -104,7 +104,7 @@ struct NoAgentTerminal;
 
 impl std::fmt::Display for NoAgentTerminal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("no live Claude or Codex terminal")
+        write!(f, "no live {} terminal", crate::agents::NAMES)
     }
 }
 
@@ -255,11 +255,12 @@ fn select_others(control: &Path, repos: &[Value]) -> Result<Vec<Candidate>> {
     }
     if without_agent > 0 {
         eprintln!(
-            "Not listed: {without_agent} workspace{} without a live Claude or Codex terminal.",
-            if without_agent == 1 { "" } else { "s" }
+            "Not listed: {without_agent} workspace{} without a live {} terminal.",
+            if without_agent == 1 { "" } else { "s" },
+            crate::agents::NAMES
         );
     }
-    ensure!(!candidates.is_empty(), "no eligible workspaces; open a separate workspace with one live Claude or Codex terminal and register its clone on the destination");
+    ensure!(!candidates.is_empty(), "no eligible workspaces; open a separate workspace with one live {} terminal and register its clone on the destination", crate::agents::NAMES);
     let indices = choose(
         "Select workspace numbers separated by commas, or q to cancel:",
         candidates.len(),

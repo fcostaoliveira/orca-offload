@@ -29,7 +29,7 @@ class QuickExecutables(unittest.TestCase):
         self.ambient = self.root / "ambient"
         for directory in (self.approved, self.ambient):
             directory.mkdir()
-            for name in ("git", "ssh", "orca", "codex", "claude"):
+            for name in ("git", "ssh", "orca", "codex", "claude", "vibe"):
                 tool = directory / name
                 tool.write_text("#!/bin/sh\n" + (
                     'printf "git version 2.45.0\\n"\n' if name == "git" else
@@ -53,7 +53,7 @@ class QuickExecutables(unittest.TestCase):
     def test_pins_absolute_paths_and_ignores_later_environment_choices(self):
         profile = self.prepare()
         self.assertEqual(profile["tools"]["orca"], str(self.approved / "orca"))
-        for name in ("git", "ssh", "codex", "claude"):
+        for name in ("git", "ssh", "codex", "claude", "vibe"):
             self.assertEqual(profile["tools"][name], str(self.approved / name))
         # Alternate scripts only print a harmless label; the pinned commands
         # continue to report the original fixture's valid responses.
@@ -64,7 +64,7 @@ class QuickExecutables(unittest.TestCase):
         report = json.loads(self.cli("_quick", self.profile, "_paired-doctor", env=changed,
                                      cwd=self.ambient).stdout)
         self.assertTrue(all(c["status"] == "pass" for c in report["checks"]))
-        for agent in ("codex", "claude"):
+        for agent in ("codex", "claude", "mistral-vibe"):
             result = json.loads(self.cli("_quick", self.profile, "_agent-doctor", agent, env=changed).stdout)
             self.assertEqual(result["status"], "pass")
         self.assertEqual(self.cli("_quick", self.profile, "doctor", "fixture-host", "--json",

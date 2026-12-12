@@ -40,11 +40,7 @@ pub fn resume_hint(item: &Value, dir: &Path) -> Result<String> {
     let command = format!(
         "cd '{}' && {}",
         source.replace('\'', "'\"'\"'"),
-        if agent == "claude" {
-            "claude --continue"
-        } else {
-            "codex resume --last"
-        }
+        crate::agents::find(agent).map_or("codex resume --last", |spec| spec.resume)
     );
     Ok(match source_terminals(item) {
         Ok(rows) => {

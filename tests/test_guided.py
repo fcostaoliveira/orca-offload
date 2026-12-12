@@ -1,6 +1,7 @@
 """Exercise the phone's Preview -> Offload selected -> Status flow with real Git."""
 import fcntl
 import json
+import subprocess
 import os
 from pathlib import Path
 import unittest
@@ -78,6 +79,59 @@ esac
         row, = rows.values()
         self.assertEqual(row["phase"], "launched", row)
         self.assertEqual((self.root / "closed").read_text().splitlines(), ["test-terminal"])
+
+    def test_offload_here_follow_reviews_in_the_same_terminal(self):
+        self.settings.update(control=str(self.source), extraShell=True, worktrees=[])
+        (self.root / "orca.json").write_text(json.dumps(self.settings))
+        host = b"m\nLinux builder\nbuilder@ci\n"
+        result = self.cli("offload-here", "--follow", payload=host + b"\nyes\nyes\n")
+        out = result.stdout.decode()
+        self.assertIn("Following batch", out)
+        self.assertIn("Approved checkpoints queued", out)
+        self.assertIn("Launched on the destination", out)
+        self.assertEqual((self.root / "closed").read_text().splitlines(), ["test-terminal"])
+
+    def session_context(self, cwd, *flags):
+        result = subprocess.run([*self.program, "session-context", *flags], env=self.env, cwd=cwd,
+                                capture_output=True, timeout=25)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.decode()
+
+    def test_session_context_tells_a_resumed_source_where_the_task_went(self):
+        self.assertEqual(self.session_context(self.source), "")
+        self.settings.update(control=str(self.source), extraShell=True, worktrees=[])
+        (self.root / "orca.json").write_text(json.dumps(self.settings))
+        host = b"m\nLinux builder\nbuilder@ci\n"
+        self.cli("offload-here", "--follow", payload=host + b"\nyes\nyes\n")
+        text = self.session_context(self.source)
+        self.assertIn("was handed off to builder@ci", text)
+        self.assertIn("do not continue that task here", text)
+        vibe = json.loads(self.session_context(self.source, "--vibe"))
+        self.assertEqual(vibe["hook_specific_output"]["additional_context"].strip(), text.strip())
+        # Another directory is not concerned.
+        self.assertEqual(self.session_context(self.root), "")
+
+    def test_offload_here_follow_reports_a_declined_review_as_an_answer(self):
+        self.settings.update(control=str(self.source), extraShell=True, worktrees=[])
+        (self.root / "orca.json").write_text(json.dumps(self.settings))
+        host = b"m\nLinux builder\nbuilder@ci\n"
+        result = self.cli("offload-here", "--follow", payload=host + b"\nyes\nno\n")
+        out = result.stdout.decode()
+        self.assertIn("Declined; nothing was transferred", out)
+        self.assertNotIn(b"retry", result.stderr)
+        self.assertFalse((self.root / "closed").exists())
+        # The workspace is the source's again: a session starting there is not warned.
+        self.assertEqual(self.session_context(self.source), "")
+
+    def test_offload_here_follow_stops_when_review_is_left_pending(self):
+        self.settings.update(control=str(self.source), extraShell=True, worktrees=[])
+        (self.root / "orca.json").write_text(json.dumps(self.settings))
+        host = b"m\nLinux builder\nbuilder@ci\n"
+        result = self.cli("offload-here", "--follow", payload=host + b"\nyes\n\n", success=False)
+        self.assertIn(b"review is still pending", result.stderr)
+        # The checkpoint was requested, but nothing was closed or transferred.
+        self.assertFalse((self.root / "closed").exists())
+        self.assertFalse((self.root / "launches").exists())
 
     def test_phone_only_host_through_launch_and_status(self):
         self.preview()
