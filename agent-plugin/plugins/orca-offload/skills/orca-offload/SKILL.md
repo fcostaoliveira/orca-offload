@@ -100,6 +100,8 @@ this exact absolute path: …/.orca-offload-…/handoff.md. End your turn."*
 
 - `orca-offload status --json` shows each workspace's `phase` (`awaiting-review`,
   `launched` with a `worktree_id`, `review-declined`) and any `error`.
+- While a snapshot uploads, the workspace also has an `upload` object: `stage`,
+  `sent`, `total`, `bytes_per_second` and `eta_seconds`; `stage` `stalled` means it stopped advancing.
 - `launched` means the agent is running on the destination; nothing more to do here.
 - An `error` says what stopped it and whether `orca-offload retry BATCH` or
   `orca-offload abandon BATCH` applies. Show it to the user and let them choose.

@@ -35,6 +35,16 @@ fn read_available(reader: &mut impl Read, bytes: &mut Vec<u8>, limit: usize) -> 
 }
 
 pub(super) fn rpc_output(cmd: &mut Command, default_seconds: u64) -> Result<Output> {
+    rpc_output_watched(cmd, default_seconds, &mut || {})
+}
+
+/// `watch` is called every few milliseconds while the command runs, so a
+/// caller can observe how far the command has read its input.
+pub(super) fn rpc_output_watched(
+    cmd: &mut Command,
+    default_seconds: u64,
+    watch: &mut dyn FnMut(),
+) -> Result<Output> {
     let seconds = match std::env::var("ORCA_OFFLOAD_RPC_TIMEOUT_SECONDS") {
         Ok(value) => value.parse::<u64>().context("invalid RPC timeout")?,
         Err(std::env::VarError::NotPresent) => default_seconds,
@@ -44,10 +54,15 @@ pub(super) fn rpc_output(cmd: &mut Command, default_seconds: u64) -> Result<Outp
         (1..=3600).contains(&seconds),
         "RPC timeout must be between 1 and 3600 seconds"
     );
-    capture(cmd, Duration::from_secs(seconds), OUTPUT_LIMIT)
+    capture(cmd, Duration::from_secs(seconds), OUTPUT_LIMIT, watch)
 }
 
-fn capture(cmd: &mut Command, timeout: Duration, limit: usize) -> Result<Output> {
+fn capture(
+    cmd: &mut Command,
+    timeout: Duration,
+    limit: usize,
+    watch: &mut dyn FnMut(),
+) -> Result<Output> {
     let mut child = cmd
         .process_group(0)
         .stdout(Stdio::piped())
@@ -64,6 +79,7 @@ fn capture(cmd: &mut Command, timeout: Duration, limit: usize) -> Result<Output>
         loop {
             let out_eof = read_available(&mut out, &mut stdout, limit)?;
             let err_eof = read_available(&mut err, &mut stderr, limit)?;
+            watch();
             if let Some(status) = child.try_wait()? {
                 return Ok(status);
             }
@@ -121,12 +137,12 @@ mod tests {
             command
                 .arg("-c")
                 .arg(format!("printf 12345{redirect}; sleep 3"));
-            let error = capture(&mut command, Duration::from_secs(1), 4).unwrap_err();
+            let error = capture(&mut command, Duration::from_secs(1), 4, &mut || {}).unwrap_err();
             assert!(error.to_string().contains("output too large"));
         }
         let mut command = Command::new("sh");
         command.args(["-c", "printf 1234; printf 5678 >&2"]);
-        let output = capture(&mut command, Duration::from_secs(1), 4).unwrap();
+        let output = capture(&mut command, Duration::from_secs(1), 4, &mut || {}).unwrap();
         assert_eq!(output.stdout, b"1234");
         assert_eq!(output.stderr, b"5678");
     }
@@ -137,7 +153,7 @@ mod tests {
         let mut command = Command::new("sh");
         // The grandchild inherits both pipes; neither may extend the deadline.
         command.args(["-c", "sleep 30 & sleep 30"]);
-        let error = capture(&mut command, Duration::from_secs(1), 4).unwrap_err();
+        let error = capture(&mut command, Duration::from_secs(1), 4, &mut || {}).unwrap_err();
         assert!(error.to_string().contains("RPC deadline exceeded after 1s"));
         assert!(started.elapsed() < Duration::from_secs(10));
     }

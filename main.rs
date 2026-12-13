@@ -39,6 +39,8 @@ mod mobile;
 mod pairing;
 #[path = "src/picker.rs"]
 mod picker;
+#[path = "src/progress.rs"]
+mod progress;
 #[path = "src/rehearsal.rs"]
 mod rehearsal;
 #[path = "src/review.rs"]
@@ -215,8 +217,17 @@ fn hash(mut r: impl Read) -> Result<String> {
     Ok(format!("{:x}", h.finalize()))
 }
 fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> {
+    remote_with(c, args, input, &mut progress::Recorder::none())
+}
+/// `remote`, reporting to `progress` how much of `input` has been sent.
+fn remote_with(
+    c: &Value,
+    args: &[&str],
+    input: Option<File>,
+    progress: &mut progress::Recorder,
+) -> Result<Vec<u8>> {
     if c.get("orca_environment").is_some() {
-        return pairing::remote(c, args, input);
+        return pairing::remote(c, args, input, progress);
     }
     let host = string(c, "ssh_host")?;
     ensure!(
@@ -251,15 +262,40 @@ fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> {
         ]);
         cmd
     };
+    // The command reads the snapshot itself. A duplicate of the handle shares
+    // its file offset, which is therefore how much the command has taken: over
+    // SSH that runs ahead of the network by what ssh buffers.
+    let watched = match &input {
+        Some(file) if progress.active() => file.try_clone().ok().zip(file.metadata().ok()),
+        _ => None,
+    };
     cmd.stdin(input.map(Stdio::from).unwrap_or_else(Stdio::null));
-    let reply = rpc_output(
+    let mut watch = || {
+        use std::io::Seek;
+        if let Some((file, metadata)) = &watched {
+            let mut handle: &File = file;
+            if let Ok(position) = handle.stream_position() {
+                progress.advance(position, metadata.len());
+                if position >= metadata.len() {
+                    progress.uploaded();
+                }
+            }
+            progress.tick();
+        }
+    };
+    let reply = rpc::rpc_output_watched(
         &mut cmd,
         match args.first() {
             Some(&"_receive") => 1800,
             Some(&"_clone") => clone::CLONE_TIMEOUT_SECS + 30,
             _ => 90,
         },
+        &mut watch,
     )?;
+    if reply.status.success() {
+        // A command faster than the watch interval was never seen finishing.
+        watch();
+    }
     ensure!(
         reply.status.success(),
         "remote command failed ({}): {}",
@@ -1741,6 +1777,9 @@ fn work(batch: &Path, queued: bool) -> Result<()> {
         if matches!(s["phase"].as_str(), Some("launched" | "review-declined")) {
             continue;
         }
+        // This pass holds the batch, so whatever an upload left here belongs
+        // to a worker that is gone.
+        progress::clear(&dir);
         let result = (|| -> Result<()> {
             review::recover_legacy(&dir, &c, item, &mut s)?;
             if dir.join("review-binding.json").exists() {
@@ -1819,17 +1858,28 @@ fn work(batch: &Path, queued: bool) -> Result<()> {
             review::require_approval(&dir, &c, item)?;
             s["transfer"] = json!("started");
             save(&record, &s)?;
-            let reply = remote(
+            let checksum = hash(File::open(&p)?)?;
+            let snapshot = File::open(&p)?;
+            let mut upload = progress::Recorder::start(&dir, snapshot.metadata()?.len());
+            let reply = remote_with(
                 &c,
                 &[
                     "_receive",
                     transfer,
                     string(item, "remote_repo_id")?,
                     string(item, "remote_repo_path")?,
-                    &hash(File::open(&p)?)?,
+                    &checksum,
                 ],
-                Some(File::open(&p)?),
+                Some(snapshot),
+                &mut upload,
             );
+            // The live figures end with the request, whatever its outcome; a
+            // completed upload keeps its totals.
+            if let Some(totals) = upload.finish() {
+                s["upload_bytes"] = json!(totals.bytes);
+                s["upload_seconds"] = json!(totals.seconds);
+                s["upload_bytes_per_second"] = json!(totals.bytes_per_second());
+            }
             if reply
                 .as_ref()
                 .is_err_and(|error| abandon::receive_never_ran(&c, error))
@@ -2192,12 +2242,14 @@ fn batch_rows(dir: &Path) -> Result<Vec<Value>> {
     let c = load(&dir.join("config.json"))?;
     let mut rows = Vec::new();
     for item in list(&c, "workspaces")? {
-        let p = dir.join(valid_id(string(item, "id")?)?).join("state.json");
+        let transfer = dir.join(valid_id(string(item, "id")?)?);
+        let p = transfer.join("state.json");
         let mut r = if p.exists() {
             load(&p)?
         } else {
             json!({"phase":"queued"})
         };
+        progress::attach(&mut r, &transfer);
         r["source"] = item["source"].clone();
         mobile::add_destination(&mut r, &c)?;
         rows.push(r);
