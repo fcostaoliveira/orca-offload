@@ -159,7 +159,7 @@ export function validateCall(args, input) {
   }
   if (args[0] === '_abandon-transfer') assert(validId.test(args[1]) && ['check', 'commit'].includes(args[2]), 'Invalid transfer identity')
   assert(Boolean(input) === ['_probe', '_receive'].includes(args[0]), 'Unexpected or missing input upload')
-  if (input) assert(typeof input === 'string' && validId.test(input), 'Invalid upload ID')
+  if (input != null) assert(typeof input === 'string' && validId.test(input), 'Invalid upload ID')
   if (args[0] === '_receive') assert(validId.test(args[1]) && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(args[2]) && validHash.test(args[4]), 'Invalid transfer identity')
 }
 
@@ -253,14 +253,19 @@ export function acquireAdmission(root, timeoutMs = ADMISSION_TIMEOUT_MS) {
     }
   }
   fs.mkdirSync(mine, { mode: 0o700 })
-  const release = () => { fs.rmSync(mine, { recursive: true, force: true }); syncDirectory(locks) }
+  const release = () => fs.rmSync(mine, { recursive: true, force: true })
   try {
     let ticket = 1
     for (const name of fs.readdirSync(locks)) {
       if (name !== owner) ticket = Math.max(ticket, (peer(name) || 0) + 1)
     }
     assert(Number.isSafeInteger(ticket), 'Receiver admission ticket overflow')
-    write(path.join(mine, 'ticket.json'), ticket)
+    // Only live processes contend. Rename publishes a complete ticket to them;
+    // a reboot kills its owner regardless of which directory entries survive.
+    // Upload data, coverage and job receipts still require durable writes.
+    const draft = path.join(mine, 'choosing')
+    fs.writeFileSync(draft, JSON.stringify(ticket), { flag: 'wx', mode: 0o600 })
+    fs.renameSync(draft, path.join(mine, 'ticket.json'))
     for (const name of fs.readdirSync(locks)) {
       if (name === owner) continue
       for (;;) {
@@ -426,10 +431,11 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
   function dispatch(request) {
     assert(request && typeof request === 'object' && request.protocol === 1, 'Unsupported pairing protocol')
     const { op, id } = request
+    const fields = (...allowed) => Object.keys(request).every(key => key === 'protocol' || key === 'op' || allowed.includes(key))
     if (op === 'status') {
       // Read-only and advisory: nothing is reserved, so a concurrent transfer
       // can still take the space before this caller's own begin/run.
-      assert(Object.keys(request).every(key => ['protocol', 'op', 'size'].includes(key)), 'Invalid status request')
+      assert(fields('size'), 'Invalid status request')
       const size = request.size === undefined ? READY_UPLOAD : request.size
       assert(Number.isSafeInteger(size) && size >= 0 && size <= MAX_UPLOAD, 'Invalid status upload size')
       // What begin (declared bytes) and then run (result reservation) will ask for.
@@ -442,7 +448,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       return { sources: loadedSources, quota, used, free, size, required, fits: free >= required }
     }
     if (op === 'begin') {
-      assert(Object.keys(request).every(key => ['protocol', 'op', 'id', 'size', 'sha256'].includes(key)) &&
+      assert(fields('id', 'size', 'sha256') &&
         Number.isSafeInteger(request.size) && request.size >= 0 && request.size <= MAX_UPLOAD &&
         typeof request.sha256 === 'string' && validHash.test(request.sha256), 'Invalid upload size or checksum')
       const dir = uploadDir(id)
@@ -487,7 +493,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
     if (op === 'chunk') {
       const dir = uploadDir(id), meta = uploadMeta(id)
       const indexed = Object.hasOwn(request, 'base64'), field = indexed ? 'base64' : 'hex'
-      assert(Object.keys(request).every(key => ['protocol', 'op', 'id', 'offset', field].includes(key)) &&
+      assert(fields('id', 'offset', field) &&
         Number.isSafeInteger(request.offset) && request.offset >= 0 && typeof request[field] === 'string', 'Invalid upload chunk')
       let bytes
       if (indexed) {
@@ -528,6 +534,8 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
         if (repeated) {
           const previous = Buffer.alloc(bytes.length)
           assert(request.offset + bytes.length <= stat.size && fs.readSync(fd, previous, 0, bytes.length, request.offset) === bytes.length && previous.equals(bytes), 'Conflicting repeated chunk')
+          // A previous reply may have been lost between rename and directory sync.
+          if (indexed) syncDirectory(dir)
         } else {
           assert(indexed || request.offset === stat.size, 'Out-of-order upload chunk')
           let written = 0
@@ -545,16 +553,18 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       return { offset: request.offset + bytes.length }
     }
     if (op === 'seal') {
-      assert(Object.keys(request).every(key => ['protocol', 'op', 'id'].includes(key)), 'Invalid seal request')
+      assert(fields('id'), 'Invalid seal request')
       const dir = uploadDir(id), meta = uploadMeta(id)
       const part = path.join(dir, 'part'), blob = path.join(dir, 'blob')
       const blocks = path.join(dir, 'blocks')
       const file = fs.existsSync(blob) ? blob : fs.existsSync(blocks) ? blocks : part
       assert(matches(file, meta), 'Upload checksum mismatch')
-      if (file !== blob) { fs.renameSync(file, blob); syncDirectory(dir) }
+      if (file !== blob) fs.renameSync(file, blob)
+      syncDirectory(dir)
       return { sha256: meta.sha256 }
     }
     if (op === 'discard') {
+      assert(fields('id'), 'Invalid discard request')
       // The source gave up on an upload. Only one that no job names can go:
       // a job's input is released with that job.
       const dir = uploadDir(id), jobs = directory(path.join(root(), 'jobs'))
@@ -567,6 +577,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       return { discarded: true }
     }
     if (op === 'run') {
+      assert(fields('id', 'args', 'upload'), 'Invalid run request')
       validateCall(request.args, request.upload)
       const dir = named('jobs', id)
       const specification = { args: request.args, upload: request.upload || null }
@@ -628,6 +639,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       return { job: id }
     }
     if (op === 'poll') {
+      assert(fields('id'), 'Invalid poll request')
       if (fs.existsSync(receiptPath(id))) {
         const receipt = read(receiptPath(id))
         return receipt.failed === true
@@ -641,13 +653,13 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       return fs.existsSync(result) ? { done: true, ...read(result) } : { done: false }
     }
     if (op === 'release') {
+      assert(fields('id', 'failed') && (request.failed === undefined || typeof request.failed === 'boolean'), 'Invalid release request')
       if (fs.existsSync(receiptPath(id))) {
         cleanupReceipt(id, read(receiptPath(id)))
         return { released: true }
       }
       // `failed` is the source saying it has reported this job's error and no
       // longer needs the retained state. Without it a failed job is kept.
-      assert(request.failed === undefined || typeof request.failed === 'boolean', 'Invalid release request')
       const dir = named('jobs', id)
       assert(fs.existsSync(path.join(dir, 'request.json')), 'Unknown job')
       settle(dir)
