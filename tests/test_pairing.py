@@ -862,6 +862,9 @@ class PairingTests(unittest.TestCase):
 
     def test_one_lost_poll_does_not_report_a_finished_handoff_as_failed(self):
         self.expire_run_wait("_receive")
+        self.before_request('''        if data["op"] == "poll":
+            assert 0 < data["waitMs"] <= 4000
+''')
         self.fail_requests("poll", 1, job="_receive")
         _, record = self.handoff()
         self.assertEqual(record["phase"], "launched", record)
