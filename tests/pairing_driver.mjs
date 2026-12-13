@@ -1,10 +1,24 @@
 // Process boundary double only: actual receiver code, jobs and helper run.
 import { dispatch } from '../receiver/bridge.mjs'
 import fs from 'node:fs'
-try {
-  const result = dispatch(JSON.parse(fs.readFileSync(0, 'utf8')))
-  console.log(JSON.stringify({ ok: true, result: { name: 'offload.rpc', result } }))
-} catch (e) {
-  console.log(JSON.stringify({ ok: false, error: { message: e.message } }))
-  process.exitCode = 1
+import http from 'node:http'
+function answer(data) {
+  try {
+    const result = dispatch(JSON.parse(data))
+    return { ok: true, result: { name: 'offload.rpc', result } }
+  } catch (e) { return { ok: false, error: { message: e.message } } }
+}
+if (process.argv[2]) {
+  // A persistent worker can own a TCP connection between separate CLI calls.
+  http.createServer(async (req, res) => {
+    const parts = []
+    for await (const part of req) parts.push(part)
+    const result = answer(Buffer.concat(parts))
+    res.statusCode = result.ok ? 200 : 400
+    res.end(JSON.stringify(result))
+  }).listen(process.argv[2], () => console.log('ready'))
+} else {
+  const result = answer(fs.readFileSync(0, 'utf8'))
+  console.log(JSON.stringify(result))
+  process.exitCode = result.ok ? 0 : 1
 }

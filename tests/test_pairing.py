@@ -27,6 +27,7 @@ class PairingTests(unittest.TestCase):
 
     def setUp(self):
         test_picker.PickerTests.setUp(self)
+        self.env["ORCA_OFFLOAD_NO_DIRECT"] = "1"
         (self.root / "orca.json").write_text(json.dumps(self.settings))
         helper = self.server_home / ".local/bin/orca-offload"
         helper.parent.mkdir(parents=True)
@@ -216,6 +217,7 @@ class PairingTests(unittest.TestCase):
     def test_new_source_probes_exact_v061_receiver_with_ordered_hex(self):
         # Copied verbatim with git show v0.6.1:receiver/bridge.mjs. Available in
         # shallow CI checkouts and source archives without fetching an old tag.
+        self.env.pop("ORCA_OFFLOAD_NO_DIRECT")
         old = DRIVER.parent / "fixtures/v0.6.1/bridge.mjs"
         self.run_receiver_copy(lambda receiver: shutil.copyfile(old, receiver / "bridge.mjs"))
         self.save_probe_destination()
@@ -229,6 +231,72 @@ class PairingTests(unittest.TestCase):
         self.assertEqual((self.root / "chunks").read_text().splitlines(),
                          ["0 32768", "32768 32768", "65536 1"])
         self.assertEqual((self.paired_state("uploads"), self.paired_state("jobs")), ([], []))
+
+    def direct_worker(self):
+        self.save_probe_destination()
+        self.env.pop("ORCA_OFFLOAD_NO_DIRECT")
+        sock = self.root / "paired.sock"
+        server = subprocess.Popen(["node", str(DRIVER), str(sock)], cwd=self.root,
+                                  env=dict(self.env, HOME=str(self.server_home), ORCA_CLI_COMMAND=str(self.orca)),
+                                  text=True, stdout=subprocess.PIPE)
+        def stop():
+            server.terminate()
+            server.wait(timeout=5)
+            server.stdout.close()
+        self.addCleanup(stop)
+        self.assertEqual(server.stdout.readline().strip(), "ready")
+        text = self.orca.read_text().replace('    if command == ("host", "list"):',
+            '''    if command == ("environment", "list"):
+        return {"environments":[{"id":"env-fixture","preferredEndpointId":"fixture",
+            "endpoints":[{"id":"fixture","kind":"websocket","endpoint":"ws://127.0.0.1:3210"}]}]}
+    if command == ("host", "list"):''')
+        original = f'result = subprocess.run(["node", {str(DRIVER)!r}],'
+        self.assertIn(original, text)
+        self.orca.write_text(text.replace(original, f'result = subprocess.run(["curl", "-q", "--silent", '
+            f'"--noproxy", "*", "--fail-with-body", "--unix-socket", {str(sock)!r}, '
+            '"--data-binary", "@-", "http://localhost/"],'))
+        self.before_request('''        with (fixture / "direct-ops").open("a") as log:
+            print(data["op"], file=log)
+        if data["op"] == "pull":
+            assert set(data) == {"op","protocol","id","attempt","host","port"}
+            assert data["host"] == "127.0.0.1" and data["port"] > 1023
+''')
+
+    def test_direct_transfer_checks_random_bytes_and_releases(self):
+        self.direct_worker()
+        reply = self.cli("probe", 4 * 1024 * 1024 + 1)
+        self.assertIn(b"Upload path: direct TCP", reply.stdout.splitlines())
+        self.assertIn(b"4194305 bytes at", reply.stdout)
+        ops = (self.root / "direct-ops").read_text().splitlines()
+        self.assertEqual(ops.count("pull"), 1)
+        self.assertNotIn("cancelPull", ops)
+        self.assertNotIn("chunk", ops)
+        self.assertEqual((self.paired_state("uploads"), self.paired_state("jobs")), ([], []))
+
+    def test_unreachable_direct_listener_falls_back_automatically(self):
+        self.direct_worker()
+        # A bound non-listening TCP port returns connection refused.
+        import socket
+        with socket.socket() as refused:
+            refused.bind(("127.0.0.1", 0))
+            self.before_request(f'''        if data["op"] == "pull":
+            data["port"] = {refused.getsockname()[1]}
+''')
+            reply = self.cli("probe", 200000)
+        ops = (self.root / "direct-ops").read_text().splitlines()
+        self.assertLess(ops.index("cancelPull"), ops.index("chunk"))
+        self.assertIn(b"Continuing over Orca from 0 bytes", reply.stderr)
+        self.assertIn(b"Upload path: Orca", reply.stdout)
+        self.assertEqual(self.paired_state("uploads"), [])
+
+    def test_direct_opt_out_sends_no_pull_request(self):
+        self.direct_worker()
+        self.env["ORCA_OFFLOAD_NO_DIRECT"] = "1"
+        reply = self.cli("probe", 123456)
+        ops = (self.root / "direct-ops").read_text().splitlines()
+        self.assertNotIn("pull", ops)
+        self.assertIn("chunk", ops)
+        self.assertIn(b"Upload path: Orca", reply.stdout)
 
     def test_probe_only_reports_speed_after_release(self):
         self.save_probe_destination()

@@ -20,7 +20,7 @@ function aad({ id, attempt, size }, challenge, kind, offset) {
 // One buffered TCP fragment plus one bounded record. TCP packet boundaries
 // have no relationship to frame boundaries.
 function reader(socket) {
-  const stream = socket[Symbol.asyncIterator]()
+  const stream = socket.iterator({ destroyOnReturn: false })
   let pending = Buffer.alloc(0)
   async function next() {
     const { value, done } = await stream.next()
@@ -81,6 +81,7 @@ async function receive(socket, spec, key, commit, completed) {
 
 export function startPull(spec, key, commit, completed, stopped) {
   const socket = new net.Socket({ allowHalfOpen: true })
+  const deadline = setTimeout(() => socket.destroy(new Error('Direct pull deadline exceeded')), 30 * 60 * 1000)
   socket.setNoDelay(true)
   socket.setTimeout(1500, () => socket.destroy(new Error('Direct connection timed out')))
   async function run() {
@@ -92,6 +93,7 @@ export function startPull(spec, key, commit, completed, stopped) {
   // Errors are recovered over the paired control connection. Never store the
   // key or expose bytes or banners received from a dialed endpoint in an RPC.
   run().catch(() => {}).finally(() => {
+    clearTimeout(deadline)
     key.fill(0)
     socket.destroy()
     stopped()

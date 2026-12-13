@@ -457,8 +457,10 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       !fs.existsSync(path.join(dir, 'blob')), 'Upload already has a writer or is sealed')
     const part = path.join(dir, 'part'), stat = fs.lstatSync(part)
     assert(stat.isFile() && stat.size === 0, 'Pull requires a new regular upload')
+    const start = processIdentity()
+    assert(typeof start === 'string', 'Cannot identify direct writer')
     const key = randomBytes(32), lease = randomUUID()
-    meta.pull = { attempt, lease, pid: process.pid, start: processIdentity(), phase: 'running', confirmed: 0 }
+    meta.pull = { attempt, lease, pid: process.pid, start, phase: 'running', confirmed: 0 }
     write(path.join(dir, 'meta.json'), meta)
     const persist = (current, phase) => {
       current.pull.phase = phase
