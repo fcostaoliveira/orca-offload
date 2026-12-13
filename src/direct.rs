@@ -315,6 +315,42 @@ mod tests {
         }
     }
     #[test]
+    fn only_a_peer_proving_the_current_challenge_receives_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let session = || Session {
+            cipher: Aes256Gcm::new((&[7u8; 32]).into()),
+            uid: "test",
+            attempt: "attempt",
+            size: 1,
+            challenge: [0; 32],
+        };
+        let server = std::thread::spawn(move || {
+            let mut socket = session().accept(&listener).unwrap();
+            socket.write_all(b"X").unwrap();
+        });
+        let mut first = TcpStream::connect(addr).unwrap();
+        let mut challenge = [0; 32];
+        first.read_exact(&mut challenge).unwrap();
+        first.write_all(&[0; 16]).unwrap();
+        assert_eq!(first.read(&mut [0; 1]).unwrap(), 0);
+
+        let mut second = TcpStream::connect(addr).unwrap();
+        let mut peer = session();
+        second.read_exact(&mut peer.challenge).unwrap();
+        assert_ne!(peer.challenge, challenge);
+        let tag = peer
+            .cipher
+            .encrypt_in_place_detached(&Session::nonce(1, 0), &peer.aad("proof", 0), &mut [])
+            .unwrap();
+        second.write_all(&tag).unwrap();
+        let mut bytes = [0; 1];
+        second.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, *b"X");
+        server.join().unwrap();
+    }
+    #[test]
     fn authenticated_records_bind_direction_sequence_attempt_and_position() {
         let mut s = Session {
             cipher: Aes256Gcm::new((&[7u8; 32]).into()),

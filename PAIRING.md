@@ -1,9 +1,9 @@
 # Offload through Orca pairing (experimental)
 
 This transport uses the source's saved Orca Server connection instead of SSH.
-No SSH login, SSH key exchange, SSH port, custom listener, or copied phone token
-is involved. The existing Git snapshot, preview, checkpoint, restore, and launch
-receipt checks apply to both transports.
+Orca carries control requests. Compatible peers can transfer snapshot bytes over
+an encrypted TCP connection opened by the destination. Both paths use the
+existing snapshot, preview, checkpoint, restore and launch receipt checks.
 
 **Trust boundary:** granting a source access to the receiver is equivalent to
 granting code execution as the destination OS account. Source checkpoint review
@@ -103,7 +103,7 @@ your phone through Orca Relay is not proof of this desktop-to-desktop route.
 Orca keeps running the receiver plugin it loaded until that plugin is loaded
 and approved again. Installing a newer helper or newer receiver files does not
 change the running receiver. The running receiver reports a digest of its own
-`bridge.mjs`, `runner.mjs` and `worker.ts`, taken when Orca loaded it, and
+`bridge.mjs`, `pull.mjs`, `runner.mjs` and `worker.ts`, taken when Orca loaded it, and
 `pair` and `doctor --paired` compare that digest with the receiver files this
 build was made from. If the `receiver_plugin` check fails, run this on the
 destination with its receiver directory, review the access and fingerprint
@@ -174,8 +174,24 @@ there, without upstream tracking. See the README's operating notes for details.
 
 The receiver offers only fixed Offload helper operations, never a caller-chosen
 executable or shell command. An upload declares its size (up to 512 MiB) and
-SHA-256 before reserving space. The receiver's `begin` reply advertises support
-for 45 KiB base64 blocks. A source can send four at once. The receiver records
+SHA-256 before reserving space. The receiver's `begin` reply advertises its
+supported upload paths.
+
+For a direct upload the source binds a temporary listener to the address its OS
+routes to the destination's saved Orca endpoint. The source firewall must allow
+one inbound TCP connection from the destination to an ephemeral port on that
+address (for example, on Tailscale). The destination needs outbound TCP. Orca
+carries the address, port and job controls. The receiver generates a fresh
+256-bit key and returns it in the authenticated Orca reply. The receiver proves
+possession before the source sends file bytes. AES-256-GCM protects each frame
+and acknowledgement. The receiver acknowledges a frame after committing its
+bytes and coverage to disk. The source closes its listener once the peer
+authenticates, or after a three-second authentication window.
+
+If the endpoint is unavailable or the stream breaks, the source reports the
+fallback and resumes over Orca from the receiver's confirmed offset. To force
+that path for a command, set `ORCA_OFFLOAD_NO_DIRECT=1`. The Orca upload path
+uses 45 KiB base64 blocks where supported. A source can send four at once. The receiver records
 which offsets reached disk before acknowledging them, and checks every block
 and the whole-file SHA-256 before sealing. Identical retries succeed and
 conflicting bytes are refused. A v0.6.1 source or receiver uses the original
@@ -193,7 +209,9 @@ orca-offload probe 8388608
 
 The argument is a byte count from 1 through 536870912. The command uploads
 random bytes to the destination's `_probe` job, checks the count it returns
-and prints bytes per second. Timing includes upload, verification, helper
+and prints the upload path and bytes per second. For example, use
+`orca-offload probe 67108864` to measure a 64 MiB snapshot on a direct link.
+Timing includes upload, verification, helper
 startup, polling and release. A successful release removes the temporary
 upload and job. The receiver retains its standard replay-protection receipt.
 

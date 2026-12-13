@@ -12,7 +12,10 @@ import { fileURLToPath } from 'node:url'
 // A second plugin process can fence a writer through meta.json, while its
 // owner can also close the socket immediately.
 const activeSockets = new Map()
-const livePull = meta => meta.pull?.phase === 'running' && processGone(meta.pull.pid, meta.pull.start) !== true
+function livePull({ pull }) {
+  if (pull?.phase !== 'running') return false
+  return pull.pid === process.pid ? activeSockets.has(pull.lease) : processGone(pull.pid, pull.start) !== true
+}
 
 export const MAX_UPLOAD = 512 * 1024 * 1024
 export const CHUNK = 32 * 1024
@@ -495,7 +498,12 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
   function cancelPull(id, attempt) {
     assert(typeof attempt === 'string' && validId.test(attempt), 'Invalid pull attempt')
     const meta = uploadMeta(id), dir = uploadDir(id)
-    if (!meta.pull) return { confirmed: 0 } // start never arrived
+    if (!meta.pull) {
+      // The cancelled start request can arrive late, even after this reply.
+      meta.pull = { attempt, phase: 'chunks', confirmed: 0 }
+      write(path.join(dir, 'meta.json'), meta)
+      return { confirmed: 0 }
+    }
     assert(meta.pull.attempt === attempt, 'Different direct pull owns the upload')
     const confirmed = meta.pull.confirmed
     if (meta.pull.phase === 'chunks') return { confirmed }

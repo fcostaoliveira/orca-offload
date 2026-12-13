@@ -120,3 +120,11 @@ test('pull accepts only a literal IP and an unprivileged port on an unused uploa
   f.rpc('chunk', { offset: 0, base64: 'AQ==' })
   assert.throws(() => f.rpc('pull', valid), /already has a writer/)
 })
+
+test('cancellation before a delayed start fences that attempt', t => {
+  const f = fixture(t, Buffer.of(1))
+  assert.deepEqual(f.rpc('cancelPull', { attempt }), { confirmed: 0 })
+  assert.throws(() => f.rpc('pull', { attempt, host: '127.0.0.1', port: 43210 }), /writer/)
+  f.rpc('chunk', { offset: 0, base64: 'AQ==' })
+  assert.equal(f.rpc('seal').sha256, digest(Buffer.of(1)))
+})

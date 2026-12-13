@@ -1,9 +1,11 @@
 """Paired transport through actual receiver processes, files and Git; no SSH."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import time
 import unittest
@@ -236,15 +238,25 @@ class PairingTests(unittest.TestCase):
         self.save_probe_destination()
         self.env.pop("ORCA_OFFLOAD_NO_DIRECT")
         sock = self.root / "paired.sock"
-        server = subprocess.Popen(["node", str(DRIVER), str(sock)], cwd=self.root,
-                                  env=dict(self.env, HOME=str(self.server_home), ORCA_CLI_COMMAND=str(self.orca)),
-                                  text=True, stdout=subprocess.PIPE)
-        def stop():
-            server.terminate()
+        def start_worker():
+            server = subprocess.Popen(["node", str(DRIVER), str(sock)], cwd=self.root,
+                                      env=dict(self.env, HOME=str(self.server_home), ORCA_CLI_COMMAND=str(self.orca)),
+                                      text=True, stdout=subprocess.PIPE)
+            def stop():
+                server.terminate()
+                server.wait(timeout=5)
+                server.stdout.close()
+            self.addCleanup(stop)
+            self.assertEqual(server.stdout.readline().strip(), "ready")
+            return server
+        server = start_worker()
+
+        def crash_and_restart():
+            server.kill()
             server.wait(timeout=5)
-            server.stdout.close()
-        self.addCleanup(stop)
-        self.assertEqual(server.stdout.readline().strip(), "ready")
+            sock.unlink(missing_ok=True)
+            start_worker()
+
         text = self.orca.read_text().replace('    if command == ("host", "list"):',
             '''    if command == ("environment", "list"):
         return {"environments":[{"id":"env-fixture","preferredEndpointId":"fixture",
@@ -262,6 +274,8 @@ class PairingTests(unittest.TestCase):
             assert data["host"] == "127.0.0.1" and data["port"] > 1023
 ''')
 
+        return crash_and_restart
+
     def test_direct_transfer_checks_random_bytes_and_releases(self):
         self.direct_worker()
         reply = self.cli("probe", 4 * 1024 * 1024 + 1)
@@ -276,7 +290,6 @@ class PairingTests(unittest.TestCase):
     def test_unreachable_direct_listener_falls_back_automatically(self):
         self.direct_worker()
         # A bound non-listening TCP port returns connection refused.
-        import socket
         with socket.socket() as refused:
             refused.bind(("127.0.0.1", 0))
             self.before_request(f'''        if data["op"] == "pull":
@@ -288,6 +301,47 @@ class PairingTests(unittest.TestCase):
         self.assertIn(b"Continuing over Orca from 0 bytes", reply.stderr)
         self.assertIn(b"Upload path: Orca", reply.stdout)
         self.assertEqual(self.paired_state("uploads"), [])
+
+    def test_receiver_restart_resumes_after_durable_frame_with_lost_ack(self):
+        restart = self.direct_worker()
+        frame = 32 * 45 * 1024
+        def exact(sock, count):
+            data = bytearray()
+            while len(data) < count:
+                fragment = sock.recv(count - len(data))
+                if not fragment:
+                    raise EOFError("unexpected socket EOF in fixture")
+                data.extend(fragment)
+            return data
+
+        with socket.socket() as proxy, ThreadPoolExecutor(max_workers=1) as pool:
+            proxy.bind(("127.0.0.1", 0))
+            proxy.listen()
+            proxy.settimeout(10)
+            self.before_request(f'''        if data["op"] == "pull":
+            (fixture / "real-port").write_text(str(data["port"]))
+            data["port"] = {proxy.getsockname()[1]}
+        if data["op"] == "chunk":
+            with (fixture / "chunk-offsets").open("a") as log:
+                print(data["offset"], file=log)
+''')
+            def interrupt():
+                dest, _ = proxy.accept()
+                with dest, socket.create_connection(("127.0.0.1", int((self.root / "real-port").read_text())), 5) as source:
+                    dest.settimeout(5)
+                    dest.sendall(exact(source, 32))
+                    source.sendall(exact(dest, 16))
+                    dest.sendall(exact(source, frame + 16))
+                    exact(dest, 16)  # discard the ACK and kill its sender
+                    restart()
+            interrupted = pool.submit(interrupt)
+            reply = self.cli("probe", frame + 90001)
+            interrupted.result(timeout=10)
+        self.assertIn(b"Upload path: direct TCP + Orca", reply.stdout.splitlines())
+        self.assertIn(f"Continuing over Orca from {frame} bytes".encode(), reply.stderr)
+        offsets = sorted(map(int, (self.root / "chunk-offsets").read_text().splitlines()))
+        self.assertEqual(offsets, [frame, frame + 45 * 1024])
+        self.assertEqual((self.paired_state("uploads"), self.paired_state("jobs")), ([], []))
 
     def test_direct_opt_out_sends_no_pull_request(self):
         self.direct_worker()
@@ -719,6 +773,7 @@ class PairingTests(unittest.TestCase):
         log = self.root / "chunk-requests"
         self.before_request(f"""        if data["op"] == "chunk":
             import shutil
+import socket
             with open({str(log)!r}, "a") as chunk_log:
                 chunk_log.write("chunk\\n")
             shutil.rmtree(Path({str(self.server_home)!r}) / ".orca-offload/paired/uploads" / data["id"], ignore_errors=True)
