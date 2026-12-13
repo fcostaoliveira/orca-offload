@@ -230,6 +230,15 @@ class PairingTests(unittest.TestCase):
                          ["0 32768", "32768 32768", "65536 1"])
         self.assertEqual((self.paired_state("uploads"), self.paired_state("jobs")), ([], []))
 
+    def test_probe_only_reports_speed_after_release(self):
+        self.save_probe_destination()
+        self.before_request('''        if data["op"] == "release":
+            sys.exit("fixture dropped the release")
+''')
+        result = self.cli("probe", 1, success=False)
+        self.assertIn(b"Could not confirm cleanup of probe job", result.stderr)
+        self.assertNotIn(b"bytes/s", result.stdout)
+
     def test_v061_source_wire_sequence_runs_against_new_receiver(self):
         # upload() sends the exact v0.6.1 begin, sequential 32 KiB hex and seal.
         uid = self.upload(bytes(range(251)) * 300)

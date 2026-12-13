@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 
 const LEGACY_CHUNK: usize = 32 * 1024;
-// 45 KiB becomes 60 KiB in JSON, including space for a 64 KiB bridge envelope.
+// 45 KiB becomes 60 KiB of base64, leaving room in a 64 KiB bridge envelope.
 const BLOCK: usize = 45 * 1024;
 const IN_FLIGHT: usize = 4;
 pub const PREVIEW_BYTES: u64 = (2 * BLOCK * IN_FLIGHT) as u64;
@@ -253,7 +253,7 @@ fn send_upload(
         for _ in 0..workers.min(length.div_ceil(chunk as u64) as usize) {
             let ack = ack.clone();
             let (next, failed, file) = (&next, &failed, &file);
-            scope.spawn(move || {
+            std::thread::Builder::new().spawn_scoped(scope, move || {
                 while !failed.load(Ordering::Acquire) {
                     let offset = next.fetch_add(chunk as u64, Ordering::Relaxed);
                     if offset >= length {
@@ -268,7 +268,7 @@ fn send_upload(
                         break;
                     }
                 }
-            });
+            })?;
         }
         drop(ack);
         let mut acknowledged = 0;
@@ -357,7 +357,15 @@ pub fn remote(
             let stdout = string(&response, "stdout")?.as_bytes().to_vec();
             // Losing cleanup acknowledgement must not turn a successful receive
             // into a failed handoff. The durable receiver receipt remains.
-            if let Err(error) = rpc_idempotent(c, json!({"op":"release","id":job})) {
+            let release = rpc_idempotent(c, json!({"op":"release","id":job}));
+            if args == ["_probe"] {
+                let reply = release
+                    .with_context(|| format!("Could not confirm cleanup of probe job {job}"))?;
+                ensure!(
+                    reply["released"] == true,
+                    "Missing release acknowledgement for probe job {job}"
+                );
+            } else if let Err(error) = release {
                 eprintln!(
                     "Paired job {job} succeeded; upload cleanup needs attention: {}",
                     clean(&error.to_string())
@@ -663,7 +671,7 @@ mod upload_tests {
     use super::*;
 
     #[test]
-    fn base64_encodes_tail_groups_and_every_alphabet_symbol() {
+    fn base64_encodes_tail_groups_and_fits_the_bridge_envelope() {
         for (input, expected) in [
             (b"".as_slice(), ""),
             (b"f", "Zg=="),
