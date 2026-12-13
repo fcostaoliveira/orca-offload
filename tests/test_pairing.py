@@ -17,6 +17,15 @@ import test_picker
 DRIVER = Path(__file__).with_name("pairing_driver.mjs").resolve()
 RECEIVER = DRIVER.parent.parent / "receiver"
 
+def read_exact(sock, count):
+    data = bytearray()
+    while len(data) < count:
+        fragment = sock.recv(count - len(data))
+        if not fragment:
+            raise EOFError("unexpected socket EOF in fixture")
+        data.extend(fragment)
+    return data
+
 
 @unittest.skipUnless(os.environ.get("OFFLOAD_TEST_BINARY"), "requires native helper")
 class PairingTests(unittest.TestCase):
@@ -305,15 +314,6 @@ class PairingTests(unittest.TestCase):
     def test_receiver_restart_resumes_after_durable_frame_with_lost_ack(self):
         restart = self.direct_worker()
         frame = 8 * 45 * 1024
-        def exact(sock, count):
-            data = bytearray()
-            while len(data) < count:
-                fragment = sock.recv(count - len(data))
-                if not fragment:
-                    raise EOFError("unexpected socket EOF in fixture")
-                data.extend(fragment)
-            return data
-
         with socket.socket() as proxy, ThreadPoolExecutor(max_workers=1) as pool:
             proxy.bind(("127.0.0.1", 0))
             proxy.listen()
@@ -329,10 +329,10 @@ class PairingTests(unittest.TestCase):
                 dest, _ = proxy.accept()
                 with dest, socket.create_connection(("127.0.0.1", int((self.root / "real-port").read_text())), 5) as source:
                     dest.settimeout(5)
-                    dest.sendall(exact(source, 32))
-                    source.sendall(exact(dest, 16))
-                    dest.sendall(exact(source, frame + 16))
-                    exact(dest, 16)  # discard the ACK and kill its sender
+                    dest.sendall(read_exact(source, 32))
+                    source.sendall(read_exact(dest, 16))
+                    dest.sendall(read_exact(source, frame + 16))
+                    read_exact(dest, 16)  # discard the ACK and kill its sender
                     restart()
             interrupted = pool.submit(interrupt)
             reply = self.cli("probe", frame + 90001)
@@ -342,6 +342,71 @@ class PairingTests(unittest.TestCase):
         offsets = sorted(map(int, (self.root / "chunk-offsets").read_text().splitlines()))
         self.assertEqual(offsets, [frame, frame + 45 * 1024])
         self.assertEqual((self.paired_state("uploads"), self.paired_state("jobs")), ([], []))
+
+    def test_progress_file_advances_on_direct_acks_and_continues_from_the_confirmed_prefix(self):
+        self.direct_worker()
+        frame = 8 * 45 * 1024
+        (self.source / "selected file").write_bytes(os.urandom(3 * frame))
+        first_ack = self.root / "first-direct-ack"
+        fallback = self.root / "fallback-chunk"
+        with socket.socket() as proxy, ThreadPoolExecutor(max_workers=1) as pool:
+            proxy.bind(("127.0.0.1", 0))
+            proxy.listen()
+            proxy.settimeout(20)
+            self.before_request(f'''        if data["op"] == "pull":
+            (fixture / "real-port").write_text(str(data["port"]))
+            data["port"] = {proxy.getsockname()[1]}
+        if data["op"] == "chunk":
+            import time
+            assert data["offset"] >= {2 * frame} and "base64" in data
+            (fixture / "fallback-chunk").touch()
+            for _ in range(200):
+                if (fixture / "resume-chunks").exists():
+                    break
+                time.sleep(.05)
+''')
+            def drop_second_ack():
+                dest, _ = proxy.accept()
+                addr = ("127.0.0.1", int((self.root / "real-port").read_text()))
+                with dest, socket.create_connection(addr, 10) as source:
+                    dest.settimeout(10)
+                    dest.sendall(read_exact(source, 32))
+                    source.sendall(read_exact(dest, 16))
+                    dest.sendall(read_exact(source, frame + 16))
+                    source.sendall(read_exact(dest, 16))
+                    # The next frame is sent only after the source recorded the first ACK.
+                    dest.sendall(read_exact(source, frame + 16))
+                    read_exact(dest, 16)
+                    first_ack.touch()
+                    self.eventually(lambda: (self.root / "drop-ack").exists())
+
+            relay = pool.submit(drop_second_ack)
+            batch = self.start()
+            try:
+                rows = self.wait(batch, lambda rows: first_ack.exists() or any(r.get("error") for r in rows))
+                transfer, state = next(iter(rows.items()))
+                self.assertNotIn("error", state)
+                item = batch / transfer
+                live = item / "upload-progress.json"
+                total = (item / "snapshot.zip").stat().st_size
+                def progress():
+                    data = json.loads(live.read_bytes())
+                    self.assertEqual((data["stage"], data["total"]), ("uploading", total))
+                    return data["sent"]
+                self.assertEqual(progress(), frame)
+                # The recorder coalesces later file updates to once a second.
+                time.sleep(1.05)
+                (self.root / "drop-ack").touch()
+                relay.result(timeout=10)
+                self.eventually(fallback.exists)
+                self.assertEqual(progress(), 2 * frame)
+            finally:
+                (self.root / "drop-ack").touch()
+                (self.root / "resume-chunks").touch()
+            rows = self.wait(batch, lambda rows: any(r.get("error") or r["phase"] == "launched" for r in rows))
+            self.assertEqual(rows[transfer]["phase"], "launched", rows[transfer])
+            self.assertEqual(rows[transfer]["upload_bytes"], total)
+            self.assertFalse(live.exists())
 
     def test_direct_opt_out_sends_no_pull_request(self):
         self.direct_worker()
