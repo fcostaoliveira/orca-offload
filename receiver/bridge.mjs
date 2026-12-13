@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url'
 
 export const MAX_UPLOAD = 512 * 1024 * 1024
 export const CHUNK = 32 * 1024
+// 60 KiB of base64 leaves space for the request envelope in a 64 KiB lane.
+export const BLOCK = 45 * 1024
 const QUOTA = 1024 * 1024 * 1024
 const validId = /^[a-f0-9]{32}$/
 const validHash = /^[a-f0-9]{64}$/
@@ -439,8 +441,11 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       return { sources: loadedSources, quota, used, free, size, required, fits: free >= required }
     }
     if (op === 'begin') {
-      assert(Number.isSafeInteger(request.size) && request.size >= 0 && request.size <= MAX_UPLOAD && validHash.test(request.sha256), 'Invalid upload size or checksum')
-      const dir = uploadDir(id), meta = { size: request.size, sha256: request.sha256 }
+      assert(Object.keys(request).every(key => ['protocol', 'op', 'id', 'size', 'sha256'].includes(key)) &&
+        Number.isSafeInteger(request.size) && request.size >= 0 && request.size <= MAX_UPLOAD &&
+        typeof request.sha256 === 'string' && validHash.test(request.sha256), 'Invalid upload size or checksum')
+      const dir = uploadDir(id)
+      const accepted = meta => meta.received === undefined ? { accepted: true } : { accepted: true, base64Block: BLOCK }
       // Released upload identities cannot be reused: a delayed release must
       // never delete a later job's input under the same name.
       const receipts = directory(path.join(root(), 'receipts'))
@@ -450,11 +455,12 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       if (fs.existsSync(dir)) {
         directory(dir)
         if (fs.existsSync(path.join(dir, 'meta.json'))) {
-          assert(JSON.stringify(read(path.join(dir, 'meta.json'))) === JSON.stringify(meta), 'Upload ID collision')
+          const meta = uploadMeta(id)
+          assert(meta.size === request.size && meta.sha256 === request.sha256, 'Upload ID collision')
           if (!fs.existsSync(path.join(dir, 'part')) && !fs.existsSync(path.join(dir, 'blob')))
             fs.closeSync(fs.openSync(path.join(dir, 'part'), 'wx', 0o600))
           syncDirectory(dir)
-          return { accepted: true }
+          return accepted(meta)
         }
         // No committed metadata means no chunk or run could have been accepted.
         fs.rmSync(dir, { recursive: true })
@@ -466,37 +472,75 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       assert(fs.readdirSync(uploads).length < uploadLimit, 'Receiver upload limit reached')
       capacity(request.size + UPLOAD_OVERHEAD)
       fs.mkdirSync(dir, { mode: 0o700 })
+      // A fixed bitmap reserves all coverage metadata at begin (under 3 KiB even
+      // at 512 MiB). Its padding bits start set, so seal can check every byte.
+      const blocks = Math.ceil(request.size / BLOCK), map = Buffer.alloc(Math.ceil(blocks / 8))
+      if (blocks % 8) map[map.length - 1] = 0xff << (blocks % 8)
+      const meta = { size: request.size, sha256: request.sha256, received: map.toString('hex') }
       write(path.join(dir, 'meta.json'), meta)
       fs.closeSync(fs.openSync(path.join(dir, 'part'), 'wx', 0o600))
       syncDirectory(dir)
       syncDirectory(uploads)
-      return { accepted: true }
+      return accepted(meta)
     }
     if (op === 'chunk') {
       const dir = uploadDir(id), meta = uploadMeta(id)
-      assert(Number.isSafeInteger(request.offset) && request.offset >= 0 && typeof request.hex === 'string'
-        && request.hex.length <= CHUNK * 2 && /^(?:[a-f0-9]{2})+$/.test(request.hex), 'Invalid upload chunk')
-      const bytes = Buffer.from(request.hex, 'hex')
+      const indexed = Object.hasOwn(request, 'base64'), field = indexed ? 'base64' : 'hex'
+      assert(Object.keys(request).every(key => ['protocol', 'op', 'id', 'offset', field].includes(key)) &&
+        Number.isSafeInteger(request.offset) && request.offset >= 0 && typeof request[field] === 'string', 'Invalid upload chunk')
+      let bytes
+      if (indexed) {
+        assert(meta.received !== undefined && request.offset % BLOCK === 0 &&
+          request.base64.length > 0 && request.base64.length <= BLOCK * 4 / 3, 'Invalid base64 chunk')
+        bytes = Buffer.from(request.base64, 'base64')
+        // Buffer.from accepts malformed padding, whitespace and URL-safe symbols.
+        assert(bytes.toString('base64') === request.base64 && bytes.length === Math.min(BLOCK, meta.size - request.offset),
+          'Invalid base64 chunk encoding or length')
+      } else {
+        assert(request.hex.length <= CHUNK * 2 && /^(?:[a-f0-9]{2})+$/.test(request.hex), 'Invalid upload chunk')
+        bytes = Buffer.from(request.hex, 'hex')
+      }
       assert(request.offset + bytes.length <= meta.size && !fs.existsSync(path.join(dir, 'blob')), 'Upload exceeds declared size or is sealed')
       const fd = fs.openSync(path.join(dir, 'part'), fs.constants.O_RDWR | fs.constants.O_NOFOLLOW)
       try {
-        const size = fs.fstatSync(fd).size
-        if (request.offset < size) {
+        const stat = fs.fstatSync(fd)
+        assert(stat.isFile(), 'Upload is not a regular file')
+        const block = request.offset / BLOCK
+        const map = indexed ? Buffer.from(meta.received, 'hex') : null
+        const bit = 1 << (block % 8)
+        if (!indexed && meta.received !== undefined) {
+          // A legacy writer chooses append-only mode before its first byte.
+          assert(stat.size === 0, 'Cannot mix chunk formats')
+          assert(request.offset === 0, 'Out-of-order upload chunk')
+          delete meta.received
+          write(path.join(dir, 'meta.json'), meta)
+        }
+        const repeated = indexed ? (map[Math.floor(block / 8)] & bit) !== 0 : request.offset < stat.size
+        if (repeated) {
           const previous = Buffer.alloc(bytes.length)
-          assert(request.offset + bytes.length <= size && fs.readSync(fd, previous, 0, bytes.length, request.offset) === bytes.length && previous.equals(bytes), 'Conflicting repeated chunk')
+          assert(request.offset + bytes.length <= stat.size && fs.readSync(fd, previous, 0, bytes.length, request.offset) === bytes.length && previous.equals(bytes), 'Conflicting repeated chunk')
         } else {
-          assert(request.offset === size, 'Out-of-order upload chunk')
+          assert(indexed || request.offset === stat.size, 'Out-of-order upload chunk')
           let written = 0
           while (written < bytes.length) written += fs.writeSync(fd, bytes, written, bytes.length - written, request.offset + written)
           fs.fsyncSync(fd)
+          if (indexed) {
+            // Admission serializes the data and bitmap updates across workers.
+            // Publish coverage only after the bytes are durable.
+            map[Math.floor(block / 8)] |= bit
+            meta.received = map.toString('hex')
+            write(path.join(dir, 'meta.json'), meta)
+          }
         }
       } finally { fs.closeSync(fd) }
       return { offset: request.offset + bytes.length }
     }
     if (op === 'seal') {
+      assert(Object.keys(request).every(key => ['protocol', 'op', 'id'].includes(key)), 'Invalid seal request')
       const dir = uploadDir(id), meta = uploadMeta(id)
       const part = path.join(dir, 'part'), blob = path.join(dir, 'blob')
       const file = fs.existsSync(blob) ? blob : part
+      assert(meta.received === undefined || /^f*$/.test(meta.received), 'Upload has missing chunks')
       assert(matches(file, meta), 'Upload checksum mismatch')
       if (file === part) { fs.renameSync(part, blob); syncDirectory(dir) }
       return { sha256: meta.sha256 }
