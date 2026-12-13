@@ -1956,7 +1956,7 @@ fn spawn(batch: &Path) -> Result<()> {
     cmd.spawn().context("worker request was saved but could not be started; inspect batch status and explicitly retry")?;
     Ok(())
 }
-fn probe_speed(c: &Value, n: u64) -> Result<f64> {
+fn probe_speed(n: u64, send: impl FnOnce(File) -> Result<Vec<u8>>) -> Result<f64> {
     let mut probe = tempfile::tempfile()?;
     io::copy(&mut File::open("/dev/urandom")?.take(n), &mut probe)?;
     ensure!(
@@ -1965,7 +1965,7 @@ fn probe_speed(c: &Value, n: u64) -> Result<f64> {
     );
     std::io::Seek::rewind(&mut probe)?;
     let start = Instant::now();
-    let count = String::from_utf8(remote(c, &["_probe"], Some(probe))?)?;
+    let count = String::from_utf8(send(probe)?)?;
     ensure!(count.trim() == n.to_string(), "invalid probe reply");
     Ok(n as f64 / start.elapsed().as_secs_f64())
 }
@@ -1978,7 +1978,7 @@ fn preview(c: &Value) -> Result<()> {
     } else {
         2 * 1024 * 1024
     };
-    let speed = probe_speed(c, n)?;
+    let speed = probe_speed(n, |probe| remote(c, &["_probe"], Some(probe)))?;
     println!("Destination: {}", clean(destination(c)?));
     let mut total = 0;
     for item in list(c, "workspaces")? {
@@ -2295,7 +2295,7 @@ fn main_command() -> Result<()> {
         "probe" => {
             let c = pairing::saved()?.context("choose a paired destination with orca-offload pair first")?;
             let n = arg()?.parse()?;
-            println!("{n} bytes at {:.0} bytes/s", probe_speed(&c, n)?);
+            println!("{n} bytes at {:.0} bytes/s", probe_speed(n, |file| pairing::probe(&c, file))?);
         }
         "_paired-doctor" => println!("{}", doctor::destination_report()),
         "_agent-doctor" => println!("{}", doctor::agent_report(arg()?)?),

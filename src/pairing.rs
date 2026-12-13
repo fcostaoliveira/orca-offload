@@ -155,13 +155,39 @@ pub fn release_reported(error: &anyhow::Error) {
 // each a separate Orca CLI call, usually after the source terminal is closed,
 // so one that fails in transit is repeated before the handoff is given up.
 // `run` is never sent through here: its outcome may be unknown.
+fn permanent_refusal(op: &str, message: &str) -> bool {
+    // Protocol 1 exposes receiver errors as text through the CLI. Match only
+    // known receiver diagnostics; a relay or process error can be transient.
+    message.contains(UPLOAD_GONE)
+        || message.contains(&format!("Invalid {op} request"))
+        || [
+            "Invalid upload",
+            "Invalid request ID",
+            "Invalid status upload size",
+            "Invalid base64 chunk",
+            "Conflicting repeated chunk",
+            "Cannot mix chunk formats",
+            "Out-of-order upload chunk",
+            "Upload exceeds declared size",
+            "Upload ID collision",
+            "Upload checksum mismatch",
+            "Upload has missing chunks",
+            "Upload was already released",
+            "Upload is not a regular file",
+            "Unsupported pairing protocol",
+            "Unknown receiver operation",
+        ]
+        .iter()
+        .any(|reason| message.contains(reason))
+}
+
 fn rpc_idempotent(c: &Value, body: Value) -> Result<Value> {
     let op = body["op"].as_str().unwrap_or("request").to_owned();
     let mut attempt = 1;
     loop {
         match request(c, body.clone()) {
             Ok(value) => return Ok(value),
-            Err(error) if format!("{error:#}").contains(UPLOAD_GONE) => {
+            Err(error) if permanent_refusal(&op, &format!("{error:#}")) => {
                 return Err(error.context(format!(
                     "Paired receiver refused `{op}`. No SSH fallback was attempted"
                 )))
@@ -289,6 +315,16 @@ fn send_upload(
     Ok(())
 }
 
+pub fn probe(c: &Value, file: File) -> Result<Vec<u8>> {
+    paired_job(
+        c,
+        &["_probe"],
+        Some(file),
+        &mut progress::Recorder::none(),
+        true,
+    )
+}
+
 /// `progress` hears each acknowledged chunk of `input`, then that the upload is
 /// complete, then a sign of life on every poll of the job.
 pub fn remote(
@@ -296,6 +332,16 @@ pub fn remote(
     args: &[&str],
     input: Option<File>,
     progress: &mut progress::Recorder,
+) -> Result<Vec<u8>> {
+    paired_job(c, args, input, progress, false)
+}
+
+fn paired_job(
+    c: &Value,
+    args: &[&str],
+    input: Option<File>,
+    progress: &mut progress::Recorder,
+    require_release: bool,
 ) -> Result<Vec<u8>> {
     validate_saved_host(c)?;
     let job = id();
@@ -358,7 +404,7 @@ pub fn remote(
             // Losing cleanup acknowledgement must not turn a successful receive
             // into a failed handoff. The durable receiver receipt remains.
             let release = rpc_idempotent(c, json!({"op":"release","id":job}));
-            if args == ["_probe"] {
+            if require_release {
                 let reply = release
                     .with_context(|| format!("Could not confirm cleanup of probe job {job}"))?;
                 ensure!(

@@ -163,6 +163,14 @@ function strand(root, name, { ticket = 1, ageMs = 0 } = {}) {
   if (ageMs) { const when = new Date(Date.now() - ageMs); fs.utimesSync(dir, when, when) }
   return dir
 }
+test('a live contender with an unparsable ticket is still choosing', t => {
+  const root = directory(path.join(fixture(t), 'state'))
+  const dir = strand(root, `${process.pid}-${randomUUID()}`, { ticket: '' })
+  assert.throws(() => acquireAdmission(root, 20), /busy/)
+  fs.rmSync(dir, { recursive: true })
+  acquireAdmission(root, 50)()
+})
+
 const identified = { skip: processIdentity() ? false : 'no process start time on this platform' }
 
 test('a ticket whose PID now belongs to another account does not block requests', { skip: process.getuid() === 0 && 'runs as root' }, t => {

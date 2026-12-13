@@ -248,6 +248,7 @@ export function acquireAdmission(root, timeoutMs = ADMISSION_TIMEOUT_MS) {
       assert(Number.isSafeInteger(ticket) && ticket > 0, 'Invalid receiver admission ticket')
       return ticket
     } catch (error) {
+      if (error instanceof SyntaxError) return 0 // incomplete publication is still choosing
       if (error.code === 'ENOENT') return null // contender finished meanwhile
       throw error
     }
