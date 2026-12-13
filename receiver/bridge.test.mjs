@@ -6,7 +6,7 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { createReceiver, cleanEnvironment, validateCall, write, sourceDigest, processIdentity, READY_UPLOAD, MAX_UPLOAD, MAX_RESULT } from './bridge.mjs'
+import { createReceiver, cleanEnvironment, validateCall, write, sourceDigest, processIdentity, READY_UPLOAD, MAX_UPLOAD, MAX_RESULT, BLOCK } from './bridge.mjs'
 import { runJob, trustedHelper } from './runner.mjs'
 
 const id = n => n.toString(16).padStart(32, '0')
@@ -150,6 +150,50 @@ test('completed and pre-receipt released jobs charge their committed result, not
   assert.equal(f.request('poll', 1).released, true)
 })
 
+test('indexed chunks track coverage across restarts, including zero-filled holes', t => {
+  const f = fixture(t), payload = Buffer.alloc(2 * BLOCK + 2)
+  payload.write('xy', BLOCK * 2)
+  const begin = { size: payload.length, sha256: hash(payload) }
+  const block = offset => ({ offset, base64: payload.subarray(offset, offset + BLOCK).toString('base64') })
+  f.request('begin', 1, begin)
+  const tail = block(2 * BLOCK)
+  assert.deepEqual(f.request('chunk', 1, tail), { offset: payload.length })
+  assert.deepEqual(f.request('begin', 1, begin), { accepted: true, base64Block: BLOCK })
+  const restart = createReceiver(f.settings)
+  const request = (op, extra = {}) => restart({ protocol: 1, op, id: id(1), ...extra })
+  assert.deepEqual(request('chunk', tail), { offset: payload.length })
+  assert.throws(() => request('chunk', { ...tail, base64: 'YWI=' }), /Conflicting repeated/)
+  assert.throws(() => request('chunk', { offset: 0, hex: '00' }), /mix chunk formats/)
+  request('chunk', block(0))
+  // Sparse reads would produce the declared digest even with block 1 missing.
+  assert.throws(() => request('seal'), /missing chunks/)
+  assert.throws(() => f.request('run', 2, { args: ['_probe'], upload: id(1) }))
+  request('chunk', block(BLOCK))
+  assert.deepEqual(request('seal'), { sha256: begin.sha256 })
+  assert.deepEqual(request('seal'), { sha256: begin.sha256 })
+  assert.throws(() => request('chunk', tail), /sealed/)
+})
+
+test('base64 requires a single canonical full block or exact final block', t => {
+  const f = fixture(t), begin = { size: 2, sha256: hash('fo') }
+  for (const extra of [{ extra: true }, { sha256: [begin.sha256] }])
+    assert.throws(() => f.request('begin', 1, { ...begin, ...extra }), /Invalid upload/)
+  f.request('begin', 1, begin)
+  for (const base64 of ['', 'Zg==', 'Zm9=', 'Zm8', 'Zm8==', 'Zm8=\n', 'Z m8=', '-_8=', 'Zm9v',
+    '%%%%', 123, null, 'A'.repeat(4 * BLOCK / 3 + 4)])
+    assert.throws(() => f.request('chunk', 1, { offset: 0, base64 }), /Invalid/)
+  for (const fields of [{ offset: 1 }, { offset: -1 }, { offset: 0.1 }, { offset: '0' },
+    { offset: BLOCK }, { hex: '666f' }, { extra: 'unexpected' }])
+    assert.throws(() => f.request('chunk', 1, { offset: 0, base64: 'Zm8=', ...fields }), /Invalid/)
+  f.request('chunk', 1, { offset: 0, base64: 'Zm8=' })
+  assert.throws(() => f.request('seal', 1, { extra: true }), /Invalid seal/)
+  f.request('seal', 1)
+  f.request('begin', 2, { size: BLOCK + 1, sha256: hash('fo') })
+  assert.throws(() => f.request('chunk', 2, { offset: 0, base64: 'Zm8=' }), /length/)
+  f.request('chunk', 2, { offset: 0, hex: '666f' })
+  assert.throws(() => f.request('chunk', 2, { offset: BLOCK, base64: 'Zg==' }), /Invalid base64/)
+})
+
 test('metadata crash windows and stale temporary files recover', t => {
   const f = fixture(t)
   const dir = path.join(f.root, 'uploads', id(100))
@@ -271,7 +315,8 @@ test('status refuses a handoff that the readiness job alone would not notice', t
   f.request('run', 1, { args: ['_paired-doctor'] }) // accepted: this is all the old check proved
   f.done(1); f.request('release', 1)
   f.request('begin', 2, { size, sha256: hash(blob) })
-  fs.writeFileSync(path.join(f.root, 'uploads', id(2), 'part'), blob)
+  for (let offset = 0; offset < size; offset += BLOCK)
+    f.request('chunk', 2, { offset, base64: blob.subarray(offset, offset + BLOCK).toString('base64') })
   f.request('seal', 2)
   assert.throws(() => f.request('run', 3, { args: ['_probe'], upload: id(2) }), /quota/)
 })
@@ -416,7 +461,7 @@ test('an upload nobody ran or wrote to for a day is expired; one that belongs to
   const hour = 3600000
   assert.throws(() => later(f, 23 * hour)({ protocol: 1, op: 'begin', id: id(4), size: 300000, sha256: hash('') }), /quota/)
   assert.equal(fs.existsSync(path.join(f.root, 'uploads', id(1))), true)
-  assert.deepEqual(later(f, 25 * hour)({ protocol: 1, op: 'begin', id: id(4), size: 300000, sha256: hash('') }), { accepted: true })
+  assert.deepEqual(later(f, 25 * hour)({ protocol: 1, op: 'begin', id: id(4), size: 300000, sha256: hash('') }), { accepted: true, base64Block: 45 * 1024 })
   assert.equal(fs.existsSync(path.join(f.root, 'uploads', id(1))), false)
   assert.equal(fs.existsSync(path.join(f.root, 'uploads', owned, 'blob')), true)
 })

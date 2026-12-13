@@ -208,6 +208,56 @@ class PairingTests(unittest.TestCase):
             self.cli("start", self.config, success=False)
         self.assertFalse((self.root / "closed").exists())
 
+    def save_probe_destination(self):
+        state = self.client_home / ".orca-offload"
+        state.mkdir(exist_ok=True)
+        (state / "paired-destination.json").write_text(json.dumps(self.paired()))
+
+    def test_new_source_probes_exact_v061_receiver_with_ordered_hex(self):
+        # Copied verbatim with git show v0.6.1:receiver/bridge.mjs. Available in
+        # shallow CI checkouts and source archives without fetching an old tag.
+        old = DRIVER.parent / "fixtures/v0.6.1/bridge.mjs"
+        self.run_receiver_copy(lambda receiver: shutil.copyfile(old, receiver / "bridge.mjs"))
+        self.save_probe_destination()
+        self.before_request('''        if data["op"] == "chunk":
+            assert set(data) == {"op", "protocol", "id", "offset", "hex"}
+            with (fixture / "chunks").open("a") as log:
+                print(data["offset"], len(bytes.fromhex(data["hex"])), file=log)
+''')
+        reply = self.cli("probe", 65537)
+        self.assertRegex(reply.stdout, rb"65537 bytes at [1-9][0-9]* bytes/s")
+        self.assertEqual((self.root / "chunks").read_text().splitlines(),
+                         ["0 32768", "32768 32768", "65536 1"])
+        self.assertEqual((self.paired_state("uploads"), self.paired_state("jobs")), ([], []))
+
+    def test_v061_source_wire_sequence_runs_against_new_receiver(self):
+        # upload() sends the exact v0.6.1 begin, sequential 32 KiB hex and seal.
+        uid = self.upload(bytes(range(251)) * 300)
+        job = uuid.uuid4().hex
+        self.request(dict(op="run", id=job, args=["_probe"], upload=uid))
+        self.assertEqual(self.poll(job)["stdout"].strip(), str(251 * 300))
+        self.request(dict(op="release", id=job))
+        self.assertEqual((self.paired_state("uploads"), self.paired_state("jobs")), ([], []))
+
+    def test_failed_concurrent_probe_drains_inflight_requests_before_discard(self):
+        self.save_probe_destination()
+        self.before_request('''        if data["op"] == "chunk":
+            import time
+            assert "base64" in data
+            if data["offset"] == 0:
+                sys.exit("start the transfer again")
+            time.sleep(.2)
+        with (fixture / "operations").open("a") as log:
+            print(data["op"], file=log)
+''')
+        result = self.cli("probe", 1024 * 1024, success=False)
+        self.assertIn(b"start the transfer again", result.stderr)
+        ops = (self.root / "operations").read_text().splitlines()
+        self.assertEqual(ops[-1], "discard")
+        self.assertNotIn("seal", ops)
+        self.assertNotIn("run", ops)
+        self.assertEqual(self.paired_state("uploads"), [])
+
     def test_chunks_validate_order_duplicates_and_digest(self):
         uid = uuid.uuid4().hex
         self.request(dict(op="begin", id=uid, size=4, sha256=hashlib.sha256(b"abcd").hexdigest()))

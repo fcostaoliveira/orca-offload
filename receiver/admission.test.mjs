@@ -4,8 +4,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
-import { acquireAdmission, cleanEnvironment, directory, createReceiver, processIdentity, ADMISSION_TIMEOUT_MS } from './bridge.mjs'
+import { createHash, randomUUID } from 'node:crypto'
+import { acquireAdmission, cleanEnvironment, directory, createReceiver, processIdentity, ADMISSION_TIMEOUT_MS, BLOCK } from './bridge.mjs'
 
 const bridge = new URL('./bridge.mjs', import.meta.url).href
 const id = n => n.toString(16).padStart(32, '0')
@@ -52,6 +52,28 @@ test('independent processes share the small upload reservation budget', async t 
   for (const result of results) if (!result.ok) assert.match(result.error, /quota/)
   assert.equal(fs.readdirSync(path.join(home, '.orca-offload/paired/uploads')).length, 1)
   assert.deepEqual(fs.readdirSync(path.join(home, '.orca-offload/paired/.admission')), [])
+})
+
+test('independent processes fill overlapping and disjoint indexed slots', async t => {
+  const home = fixture(t), receive = createReceiver({ home })
+  const blocks = [Buffer.alloc(BLOCK, 1), Buffer.alloc(BLOCK, 2), Buffer.from('end')]
+  const payload = Buffer.concat(blocks), sha256 = createHash('sha256').update(payload).digest('hex')
+  const common = { protocol: 1, id: id(1) }
+  receive({ ...common, op: 'begin', size: payload.length, sha256 })
+  const children = [2, 0, 1, 0].map(index => {
+    const runner = child(`
+      import { createReceiver } from ${JSON.stringify(bridge)};
+      process.once('message', request => {
+        process.send(createReceiver({home:${JSON.stringify(home)}})(request));
+        process.disconnect();
+      }); process.send({ready:true});
+    `)
+    return { runner, request: { ...common, op: 'chunk', offset: BLOCK * index, base64: blocks[index].toString('base64') } }
+  })
+  await Promise.all(children.map(({ runner }) => runner.prepared))
+  for (const { runner, request } of children) runner.proc.send(request)
+  await Promise.all(children.map(({ runner }) => runner.exited))
+  assert.deepEqual(receive({ ...common, op: 'seal' }), { sha256 })
 })
 
 test('separate processes replay one job without launching twice', async t => {
@@ -107,7 +129,7 @@ test('dead contenders recover before and after ticket publication without steali
     const owner = child(`
       import fs from 'node:fs';
       import path from 'node:path';
-      import { randomUUID } from 'node:crypto';
+      import { createHash, randomUUID } from 'node:crypto';
       import { acquireAdmission, directory } from ${JSON.stringify(bridge)};
       const root=${JSON.stringify(root)};
       ${published ? 'acquireAdmission(root);' : "fs.mkdirSync(path.join(directory(path.join(root,'.admission')),process.pid+'-'+randomUUID()),{mode:0o700});"}
@@ -130,7 +152,7 @@ test('dead contenders recover before and after ticket publication without steali
 test('exceptions release admission so another receiver can proceed', t => {
   const home = fixture(t), dispatch = createReceiver({ home, quota: 100000 })
   assert.throws(() => dispatch({ protocol: 1, op: 'unknown' }), /Unknown/)
-  assert.deepEqual(dispatch({ protocol: 1, op: 'begin', id: id(1), size: 0, sha256: '0'.repeat(64) }), { accepted: true })
+  assert.deepEqual(dispatch({ protocol: 1, op: 'begin', id: id(1), size: 0, sha256: '0'.repeat(64) }), { accepted: true, base64Block: 45 * 1024 })
 })
 
 // A ticket that a process of this fixture never held, left as if its owner died.
@@ -151,7 +173,7 @@ test('a ticket whose PID now belongs to another account does not block requests'
   for (const dir of stale) assert.equal(fs.existsSync(dir), false)
   const dispatch = createReceiver({ home })
   strand(path.join(home, '.orca-offload/paired'), `1-${randomUUID()}`)
-  assert.deepEqual(dispatch({ protocol: 1, op: 'begin', id: id(1), size: 0, sha256: '0'.repeat(64) }), { accepted: true })
+  assert.deepEqual(dispatch({ protocol: 1, op: 'begin', id: id(1), size: 0, sha256: '0'.repeat(64) }), { accepted: true, base64Block: 45 * 1024 })
 })
 
 test('a ticket whose PID was reused by a live process of this account is recognized as stale', identified, t => {
@@ -192,7 +214,7 @@ test('names that are not tickets neither block requests nor get removed', t => {
   const locks = path.join(home, '.orca-offload/paired/.admission')
   fs.writeFileSync(path.join(locks, '.DS_Store'), '')
   fs.mkdirSync(path.join(locks, 'notes'))
-  assert.deepEqual(dispatch({ protocol: 1, op: 'begin', id: id(2), size: 0, sha256: '0'.repeat(64) }), { accepted: true })
+  assert.deepEqual(dispatch({ protocol: 1, op: 'begin', id: id(2), size: 0, sha256: '0'.repeat(64) }), { accepted: true, base64Block: 45 * 1024 })
   assert.deepEqual(fs.readdirSync(locks).sort(), ['.DS_Store', 'notes'])
 })
 

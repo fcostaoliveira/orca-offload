@@ -53,6 +53,7 @@ function matches(p, meta) {
   try {
     const stat = fs.fstatSync(fd)
     assert(stat.isFile(), 'Upload is not a regular file')
+    assert(meta.received === undefined || /^f*$/.test(meta.received), 'Upload has missing chunks')
     if (stat.size !== meta.size) return false
     const hash = createHash('sha256'), buf = Buffer.alloc(CHUNK)
     let n
@@ -372,7 +373,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       // source that began it either continues writing or has given up.
       const dir = path.join(uploads, name)
       let newest = 0
-      for (const file of ['.', 'meta.json', 'part', 'blob']) {
+      for (const file of ['.', 'meta.json', 'part', 'blocks', 'blob']) {
         try { newest = Math.max(newest, fs.lstatSync(path.join(dir, file)).mtimeMs) }
         catch (error) { if (error.code !== 'ENOENT') throw error }
       }
@@ -390,7 +391,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
         const dir = path.join(parent, id)
         if (kind === 'uploads' && fs.existsSync(path.join(dir, 'meta.json'))) {
           const meta = read(path.join(dir, 'meta.json'))
-          const bytes = ['part', 'blob'].reduce((n, file) => n + (fs.existsSync(path.join(dir, file)) ? fs.lstatSync(path.join(dir, file)).size : 0), 0)
+          const bytes = ['part', 'blocks', 'blob'].reduce((n, file) => n + (fs.existsSync(path.join(dir, file)) ? fs.lstatSync(path.join(dir, file)).size : 0), 0)
           total += Math.max(0, meta.size - bytes)
         } else if (kind === 'jobs') {
           let committed = null
@@ -457,7 +458,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
         if (fs.existsSync(path.join(dir, 'meta.json'))) {
           const meta = uploadMeta(id)
           assert(meta.size === request.size && meta.sha256 === request.sha256, 'Upload ID collision')
-          if (!fs.existsSync(path.join(dir, 'part')) && !fs.existsSync(path.join(dir, 'blob')))
+          if (!['part', 'blocks', 'blob'].some(name => fs.existsSync(path.join(dir, name))))
             fs.closeSync(fs.openSync(path.join(dir, 'part'), 'wx', 0o600))
           syncDirectory(dir)
           return accepted(meta)
@@ -501,7 +502,15 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
         bytes = Buffer.from(request.hex, 'hex')
       }
       assert(request.offset + bytes.length <= meta.size && !fs.existsSync(path.join(dir, 'blob')), 'Upload exceeds declared size or is sealed')
-      const fd = fs.openSync(path.join(dir, 'part'), fs.constants.O_RDWR | fs.constants.O_NOFOLLOW)
+      const part = path.join(dir, 'part'), blocks = path.join(dir, 'blocks')
+      // A receiver from before indexed uploads must never see a sparse 'part'
+      // it could mistake for a complete (possibly all-zero) legacy payload.
+      if (indexed && !fs.existsSync(blocks)) {
+        fs.renameSync(part, blocks)
+        syncDirectory(dir)
+      }
+      assert(indexed || !fs.existsSync(blocks), 'Cannot mix chunk formats')
+      const fd = fs.openSync(indexed ? blocks : part, fs.constants.O_RDWR | fs.constants.O_NOFOLLOW)
       try {
         const stat = fs.fstatSync(fd)
         assert(stat.isFile(), 'Upload is not a regular file')
@@ -539,10 +548,10 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       assert(Object.keys(request).every(key => ['protocol', 'op', 'id'].includes(key)), 'Invalid seal request')
       const dir = uploadDir(id), meta = uploadMeta(id)
       const part = path.join(dir, 'part'), blob = path.join(dir, 'blob')
-      const file = fs.existsSync(blob) ? blob : part
-      assert(meta.received === undefined || /^f*$/.test(meta.received), 'Upload has missing chunks')
+      const blocks = path.join(dir, 'blocks')
+      const file = fs.existsSync(blob) ? blob : fs.existsSync(blocks) ? blocks : part
       assert(matches(file, meta), 'Upload checksum mismatch')
-      if (file === part) { fs.renameSync(part, blob); syncDirectory(dir) }
+      if (file !== blob) { fs.renameSync(file, blob); syncDirectory(dir) }
       return { sha256: meta.sha256 }
     }
     if (op === 'discard') {
