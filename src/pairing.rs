@@ -162,7 +162,12 @@ fn discard(c: &Value, uid: &str, what: &str) {
     cleanup(request(c, json!({"op":"discard","id":uid})), what);
 }
 
-fn send_upload(c: &Value, mut file: File, uid: &str) -> Result<()> {
+fn send_upload(
+    c: &Value,
+    mut file: File,
+    uid: &str,
+    progress: &mut progress::Recorder,
+) -> Result<()> {
     let length = file.metadata()?.len();
     ensure!(length <= MAX_UPLOAD_BYTES, "paired upload exceeds 512 MiB");
     file.seek(SeekFrom::Start(0))?;
@@ -194,6 +199,7 @@ fn send_upload(c: &Value, mut file: File, uid: &str) -> Result<()> {
             response["offset"].as_u64() == Some(offset),
             "paired upload acknowledgement mismatch"
         );
+        progress.advance(offset, length);
     }
     ensure!(offset == length, "input changed during upload");
     ensure!(
@@ -203,18 +209,26 @@ fn send_upload(c: &Value, mut file: File, uid: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> {
+/// `progress` hears each acknowledged chunk of `input`, then that the upload is
+/// complete, then a sign of life on every poll of the job.
+pub fn remote(
+    c: &Value,
+    args: &[&str],
+    input: Option<File>,
+    progress: &mut progress::Recorder,
+) -> Result<Vec<u8>> {
     validate_saved_host(c)?;
     let job = id();
     let mut upload = None;
     if let Some(file) = input {
         let uid = id();
-        if let Err(error) = send_upload(c, file, &uid) {
+        if let Err(error) = send_upload(c, file, &uid, progress) {
             // No job was submitted, so nothing can still need these bytes. Left
             // in place they would keep their full declared size reserved.
             discard(c, &uid, "An incomplete upload");
             return Err(error);
         }
+        progress.uploaded();
         upload = Some(uid);
     }
     let response = match rpc(c, json!({"op":"run","id":job,"args":args,"upload":upload})) {
@@ -239,6 +253,7 @@ pub fn remote(c: &Value, args: &[&str], input: Option<File>) -> Result<Vec<u8>> 
     };
     let deadline = Instant::now() + Duration::from_secs(timeout);
     loop {
+        progress.tick();
         let response = rpc_idempotent(c, json!({"op":"poll","id":job}))
             .with_context(|| format!("Paired job {job} may still be running; inspect its destination receipt before retrying"))?;
         if response["done"] == true {
@@ -468,7 +483,12 @@ pub fn report(c: &Value) -> Result<Value> {
         ],
     };
     let healthy = receiver.iter().all(|c| c["status"] == "pass");
-    match remote(c, &["_paired-doctor"], None) {
+    match remote(
+        c,
+        &["_paired-doctor"],
+        None,
+        &mut progress::Recorder::none(),
+    ) {
         Ok(reply) => {
             let destination: Value = serde_json::from_slice(&reply)?;
             let same_revision = destination["revision"] == setup::revision();

@@ -31,7 +31,7 @@ The plugin files are compiled into the helper, so the skill always matches the i
 
 ## Start from your phone
 
-For a single workspace, open it on the source and choose **Offload this workspace** (`orca-offload offload-here`) from a shell. The command previews that workspace’s sole agent terminal, shows its destination, and asks before preparing the handoff. With `--follow` it stays in that terminal: it opens the checkpoint review there when it is ready and reports the launch, so one tab covers the whole handoff. Shell tabs can stay open. Choose **Status** to follow the batch, then **Review checkpoints** when it reports `awaiting-review`. Read the full checkpoint and type `yes` to approve source close and transfer. Type `no` to decline; Enter or disconnecting leaves it pending. A workspace is ready on the destination when it reports `launched` and a `worktree_id`; an `error` in a phase means the last attempt stopped there.
+For a single workspace, open it on the source and choose **Offload this workspace** (`orca-offload offload-here`) from a shell. The command previews that workspace’s sole agent terminal, shows its destination, and asks before preparing the handoff. With `--follow` it stays in that terminal: it opens the checkpoint review there when it is ready, shows the upload as it runs, and reports the launch, so one tab covers the whole handoff (see [Upload progress](#upload-progress)). Shell tabs can stay open. Choose **Status** to follow the batch, then **Review checkpoints** when it reports `awaiting-review`. Read the full checkpoint and type `yes` to approve source close and transfer. Type `no` to decline; Enter or disconnecting leaves it pending. A workspace is ready on the destination when it reports `launched` and a `worktree_id`; an `error` in a phase means the last attempt stopped there.
 
 For a batch or a rehearsal, open a separate **control workspace** on the source computer in Orca Mobile. Run the following commands in its terminal.
 
@@ -115,6 +115,25 @@ Connect Orca Mobile to the source PC. Open a separate control workspace outside 
 **Preview** measures throughput with a 2 MiB probe and estimates upload time from the compressed snapshot size. Checkpoint, review, restore, and agent startup take additional time. **Start** queues a detached batch and asks the agent for a checkpoint. It then waits for **Review checkpoints**, keeping the source terminal open and the snapshot on the source. Only an explicit `yes` for the displayed note permits closing and transfer. After approval, the phone can disconnect while the source PC continues.
 
 When **Status** reports `launched`, switch your phone to the destination server. Open the reported workspace and verify the new agent reads back the marker phrase. Use `git diff --cached` and `git diff` there to check both edits. This confirms that the destination agent received the task, beyond Orca acknowledging its launch. After a successful rehearsal, add a second workspace entry and repeat the batch.
+
+## Upload progress
+
+While a workspace's snapshot uploads, the worker records how far it is, and both views read that record:
+
+- `offload-here --follow` shows the upload as it runs, then that the destination is restoring, then the totals:
+
+  ```text
+  uploading  [██████░░░░] 61%  4.5/7.4 MiB  210 KiB/s  ETA 0:14
+  upload done; the destination is restoring the workspace and launching the agent.
+  Uploaded 7.4 MiB in 35 s (210 KiB/s)
+  ```
+
+  On a terminal the `uploading` line is redrawn in place about once a second. When the output is a pipe or a log it is whole lines instead, one per 10 % of progress or per 10 seconds of slower progress. The bar is drawn with `#` and `-` when the locale is not UTF-8. In a batch of several workspaces each line starts with the workspace's name.
+- `status [BATCH_ID] [--json]` adds an `upload` object to the workspace: `stage` (`uploading`, `restoring`, `stalled` or `done`), `sent` and `total` in bytes, `percent`, `bytes_per_second`, `eta_seconds` (`null` while unknown) and `summary`, the same line as text. Once the workspace is `launched` the object holds the totals: `upload_seconds` and the average `bytes_per_second`, which are also kept as `upload_bytes`, `upload_seconds` and `upload_bytes_per_second`.
+
+The speed is that of the last few seconds, not the average since the start, so it follows the link. Over Orca pairing `sent` counts bytes the destination has acknowledged. Over SSH it counts what `ssh` has taken from the snapshot, which can run ahead of the network by what `ssh` buffers (a few MiB at most), so a small snapshot on a slow link can read as uploaded slightly early.
+
+An upload whose worker has died, or that has had nothing acknowledged for 30 seconds, is reported as `stalled` with `stalled_seconds` instead of a moving bar. A slow link recovers by itself; if the worker is gone (`worker_running` is `false`), `retry BATCH_ID` uploads again from zero.
 
 ## Recovery and scope
 

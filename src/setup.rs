@@ -31,6 +31,7 @@ pub fn revision() -> String {
         include_str!("rpc.rs"),
         include_str!("mobile.rs"),
         include_str!("pairing.rs"),
+        include_str!("progress.rs"),
         include_str!("executables.rs"),
         include_str!("agents.rs"),
         include_str!("abandon.rs"),
@@ -193,7 +194,8 @@ pub fn offload_here(args: &[String]) -> Result<()> {
 /// the follow stops nothing; the batch runs on its own worker.
 pub fn follow(batch: &str) -> Result<()> {
     let dir = state()?.join("batches").join(valid_id(batch)?);
-    println!("Following batch {batch}. Ctrl-C stops following only; the handoff continues (`orca-offload status {batch}`).");
+    let mut display = progress::Display::new();
+    display.line(&format!("Following batch {batch}. Ctrl-C stops following only; the handoff continues (`orca-offload status {batch}`)."));
     let mut last = String::new();
     let mut reviewed = false;
     loop {
@@ -215,9 +217,10 @@ pub fn follow(batch: &str) -> Result<()> {
             .collect::<Vec<_>>()
             .join("; ");
         if summary != last {
-            println!("{summary}");
+            display.line(&summary);
             last = summary;
         }
+        let uploading = display.uploads(&rows, batch);
         // A declined review records why in `error`, but it is an answer, not a
         // failure to retry.
         if let Some(error) = rows
@@ -232,6 +235,13 @@ pub fn follow(batch: &str) -> Result<()> {
             .all(|row| matches!(phase(row).as_str(), "launched" | "review-declined"))
         {
             for row in &rows {
+                if let Some(upload) = row["upload"]["summary"].as_str() {
+                    if rows.len() > 1 {
+                        println!("{}: {upload}", clean(row["source"].as_str().unwrap_or("?")));
+                    } else {
+                        println!("{upload}");
+                    }
+                }
                 if phase(row) == "launched" {
                     println!(
                         "Launched on the destination: {} (workspace {}).",
@@ -264,7 +274,13 @@ pub fn follow(batch: &str) -> Result<()> {
                 Err(error) => return Err(error),
             }
         }
-        std::thread::sleep(Duration::from_secs(2));
+        // An upload is redrawn about once a second, and is looked for as soon
+        // as one is due, so a short one is not missed between two looks.
+        let soon = uploading
+            || rows
+                .iter()
+                .any(|row| matches!(phase(row).as_str(), "checkpointed" | "snapshotted"));
+        std::thread::sleep(Duration::from_secs(if soon { 1 } else { 2 }));
     }
 }
 
