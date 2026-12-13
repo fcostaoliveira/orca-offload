@@ -29,7 +29,7 @@ test('worker registration starts its packaged runner and returns a durable resul
   try {
     const id = '1234567890abcdef1234567890abcdef'
     const run = handler!({ protocol: 1, op: 'run', id, args: ['--revision'] })
-    assert.deepEqual(run, { job: id })
+    assert.deepEqual(run, { job: id, jobWait: 1 })
     let result: any
     for (let i = 0; i < 200; i++) {
       result = handler!({ protocol: 1, op: 'poll', id })
@@ -39,7 +39,7 @@ test('worker registration starts its packaged runner and returns a durable resul
     assert.deepEqual(result, { done: true, ok: true, stdout: 'receiver-test' })
     assert.deepEqual(handler!({ protocol: 1, op: 'release', id }), { released: true })
     assert.equal(fs.existsSync(path.join(home, '.orca-offload/paired/jobs', id)), false)
-    assert.deepEqual(handler!({ protocol: 1, op: 'run', id, args: ['--revision'] }), { job: id })
+    assert.deepEqual(handler!({ protocol: 1, op: 'run', id, args: ['--revision'] }), { job: id, jobWait: 1 })
     assert.deepEqual(handler!({ protocol: 1, op: 'poll', id }), { done: true, ok: true, released: true })
   } finally {
     if (previous === undefined) delete process.env.HOME

@@ -171,8 +171,8 @@ test('indexed chunks track coverage across restarts, including zero-filled holes
   assert.throws(() => request('seal'), /missing chunks/)
   assert.throws(() => f.request('run', 2, { args: ['_probe'], upload: id(1) }))
   request('chunk', block(BLOCK))
-  assert.deepEqual(request('seal'), { sha256: begin.sha256 })
-  assert.deepEqual(request('seal'), { sha256: begin.sha256 })
+  assert.deepEqual(request('seal'), { sha256: begin.sha256, jobWait: 1 })
+  assert.deepEqual(request('seal'), { sha256: begin.sha256, jobWait: 1 })
   assert.throws(() => request('chunk', tail), /sealed/)
 })
 
@@ -401,7 +401,7 @@ test('a job whose runner died is reported failed and stops reserving', { skip: !
   const result = f.request('poll', 1)
   assert.deepEqual([result.done, result.ok], [true, false])
   assert.match(result.error, /Runner exited without recording a result/)
-  assert.deepEqual(f.request('run', 1, { args: ['_probe'], upload }), { job: id(1) })
+  assert.deepEqual(f.request('run', 1, { args: ['_probe'], upload }), { job: id(1), jobWait: 1 })
   assert.equal(f.launches.length, 1) // never relaunched
   f.request('run', 2, { args: ['--revision'] }) // the reservation is gone
 })
@@ -444,7 +444,7 @@ test('the source can release a failed job after reporting it, and the receipt ke
   assert.equal(fs.existsSync(path.join(f.root, 'uploads', upload)), false)
   const poll = f.request('poll', 1)
   assert.deepEqual([poll.done, poll.ok, poll.released], [true, false, true])
-  assert.deepEqual(f.request('run', 1, { args: ['_probe'], upload }), { job: id(1) })
+  assert.deepEqual(f.request('run', 1, { args: ['_probe'], upload }), { job: id(1), jobWait: 1 })
   assert.equal(f.request('poll', 1).ok, false)
   assert.deepEqual(f.request('release', 1, { failed: true }), { released: true })
   assert.equal(f.launches.length, 1)
@@ -553,6 +553,62 @@ test('a finished job nobody collected for a day is released with its upload', t 
   // The outcome and the reason outlive the job; the job is never run again.
   assert.deepEqual(f.request('poll', 1), { done: true, ok: false, released: true, error: 'fixture failure, abandoned by its source' })
   assert.deepEqual(f.request('poll', 2), { done: true, ok: true, released: true })
-  assert.deepEqual(f.request('run', 1, { args: ['_probe'], upload: failed }), { job: id(1) })
+  assert.deepEqual(f.request('run', 1, { args: ['_probe'], upload: failed }), { job: id(1), jobWait: 1 })
   assert.equal(f.launches.length, 2)
+})
+
+test('inline collection commits a receipt and releases only a successful opted-in read-only job', async t => {
+  const f = fixture(t)
+  const upload = f.upload(100)
+  const request = { args: ['_probe'], upload, waitMs: 2000, releaseInline: true }
+  const reply = f.request('run', 1, request)
+  // Reenter the same worker while run waits. Admission and the event loop must be available.
+  assert.deepEqual(f.request('poll', 1), { done: false })
+  f.done(1, '17')
+  assert.deepEqual(await reply, { job: id(1), jobWait: 1,
+    result: { done: true, ok: true, stdout: '17', released: true } })
+  assert.equal(fs.existsSync(f.job(1)), false)
+  assert.equal(fs.existsSync(path.join(f.root, 'uploads', upload)), false)
+  assert.deepEqual(f.request('run', 1, request), { job: id(1), jobWait: 1 })
+  assert.throws(() => f.request('run', 1, { args: ['_repos'], waitMs: 50 }), /collision/)
+  assert.equal(f.launches.length, 1)
+  assert.deepEqual(f.request('poll', 1, { waitMs: 100 }), { done: true, ok: true, released: true })
+
+  const failed = f.request('run', 2, { args: ['_repos'], waitMs: 2000, releaseInline: true })
+  write(path.join(f.job(2), 'result.json'), { ok: false, error: 'disk error' })
+  assert.deepEqual((await failed).result, { done: true, ok: false, error: 'disk error' })
+  assert.throws(() => f.request('release', 2), /Keep failed/)
+  assert.deepEqual(f.request('release', 2, { failed: true }), { released: true })
+})
+
+test('bounded run and poll waits return pending and never transfer collection policy to a replay', async t => {
+  const f = fixture(t)
+  const spec = { args: ['_repos'] }
+  const ack = { job: id(1), jobWait: 1 }
+  assert.deepEqual(await f.request('run', 1, { ...spec, waitMs: 30, releaseInline: true }), ack)
+  assert.deepEqual(await f.request('poll', 1, { waitMs: 30 }), { done: false })
+  const waiting = f.request('poll', 1, { waitMs: 2000 })
+  f.done(1)
+  assert.deepEqual(await waiting, { done: true, ok: true, stdout: 'fixture' })
+  assert.deepEqual(f.request('poll', 1), await waiting)
+  assert.deepEqual(f.request('run', 1, { ...spec, waitMs: 2000, releaseInline: true }), ack)
+  assert.equal(fs.existsSync(f.job(1)), true)
+  assert.deepEqual(f.request('release', 1), { released: true })
+  assert.equal(f.launches.length, 1)
+})
+
+test('wait and inline release validate before launch and never apply to mutating jobs', t => {
+  const f = fixture(t)
+  for (const waitMs of [null, 0, -1, 4001, '300', 0.5, true]) {
+    assert.throws(() => f.request('run', 1, { args: ['_repos'], waitMs }), /Invalid job wait/)
+    assert.throws(() => f.request('poll', 1, { waitMs }), /Invalid job wait/)
+  }
+  for (const opts of [{ releaseInline: true }, { waitMs: 20, releaseInline: 'true' },
+    { waitMs: 20, releaseInline: false }])
+    assert.throws(() => f.request('run', 1, { args: ['_repos'], ...opts }), /Invalid inline release/)
+  for (const spec of [{ args: ['_receive', id(2), 'fixture', '/clone', hash('')], upload: id(3) },
+    { args: ['_clone', 'origin', 'clone'] }, { args: ['_abandon-transfer', id(2), 'commit'] }])
+    assert.throws(() => f.request('run', 1, { ...spec, waitMs: 20, releaseInline: true }), /Invalid inline release/)
+  assert.throws(() => f.request('poll', 1, { waitMs: 10, releaseInline: true }), /Invalid poll request/)
+  assert.equal(f.launches.length, 0)
 })

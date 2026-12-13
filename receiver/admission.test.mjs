@@ -73,7 +73,7 @@ test('independent processes fill overlapping and disjoint indexed slots', async 
   await Promise.all(children.map(({ runner }) => runner.prepared))
   for (const { runner, request } of children) runner.proc.send(request)
   await Promise.all(children.map(({ runner }) => runner.exited))
-  assert.deepEqual(receive({ ...common, op: 'seal' }), { sha256 })
+  assert.deepEqual(receive({ ...common, op: 'seal' }), { sha256, jobWait: 1 })
 })
 
 test('separate processes replay one job without launching twice', async t => {
@@ -92,7 +92,7 @@ test('separate processes replay one job without launching twice', async t => {
   `))
   await Promise.all(children.map(c => c.prepared))
   for (const c of children) c.proc.send('start')
-  assert.deepEqual(await Promise.all(children.map(c => c.answer)), Array(3).fill({ job: id(1) }))
+  assert.deepEqual(await Promise.all(children.map(c => c.answer)), Array(3).fill({ job: id(1), jobWait: 1 }))
   await Promise.all(children.map(c => c.exited))
   assert.equal(fs.readFileSync(path.join(home, 'launches'), 'utf8'), 'fixture\n')
 })

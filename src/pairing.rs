@@ -84,6 +84,20 @@ impl std::fmt::Display for UnapprovedPlugin {
 }
 impl std::error::Error for UnapprovedPlugin {}
 
+// Keep negotiation in this process only. The first status, sealed upload or
+// ordinary run acknowledgement identifies what this particular receiver speaks.
+static WAIT_RECEIVER: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+fn can_wait(c: &Value) -> bool {
+    WAIT_RECEIVER
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|(env, dir)| {
+            c["orca_environment"] == env.as_str() && c["orca_receiver"] == dir.as_str()
+        })
+}
+
 fn request(c: &Value, mut request: Value) -> Result<Value> {
     validate(c)?;
     request["protocol"] = json!(1);
@@ -122,7 +136,16 @@ fn request(c: &Value, mut request: Value) -> Result<Value> {
         response["result"].is_object(),
         "missing paired receiver response"
     );
-    Ok(response["result"].clone())
+    let result = &response["result"];
+    if matches!(request["op"].as_str(), Some("status" | "seal" | "run")) {
+        *WAIT_RECEIVER.lock().unwrap() = (result["jobWait"] == 1).then(|| {
+            (
+                c["orca_environment"].as_str().unwrap().to_owned(),
+                c["orca_receiver"].as_str().unwrap().to_owned(),
+            )
+        });
+    }
+    Ok(result.clone())
 }
 
 // One attempt, for requests that open a conversation with the receiver or
@@ -413,7 +436,21 @@ fn paired_job(
         progress.uploaded();
         upload = Some(uid);
     }
-    let response = match rpc(c, json!({"op":"run","id":job,"args":args,"upload":upload})) {
+    let mut run = json!({"op":"run","id":job,"args":args,"upload":upload});
+    let wait = can_wait(c);
+    let release_inline = wait
+        && !require_release
+        && matches!(
+            args.first(),
+            Some(&("_paired-doctor" | "_repos" | "_agent-doctor" | "_base" | "_probe"))
+        );
+    if wait {
+        run["waitMs"] = json!(2500);
+        if release_inline {
+            run["releaseInline"] = json!(true);
+        }
+    }
+    let response = match rpc(c, run) {
         Ok(response) => response,
         Err(error) => {
             // The receiver keeps an upload that a committed job names, so this
@@ -423,6 +460,9 @@ fn paired_job(
             }
             if error.is::<UnapprovedPlugin>() {
                 return Err(error);
+            }
+            if release_inline {
+                return Err(error.context(format!("Paired read-only job {job} may have started. Retry this check to obtain a fresh result.")));
             }
             return Err(error.context(format!("Paired job {job} may have started; inspect ~/.orca-offload/paired/jobs/{job} on the destination before retrying")));
         }
@@ -437,10 +477,19 @@ fn paired_job(
         _ => 120,
     };
     let deadline = Instant::now() + Duration::from_secs(timeout);
+    let mut inline = response.get("result").filter(|_| wait);
+    let mut poll = json!({"op":"poll","id":job});
+    let long_poll = response["jobWait"] == 1;
+    if long_poll {
+        poll["waitMs"] = json!(4000);
+    }
     loop {
         progress.tick();
-        let response = rpc_idempotent(c, json!({"op":"poll","id":job}))
-            .with_context(|| format!("Paired job {job} may still be running; inspect its destination receipt before retrying"))?;
+        let collected_inline = inline.is_some();
+        let response = match inline.take() {
+            Some(result) => result.clone(),
+            None => rpc_idempotent(c, poll.clone()).with_context(|| format!("Paired job {job} may still be running; inspect its destination receipt before retrying"))?,
+        };
         if response["done"] == true {
             if response["ok"] != true {
                 // Not released here. The receiver's copy of this error goes
@@ -460,6 +509,9 @@ fn paired_job(
                 bail!("Paired job {job} finished on the destination, but the receiver had already released it, so its result can no longer be read. Nothing is wrong with the destination. Retry: a receive is idempotent per transfer, so it reads the result again without launching twice");
             }
             let stdout = string(&response, "stdout")?.as_bytes().to_vec();
+            if collected_inline && release_inline && response["released"] == true {
+                return Ok(stdout);
+            }
             // Losing cleanup acknowledgement must not turn a successful receive
             // into a failed handoff. The durable receiver receipt remains.
             let release = rpc_idempotent(c, json!({"op":"release","id":job}));
@@ -485,7 +537,9 @@ fn paired_job(
             Instant::now() < deadline,
             "Paired job {job} completion is unknown; inspect destination state before retrying"
         );
-        std::thread::sleep(Duration::from_millis(200));
+        if !long_poll {
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 }
 

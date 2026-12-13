@@ -201,6 +201,9 @@ export const MAX_RESULT = 1024 * 1024
 // waiting for admission first, so it receives the busy message and not a
 // transport timeout.
 export const ADMISSION_TIMEOUT_MS = 7000
+const ADMISSION_BUSY = 'Receiver admission busy; retry after the active request finishes'
+const MAX_JOB_WAIT_MS = 4000
+const inlineReleaseAllowed = new Set(['_paired-doctor', '_repos', '_agent-doctor', '_base', '_probe'])
 // A runner starts within milliseconds of its launch.
 const START_GRACE_MS = 60 * 1000
 // An upload in progress is written every few seconds. A day also covers a
@@ -252,7 +255,7 @@ export function acquireAdmission(root, timeoutMs = ADMISSION_TIMEOUT_MS) {
   const owner = `${process.pid}-${randomUUID()}${token ? `-${token}` : ''}`, mine = path.join(locks, owner)
   const started = performance.now(), sleeper = new Int32Array(new SharedArrayBuffer(4))
   const pause = () => {
-    assert(performance.now() - started < timeoutMs, 'Receiver admission busy; retry after the active request finishes')
+    assert(performance.now() - started < timeoutMs, ADMISSION_BUSY)
     Atomics.wait(sleeper, 0, 0, 5)
   }
   function peer(name) {
@@ -547,10 +550,62 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
     write(path.join(dir, 'meta.json'), meta)
     return { confirmed }
   }
-  function dispatch(request) {
+  function poll(id) {
+    if (fs.existsSync(receiptPath(id))) {
+      const receipt = read(receiptPath(id))
+      return receipt.failed === true
+        ? { done: true, ok: false, released: true, error: receipt.error || 'Job failed and its state was released.' }
+        : { done: true, ok: true, released: true }
+    }
+    const dir = named('jobs', id)
+    assert(fs.existsSync(path.join(dir, 'request.json')), 'Unknown job')
+    settle(dir)
+    const result = path.join(dir, 'result.json')
+    return fs.existsSync(result) ? { done: true, ...read(result) } : { done: false }
+  }
+  function releaseFinished(id, spec, result) {
+    const receipt = receiptFor(spec, result)
+    // Commit replay protection BEFORE deleting request, result, or upload.
+    write(receiptPath(id), receipt)
+    cleanupReceipt(id, receipt)
+  }
+  // The runner publishes result.json by rename. Only observe its existence
+  // outside admission. Read the result and optionally release it under one lock.
+  async function waitForResult(request, deadline, pending) {
+    const { id, op } = request
+    const base = root()
+    const result = path.join(base, 'jobs', id, 'result.json'), receipt = path.join(base, 'receipts', id)
+    while (performance.now() < deadline) {
+      if (fs.existsSync(result) || fs.existsSync(receipt)) {
+        let unlock
+        try { unlock = acquireAdmission(base, Math.max(0, deadline - performance.now())) }
+        catch (error) { if (error.message === ADMISSION_BUSY) return pending; throw error }
+        try {
+          const outcome = poll(id)
+          if (op === 'poll') return outcome
+          if (request.releaseInline && outcome.ok && !outcome.released) {
+            // If cleanup fails, the source still gets stdout and retries the
+            // ordinary idempotent release, including a partially written receipt.
+            try {
+              releaseFinished(id, request, outcome)
+              outcome.released = true
+            } catch { /* Leave explicit release to the source. */ }
+          }
+          return { ...pending, result: outcome }
+        } finally { unlock() }
+      }
+      await new Promise(resolve => setTimeout(resolve, Math.min(40, deadline - performance.now())))
+    }
+    return pending
+  }
+  function dispatch(request, started) {
     assert(request && typeof request === 'object' && request.protocol === 1, 'Unsupported pairing protocol')
     const { op, id } = request
     const fields = (...allowed) => Object.keys(request).every(key => key === 'protocol' || key === 'op' || allowed.includes(key))
+    if (op === 'run' || op === 'poll') {
+      assert(request.waitMs === undefined || (Number.isSafeInteger(request.waitMs) &&
+        request.waitMs > 0 && request.waitMs <= MAX_JOB_WAIT_MS), 'Invalid job wait')
+    }
     if (op === 'status') {
       // Read-only and advisory: nothing is reserved, so a concurrent transfer
       // can still take the space before this caller's own begin/run.
@@ -564,7 +619,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       for (const kind of ['uploads', 'jobs', 'receipts']) directory(path.join(root(), kind))
       reclaim()
       const used = accounted(), free = Math.max(0, quota - used)
-      return { sources: loadedSources, quota, used, free, size, required, fits: free >= required }
+      return { jobWait: 1, sources: loadedSources, quota, used, free, size, required, fits: free >= required }
     }
     if (op === 'begin') {
       assert(fields('id', 'size', 'sha256') &&
@@ -690,7 +745,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       assert(matches(file, meta), 'Upload checksum mismatch')
       if (file !== blob) fs.renameSync(file, blob)
       syncDirectory(dir)
-      return { sha256: meta.sha256 }
+      return { sha256: meta.sha256, jobWait: 1 }
     }
     if (op === 'discard') {
       assert(fields('id'), 'Invalid discard request')
@@ -709,8 +764,11 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       return { discarded: true }
     }
     if (op === 'run') {
-      assert(fields('id', 'args', 'upload'), 'Invalid run request')
+      assert(fields('id', 'args', 'upload', 'waitMs', 'releaseInline'), 'Invalid run request')
       validateCall(request.args, request.upload)
+      assert(request.releaseInline === undefined || (request.releaseInline === true && request.waitMs &&
+        inlineReleaseAllowed.has(request.args[0])), 'Invalid inline release')
+      const ack = { job: id, jobWait: 1 }
       const dir = named('jobs', id)
       const specification = { args: request.args, upload: request.upload || null }
       const receipt = receiptPath(id)
@@ -718,13 +776,13 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
         const saved = read(receipt)
         assert(saved.request === fingerprint(specification), 'Job ID collision')
         cleanupReceipt(id, saved)
-        return { job: id }
+        return ack
       }
       if (fs.existsSync(dir)) {
         directory(dir)
         if (fs.existsSync(path.join(dir, 'request.json'))) {
           assert(fingerprint(read(path.join(dir, 'request.json'))) === fingerprint(specification), 'Job ID collision')
-          return { job: id }
+          return ack
         }
         assert(!fs.existsSync(path.join(dir, 'started')), 'Job state is uncertain; inspect before retrying')
         fs.rmSync(dir, { recursive: true })
@@ -768,21 +826,15 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
         child.on('error', failed)
         child.unref()
       } catch (error) { failed(error) }
-      return { job: id }
+      // Only the original submission may release its own inline result. A
+      // replay cannot change the collection policy of an already committed job.
+      return request.waitMs ? () => waitForResult(request, started + request.waitMs, ack) : ack
     }
     if (op === 'poll') {
-      assert(fields('id'), 'Invalid poll request')
-      if (fs.existsSync(receiptPath(id))) {
-        const receipt = read(receiptPath(id))
-        return receipt.failed === true
-          ? { done: true, ok: false, released: true, error: receipt.error || 'Job failed and its state was released.' }
-          : { done: true, ok: true, released: true }
-      }
-      const dir = named('jobs', id)
-      assert(fs.existsSync(path.join(dir, 'request.json')), 'Unknown job')
-      settle(dir)
-      const result = path.join(dir, 'result.json')
-      return fs.existsSync(result) ? { done: true, ...read(result) } : { done: false }
+      assert(fields('id', 'waitMs'), 'Invalid poll request')
+      const outcome = poll(id)
+      return !outcome.done && request.waitMs
+        ? () => waitForResult(request, started + request.waitMs, outcome) : outcome
     }
     if (op === 'release') {
       assert(fields('id', 'failed') && (request.failed === undefined || typeof request.failed === 'boolean'), 'Invalid release request')
@@ -799,17 +851,17 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       const result = read(path.join(dir, 'result.json'))
       assert(result.ok === true || request.failed === true, 'Keep failed job state for inspection')
       const spec = read(path.join(dir, 'request.json'))
-      const receipt = receiptFor(spec, result)
-      // Commit replay protection BEFORE deleting request, result, or upload.
-      write(receiptPath(id), receipt)
-      cleanupReceipt(id, receipt)
+      releaseFinished(id, spec, result)
       return { released: true }
     }
     throw new Error('Unknown receiver operation')
   }
   return request => {
+    const started = performance.now()
     const release = acquireAdmission(root())
-    try { return dispatch(request) } finally { release() }
+    let reply
+    try { reply = dispatch(request, started) } finally { release() }
+    return typeof reply === 'function' ? reply() : reply
   }
 }
 export function dispatch(request) { return createReceiver()(request) }
