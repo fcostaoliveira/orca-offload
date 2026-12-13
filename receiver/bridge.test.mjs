@@ -94,7 +94,7 @@ test('empty uploads consume entry quota and upload slots at small limits', t => 
   assert.throws(() => limited({ protocol: 1, op: 'begin', id: id(102), size: 0, sha256: hash('') }), /quota/)
 })
 
-test('runner launch failures are durable and never retried; RPC env is ignored', t => {
+test('runner launch failures are durable and never retried; RPC env is rejected', t => {
   let launches = 0
   const f = fixture(t, { env: { PATH: '/trusted/bin', NODE_OPTIONS: 'fixture' }, launch: (_exe, _args, options) => {
     launches++
@@ -102,7 +102,9 @@ test('runner launch failures are durable and never retried; RPC env is ignored',
       ORCA_BIN: process.platform === 'linux' ? 'orca-ide' : 'orca', ELECTRON_RUN_AS_NODE: '1' })
     throw new Error('fixture startup failure')
   } })
-  f.request('run', 1, { args: ['--revision'], env: { PATH: '/unapproved' } })
+  assert.throws(() => f.request('run', 1, { args: ['--revision'], env: { PATH: '/unapproved' } }), /Invalid run/)
+  assert.equal(launches, 0)
+  f.request('run', 1, { args: ['--revision'] })
   assert.match(f.request('poll', 1).error, /fixture startup failure/)
   f.request('run', 1, { args: ['--revision'] })
   assert.equal(launches, 1)
