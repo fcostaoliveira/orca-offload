@@ -773,7 +773,6 @@ class PairingTests(unittest.TestCase):
         log = self.root / "chunk-requests"
         self.before_request(f"""        if data["op"] == "chunk":
             import shutil
-import socket
             with open({str(log)!r}, "a") as chunk_log:
                 chunk_log.write("chunk\\n")
             shutil.rmtree(Path({str(self.server_home)!r}) / ".orca-offload/paired/uploads" / data["id"], ignore_errors=True)
