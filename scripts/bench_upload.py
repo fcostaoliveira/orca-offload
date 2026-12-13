@@ -83,14 +83,16 @@ def main():
             if default not in code:
                 parser.error("--workers requires the pipelined sender")
             pairing.write_text(code.replace(default, f"const IN_FLIGHT: usize = {args.workers};"))
+        # Older releases predate the optional progress recorder.
+        progress = ", &mut progress::Recorder::none()" if (work / "src/progress.rs").exists() else ""
         with pairing.open("a") as source:
             source.write("""
 pub(crate) fn benchmark() -> Result<()> {
     let c = json!({"orca_environment":"bench","orca_receiver":"/receiver"});
     let uid = "0123456789abcdef0123456789abcdef";
-    send_upload(&c, File::open(env::var("BENCH_PAYLOAD")?)?, uid)
+    send_upload(&c, File::open(env::var("BENCH_PAYLOAD")?)?, uid%s)
 }
-""")
+""" % progress)
         entry = work / "main.rs"
         entry.write_text(entry.read_text().replace("fn main() {", """fn main() {
     if env::var_os("BENCH_PAYLOAD").is_some() { pairing::benchmark().unwrap(); return; }"""))

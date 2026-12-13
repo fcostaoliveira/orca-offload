@@ -56,9 +56,13 @@ class PairedUploadProgress(unittest.TestCase):
         return json.loads(self.cli("status", batch.name, *flags).stdout)["workspaces"][0]
 
     def held(self, batch):
-        """The batch, once its upload is waiting on the second chunk."""
-        records = self.wait(batch, lambda rows: (self.root / "upload-held").exists()
-                            or any(row.get("error") for row in rows))
+        """Wait for a blocked chunk and for the first acknowledgement to be recorded."""
+        def held_after_ack(rows):
+            if any(row.get("error") for row in rows):
+                return True
+            return (self.root / "upload-held").exists() and any(
+                json.loads(path.read_bytes())["sent"] > 0 for path in batch.glob("*/" + LIVE))
+        records = self.wait(batch, held_after_ack)
         transfer, record = next(iter(records.items()))
         self.assertNotIn("error", record)
         return batch / transfer
