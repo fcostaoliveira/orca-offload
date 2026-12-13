@@ -1,10 +1,12 @@
 //! Offload over Orca's saved, authenticated server connection. Pairing secrets
 //! stay in Orca; batch configurations contain only a stable environment ID.
 use super::*;
+use std::collections::HashMap;
 use std::io::{Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock};
 
 #[path = "direct.rs"]
 mod direct;
@@ -61,15 +63,65 @@ pub fn validate(c: &Value) -> Result<()> {
     Ok(())
 }
 
+// Every `orca host list` costs a full CLI start-up. One process asks once for a
+// given environment ID and remembers the answer; a check that failed is not
+// remembered, so a refusal is always asked for and earned again.
+fn host_list_cache() -> &'static Mutex<HashMap<String, Value>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Value>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn answers_for(hosts: &Value, environment: &str) -> bool {
+    list(hosts, "hosts").is_ok_and(|hosts| {
+        hosts
+            .iter()
+            .any(|h| h["kind"] == "environment" && h["id"] == environment)
+    })
+}
+
+// Remember a fetched list under `environment` only when it answers for it.
+fn remember_host_list(environment: &str, hosts: &Value) {
+    if answers_for(hosts, environment) {
+        host_list_cache()
+            .lock()
+            .unwrap()
+            .insert(environment.to_owned(), hosts.clone());
+    }
+}
+
+fn host_list(environment: &str) -> Result<Value> {
+    if let Some(hosts) = host_list_cache().lock().unwrap().get(environment) {
+        return Ok(hosts.clone());
+    }
+    let hosts = orca(&["host", "list"])?;
+    remember_host_list(environment, &hosts);
+    Ok(hosts)
+}
+
+/// The name Orca shows for a saved environment, read from the same cached
+/// `host list` answer that validated it, so recording it costs no extra call.
+pub fn environment_name(environment: &str) -> Option<String> {
+    let hosts = host_list(environment).ok()?;
+    list(&hosts, "hosts")
+        .ok()?
+        .iter()
+        .find(|h| h["kind"] == "environment" && h["id"] == environment)?
+        .get("name")?
+        .as_str()
+        .map(clean)
+}
+
 // Match locally against Orca's registry before persisting a hand-written selector
 // or passing it as a CLI argument. Pairing codes do not belong in configs or argv.
 pub(super) fn validate_saved_host(c: &Value) -> Result<()> {
     validate(c)?;
-    let hosts = orca(&["host", "list"])?;
+    let environment = string(c, "orca_environment")?;
+    let hosts = host_list(environment)?;
+    let saved = list(&hosts, "hosts")?
+        .iter()
+        .any(|h| h["kind"] == "environment" && h["id"] == environment);
     ensure!(
-        list(&hosts, "hosts")?
-            .iter()
-            .any(|h| h["kind"] == "environment" && h["id"] == c["orca_environment"]),
+        saved,
         "choose a saved Orca environment ID from `orca host list --json`"
     );
     Ok(())
@@ -869,7 +921,10 @@ pub fn pair(args: &[String]) -> Result<()> {
         })
         .collect();
     ensure!(matches.len() == 1, "Choose one saved remote environment from `orca host list --json`. Pair this source with the destination in Orca first; phone-only pairings are not inherited.");
-    let config = json!({"orca_environment":string(matches[0], "id")?, "orca_receiver":receiver});
+    let environment = string(matches[0], "id")?;
+    // The report below validates this same environment; answer from this list.
+    remember_host_list(environment, &inventory);
+    let config = json!({"orca_environment":environment, "orca_receiver":receiver});
     let report = report(&config)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     ensure!(

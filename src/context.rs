@@ -74,9 +74,12 @@ fn describe() -> Result<Option<String>> {
         config["orca_environment"].as_str(),
         config["ssh_host"].as_str(),
     ) {
-        (Some(id), _) => {
-            environment_name(id).unwrap_or_else(|| format!("Orca environment {}", clean(id)))
-        }
+        // A queued batch records the destination's display name, so a session
+        // start never pays an `orca host list` call just to print it.
+        (Some(id), _) => config["destination_name"]
+            .as_str()
+            .map(clean)
+            .unwrap_or_else(|| format!("Orca environment {}", clean(id))),
         (None, Some(host)) => clean(host),
         (None, None) => "the destination".to_owned(),
     };
@@ -103,15 +106,4 @@ fn describe() -> Result<Option<String>> {
             "Orca Offload: a handoff of this workspace to {destination} (batch {batch}) is in progress (phase {phase}). Avoid changing files until it finishes; `orca-offload status {batch}` shows it."
         )),
     })
-}
-
-/// Batches record the environment id; people know it by its name.
-fn environment_name(id: &str) -> Option<String> {
-    let hosts = orca(&["host", "list"]).ok()?;
-    hosts["hosts"]
-        .as_array()?
-        .iter()
-        .find(|host| host["kind"] == "environment" && host["id"] == id)
-        .and_then(|host| host["name"].as_str())
-        .map(clean)
 }

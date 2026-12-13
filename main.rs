@@ -1283,15 +1283,72 @@ fn workspace_agent(item: &Value) -> Result<&str> {
     Ok(agent)
 }
 
-fn check_destination_agent(config: &Value, item: &Value) -> Result<()> {
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// A passed destination agent check is remembered in the batch's state for a
+/// minute, and per process while the batch is being prepared. The check that
+/// runs last before the source terminal is closed — the awaiting-review pass —
+/// always runs, because the checkpoint wait and the review can take minutes and
+/// its answer can go stale; only an earlier pass drops a repeat, and only when
+/// the same check for the same agent and destination passed less than this long
+/// ago in this batch.
+const AGENT_DOCTOR_REMEMBER_SECS: u64 = 60;
+
+/// Passes paid for by this process, keyed by destination and agent, so a batch
+/// queued seconds after its Preview can record the pass it already ran.
+fn agent_doctor_passes(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), u64>> {
+    static PASSES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), u64>>,
+    > = std::sync::OnceLock::new();
+    PASSES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn remember_agent_doctor_pass(destination: &str, agent: &str) {
+    agent_doctor_passes()
+        .lock()
+        .unwrap()
+        .insert((destination.to_owned(), agent.to_owned()), now_secs());
+}
+
+fn agent_doctor_pass_at(destination: &str, agent: &str) -> Option<u64> {
+    agent_doctor_passes()
+        .lock()
+        .unwrap()
+        .get(&(destination.to_owned(), agent.to_owned()))
+        .copied()
+}
+
+fn check_destination_agent(c: &Value, item: &Value, s: &mut Value) -> Result<()> {
     let agent = workspace_agent(item)?;
-    let check: Value = serde_json::from_slice(&remote(config, &["_agent-doctor", agent], None)?)?;
+    let destination = destination(c)?;
+    // The awaiting-review pass is the one that runs last before the source
+    // terminal is closed, so it never drops its check.
+    if s["phase"] != "awaiting-review" {
+        if let Some(pass) = s.get("agent_doctor_pass") {
+            if pass["agent"] == agent
+                && pass["destination"] == destination
+                && now_secs().saturating_sub(pass["at"].as_u64().unwrap_or(0))
+                    < AGENT_DOCTOR_REMEMBER_SECS
+            {
+                return Ok(());
+            }
+        }
+    }
+    let check: Value = serde_json::from_slice(&remote(c, &["_agent-doctor", agent], None)?)?;
     ensure!(
         check["agent"] == agent && check["status"] == "pass",
         "Destination {agent} is not ready: {}. {}",
         check["detail"],
         check["next_step"]
     );
+    s["agent_doctor_pass"] = json!({"agent": agent, "destination": destination, "at": now_secs()});
+    remember_agent_doctor_pass(destination, agent);
     Ok(())
 }
 
@@ -1815,7 +1872,7 @@ fn work(batch: &Path, queued: bool) -> Result<()> {
                 validate_source(item)?;
                 // The source is open and its tree can still change: check every pass.
                 destination_preflight(&c, item, &mut s)?;
-                check_destination_agent(&c, item)?;
+                check_destination_agent(&c, item, &mut s)?;
                 let mut warning = None;
                 let closed = checkpoint(&c, item, &dir, string(&s, "base")?, &mut warning)?;
                 if let Some(warning) = warning {
@@ -1976,7 +2033,11 @@ fn probe_speed(n: u64, send: impl FnOnce(File) -> Result<Vec<u8>>) -> Result<f64
     ensure!(count.trim() == n.to_string(), "invalid probe reply");
     Ok(n as f64 / start.elapsed().as_secs_f64())
 }
-fn preview(c: &Value) -> Result<()> {
+// `terminals` is the source terminal inventory the picker already fetched for
+// this selection, passed along so Preview does not ask Orca for it again. It is
+// `Some` only for the single current-workspace selection, whose list was read
+// with the same arguments Preview would use.
+fn preview(c: &Value, terminals: Option<&[Value]>) -> Result<()> {
     println!("Preview does not include the agent's checkpoint. After queuing, choose Review checkpoints on the source to approve the actual note before source close or transfer.");
     let tmp = tempdir()?;
     // Two full windows on the paired transport; SSH amortizes startup over 2 MiB.
@@ -1989,8 +2050,14 @@ fn preview(c: &Value) -> Result<()> {
     println!("Destination: {}", clean(destination(c)?));
     let mut total = 0;
     for item in list(c, "workspaces")? {
-        source_agent(item, &source_terminals(item)?)?;
-        check_destination_agent(c, item)?;
+        let rows = match terminals {
+            Some(rows) => rows.to_vec(),
+            None => source_terminals(item)?,
+        };
+        source_agent(item, &rows)?;
+        // Preview runs before any batch exists, so its pass is not recorded;
+        // the queued worker checks again in its own pass.
+        check_destination_agent(c, item, &mut json!({}))?;
         println!("Agent: {}", workspace_agent(item)?);
         println!(
             "Registered server repository: {}",
@@ -2137,6 +2204,7 @@ fn validate_config(c: &Value) -> Result<()> {
             "remote_binary",
             "orca_environment",
             "orca_receiver",
+            "destination_name",
             "workspaces",
         ],
         "config",
@@ -2210,8 +2278,16 @@ fn queue_or_preview(mut c: Value, dry_run: bool) -> Result<Option<String>> {
         item["source"] = json!(src);
         item["id"] = json!(id());
     }
+    // Record the destination's display name in the batch, so `session-context`
+    // at every agent session start reads it here instead of asking `orca host
+    // list`. The cached answer that validated the environment is reused.
+    if let Some(environment) = c.get("orca_environment").and_then(Value::as_str) {
+        if let Some(name) = pairing::environment_name(environment) {
+            c["destination_name"] = json!(name);
+        }
+    }
     if dry_run {
-        return preview(&c).map(|()| None);
+        return preview(&c, None).map(|()| None);
     }
     fs::create_dir_all(&batches)?;
     let _lock = lock(&state.join("batches.lock"))?;
@@ -2245,6 +2321,24 @@ fn queue_or_preview(mut c: Value, dry_run: bool) -> Result<Option<String>> {
     let name = id();
     let batch = batches.join(&name);
     fs::create_dir(&batch)?;
+    // A Preview that ran in this process already paid for the destination agent
+    // check. Record its pass in the workspace's state, like `_base` does, so the
+    // worker's checkpointing pass can drop its repeat; the awaiting-review pass,
+    // which runs last before the source terminal is closed, still runs its own.
+    if let Ok(dest) = destination(&c) {
+        for item in list(&c, "workspaces")? {
+            let agent = workspace_agent(item)?;
+            if let Some(at) = agent_doctor_pass_at(dest, agent) {
+                let transfer = batch.join(valid_id(string(item, "id")?)?);
+                fs::create_dir_all(&transfer)?;
+                save(
+                    &transfer.join("state.json"),
+                    &json!({"phase":"queued", "agent_doctor_pass":
+                        {"agent":agent, "destination":dest, "at":at}}),
+                )?;
+            }
+        }
+    }
     save(&batch.join("config.json"), &c)?;
     File::open(&batches)?.sync_all()?;
     save(&state.join("latest.json"), &json!(name))?;

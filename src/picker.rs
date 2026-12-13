@@ -282,8 +282,8 @@ pub(super) fn select_config(config: &mut Value, selection: Selection<'_>) -> Res
     let repos: Vec<Value> = serde_json::from_slice(&remote(config, &["_repos"], None).context(
         "check the destination helper path and install the matching revision on both hosts",
     )?)?;
-    let candidates = match selection {
-        Selection::OtherWorkspaces(_) => select_others(&control, &repos)?,
+    let (candidates, terminals) = match selection {
+        Selection::OtherWorkspaces(_) => (select_others(&control, &repos)?, None),
         Selection::CurrentWorkspace => {
             let terminals = source_terminals(&json!({"source":control}))?;
             let candidate = candidate(&control, &repos, &terminals).with_context(|| {
@@ -293,7 +293,7 @@ pub(super) fn select_config(config: &mut Value, selection: Selection<'_>) -> Res
                 "Current workspace {:?}, {} terminal {}",
                 control, candidate.item["agent"], candidate.item["terminal"]
             );
-            vec![candidate]
+            (vec![candidate], Some(terminals))
         }
     };
     let mut selected = Vec::new();
@@ -378,14 +378,16 @@ pub(super) fn select_config(config: &mut Value, selection: Selection<'_>) -> Res
                 "save the configuration outside selected worktrees"
             );
         }
-        preview(config).context(
+        preview(config, None).context(
             "preview failed; resolve the reported prerequisite and run the picker again",
         )?;
         fs::create_dir_all(parent)?;
         save(&dest, config)?;
         println!("Preview passed. Saved configuration to {dest:?}.");
     } else {
-        preview(config)?;
+        // Pass the inventory this picker already read, so Preview does not ask
+        // Orca for the same terminals seconds later.
+        preview(config, terminals.as_deref())?;
     }
     Ok(config.clone())
 }
