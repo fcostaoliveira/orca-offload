@@ -13,10 +13,10 @@ const id = '1'.repeat(32), attempt = '2'.repeat(32)
 const digest = value => createHash('sha256').update(value).digest('hex')
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
 
-function fixture(t, payload) {
+function fixture(t, payload, options = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'offload-stream-'))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
-  const receive = createReceiver({ home })
+  const receive = createReceiver({ home, ...options })
   const rpc = (op, extra = {}) => receive({ protocol: 1, id, op, ...extra })
   rpc('begin', { size: payload.length, sha256: digest(payload) })
   const dir = path.join(home, '.orca-offload/paired/uploads', id)
@@ -127,4 +127,17 @@ test('cancellation before a delayed start fences that attempt', t => {
   assert.throws(() => f.rpc('pull', { attempt, host: '127.0.0.1', port: 43210 }), /writer/)
   f.rpc('chunk', { offset: 0, base64: 'AQ==' })
   assert.equal(f.rpc('seal').sha256, digest(Buffer.of(1)))
+})
+
+test('an active pull survives the idle sweep and a disconnected source expires', async t => {
+  let now = Date.now()
+  const f = fixture(t, Buffer.of(1), { now: () => now, uploadIdleMs: 1000 })
+  const { socket } = await connect(t, f, 1)
+  now += 60_000
+  f.receive({ protocol: 1, op: 'status' })
+  assert.equal(f.meta().pull.phase, 'running')
+  socket.end()
+  await f.phase('stopped')
+  f.receive({ protocol: 1, op: 'status' })
+  assert.ok(!fs.existsSync(f.dir))
 })
