@@ -6,6 +6,9 @@ use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 
+#[path = "direct.rs"]
+mod direct;
+
 const LEGACY_CHUNK: usize = 32 * 1024;
 // 45 KiB becomes 60 KiB of base64, leaving room in a 64 KiB bridge envelope.
 const BLOCK: usize = 45 * 1024;
@@ -252,7 +255,7 @@ fn send_upload(
     mut file: File,
     uid: &str,
     progress: &mut progress::Recorder,
-) -> Result<()> {
+) -> Result<&'static str> {
     let length = file.metadata()?.len();
     ensure!(length <= MAX_UPLOAD_BYTES, "paired upload exceeds 512 MiB");
     file.seek(SeekFrom::Start(0))?;
@@ -271,12 +274,29 @@ fn send_upload(
     } else {
         (LEGACY_CHUNK, 1)
     };
-    let next = AtomicU64::new(0);
+    let mut acknowledged = 0;
+    // Both transports feed only receiver-confirmed cumulative bytes here.
+    let mut confirm = |offset| {
+        if offset > acknowledged {
+            acknowledged = offset;
+            progress.advance(acknowledged, length);
+        }
+    };
+    let (prefix, direct_done) = if indexed
+        && begin["directPull"] == 1
+        && length > 0
+        && env::var_os("ORCA_OFFLOAD_NO_DIRECT").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        direct::upload(c, uid, &file, length, &mut confirm)?
+    } else {
+        (0, false)
+    };
+    let next = AtomicU64::new(prefix);
     let failed = AtomicBool::new(false);
     // Join every caller before returning an error: discard must be the final RPC.
     std::thread::scope(|scope| -> Result<()> {
         let (ack, replies) = mpsc::channel();
-        for _ in 0..workers.min(length.div_ceil(chunk as u64) as usize) {
+        for _ in 0..workers.min((length - prefix).div_ceil(chunk as u64) as usize) {
             let ack = ack.clone();
             let (next, failed, file) = (&next, &failed, &file);
             std::thread::Builder::new().spawn_scoped(scope, move || {
@@ -297,22 +317,28 @@ fn send_upload(
             })?;
         }
         drop(ack);
-        let mut acknowledged = 0;
+        let mut offset = prefix;
         for reply in replies {
-            acknowledged += reply?;
-            progress.advance(acknowledged, length);
+            offset += reply?;
+            confirm(offset);
         }
-        ensure!(
-            acknowledged == length && file.metadata()?.len() == length,
-            "input changed during upload"
-        );
         Ok(())
     })?;
+    ensure!(
+        acknowledged == length && file.metadata()?.len() == length,
+        "input changed during upload"
+    );
     ensure!(
         rpc_idempotent(c, json!({"op":"seal","id":uid}))?["sha256"] == checksum,
         "paired upload checksum acknowledgement mismatch"
     );
-    Ok(())
+    Ok(if direct_done {
+        "direct TCP"
+    } else if prefix > 0 {
+        "direct TCP + Orca"
+    } else {
+        "Orca"
+    })
 }
 
 pub fn probe(c: &Value, file: File) -> Result<Vec<u8>> {
@@ -346,13 +372,17 @@ fn paired_job(
     validate_saved_host(c)?;
     let job = id();
     let mut upload = None;
+    let mut upload_path = None;
     if let Some(file) = input {
         let uid = id();
-        if let Err(error) = send_upload(c, file, &uid, progress) {
-            // No job was submitted, so nothing can still need these bytes. Left
-            // in place they would keep their full declared size reserved.
-            discard(c, &uid, "An incomplete upload");
-            return Err(error);
+        match send_upload(c, file, &uid, progress) {
+            Ok(path) => upload_path = Some(path),
+            Err(error) => {
+                // No job was submitted, so nothing can still need these bytes. Left
+                // in place they would keep their full declared size reserved.
+                discard(c, &uid, "An incomplete upload");
+                return Err(error);
+            }
         }
         progress.uploaded();
         upload = Some(uid);
@@ -411,6 +441,9 @@ fn paired_job(
                     reply["released"] == true,
                     "Missing release acknowledgement for probe job {job}"
                 );
+                if let Some(path) = upload_path {
+                    println!("Upload path: {path}");
+                }
             } else if let Err(error) = release {
                 eprintln!(
                     "Paired job {job} succeeded; upload cleanup needs attention: {}",

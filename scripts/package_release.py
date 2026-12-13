@@ -14,7 +14,7 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = ("Linux-X64", "Linux-ARM64", "macOS-X64", "macOS-ARM64")
-RECEIVER_FILES = ("orca-plugin.json", "worker.ts", "bridge.mjs", "runner.mjs")
+RECEIVER_FILES = ("orca-plugin.json", "worker.ts", "bridge.mjs", "pull.mjs", "runner.mjs")
 
 
 def package(artifacts, output, revision, tag):

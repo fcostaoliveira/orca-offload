@@ -32,6 +32,7 @@ pub fn revision() -> String {
         include_str!("mobile.rs"),
         include_str!("pairing.rs"),
         include_str!("progress.rs"),
+        include_str!("direct.rs"),
         include_str!("executables.rs"),
         include_str!("agents.rs"),
         include_str!("abandon.rs"),
@@ -41,6 +42,7 @@ pub fn revision() -> String {
         include_str!("agent_plugins.rs"),
         include_str!("safety.rs"),
         include_str!("../receiver/bridge.mjs"),
+        include_str!("../receiver/pull.mjs"),
         include_str!("../receiver/runner.mjs"),
         include_str!("../receiver/worker.ts"),
         include_str!("../scripts/install_helpers.py"),
@@ -60,6 +62,7 @@ pub fn receiver_digest() -> String {
     let mut digest = Sha256::new();
     for source in [
         include_str!("../receiver/bridge.mjs"),
+        include_str!("../receiver/pull.mjs"),
         include_str!("../receiver/runner.mjs"),
         include_str!("../receiver/worker.ts"),
     ] {

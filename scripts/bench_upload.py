@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Time a revision's real send_upload and receiver through one local process per RPC."""
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -14,6 +15,9 @@ TARGET = ROOT / "target"
 # Orca keeps the approved worker loaded. Start it once per benchmark, while the
 # fake CLI still has to receive every JSON document through a fresh process argv.
 FAKE = """#!/bin/sh
+if [ "$1 $2" = "environment list" ]; then
+  set -- plugin dev request /receiver offload.rpc --data '{"op":"environment"}'
+fi
 [ "$1 $2 $3 $4 $5 $6" = 'plugin dev request /receiver offload.rpc --data' ] || exit 2
 exec curl -q --silent --show-error --noproxy '*' --unix-socket bench.sock \
   -H "Delay: $BENCH_DELAY" --data-binary "$7" http://localhost/
@@ -22,7 +26,7 @@ SERVER = """import http from 'node:http'
 import fs from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { dispatch } from './receiver/bridge.mjs'
-let syncCalls = 0, syncMs = 0
+let syncCalls = 0, syncMs = 0, counts = {}
 if (process.env.BENCH_FSYNC) {
   const sync = fs.fsyncSync
   fs.fsyncSync = fd => {
@@ -39,8 +43,15 @@ http.createServer(async (req, res) => {
   await new Promise(resolve => setTimeout(resolve, Number(req.headers.delay)))
   try {
     const input = JSON.parse(Buffer.concat(buffers))
-    if (input.op === 'begin') { syncMs = 0; syncCalls = 0 }
+    if (input.op === 'begin') { syncMs = 0; syncCalls = 0; counts = {} }
+    counts[input.op] = (counts[input.op] || 0) + 1
+    if (input.op === 'environment') {
+      res.end(JSON.stringify({ok:true,result:{environments:[{id:'bench',endpoints:[
+        {kind:'websocket',endpoint:'ws://127.0.0.1:12345'}]}]}}))
+      return
+    }
     const result = dispatch(input)
+    if (input.op === 'seal') fs.writeFileSync('operations.json', JSON.stringify(counts))
     if (process.env.BENCH_FSYNC && input.op === 'seal')
       console.error(`${syncCalls} fsyncs, ${syncMs.toFixed(1)} ms total`)
     res.end(JSON.stringify({ok:true,result:{name:'offload.rpc',result}}))
@@ -54,7 +65,8 @@ http.createServer(async (req, res) => {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ref", default="HEAD")
-    parser.add_argument("--receiver-ref", help="use bridge.mjs from another revision for compatibility testing")
+    parser.add_argument("--receiver-ref", help="use receiver files from another revision for compatibility testing")
+    parser.add_argument("--path", choices=["orca", "direct"], default="orca")
     parser.add_argument("--fsync-stats", action="store_true",
                         help="report combined receiver fsync time per upload on stderr")
     parser.add_argument("--workers", type=int, choices=range(1, 17),
@@ -72,10 +84,6 @@ def main():
             subprocess.run(["tar", "-x", "-C", work], stdin=archive.stdout, check=True)
             if archive.wait():
                 raise RuntimeError("git archive failed")
-        if args.receiver_ref:
-            with (work / "receiver/bridge.mjs").open("wb") as bridge:
-                subprocess.run(["git", "show", f"{args.receiver_ref}:receiver/bridge.mjs"],
-                               cwd=ROOT, stdout=bridge, check=True)
         pairing = work / "src/pairing.rs"
         if args.workers is not None:
             code = pairing.read_text()
@@ -90,7 +98,7 @@ def main():
 pub(crate) fn benchmark() -> Result<()> {
     let c = json!({"orca_environment":"bench","orca_receiver":"/receiver"});
     let uid = "0123456789abcdef0123456789abcdef";
-    send_upload(&c, File::open(env::var("BENCH_PAYLOAD")?)?, uid%s)
+    send_upload(&c, File::open(env::var("BENCH_PAYLOAD")?)?, uid%s).map(|_| ())
 }
 """ % progress)
         entry = work / "main.rs"
@@ -98,6 +106,11 @@ pub(crate) fn benchmark() -> Result<()> {
     if env::var_os("BENCH_PAYLOAD").is_some() { pairing::benchmark().unwrap(); return; }"""))
         subprocess.run(["cargo", "build", "--release", "--locked"], cwd=work,
                        env=dict(os.environ, CARGO_TARGET_DIR=str(work / "target")), check=True)
+        if args.receiver_ref:
+            with subprocess.Popen(["git", "archive", args.receiver_ref, "receiver"], cwd=ROOT, stdout=subprocess.PIPE) as archive:
+                subprocess.run(["tar", "-x", "-C", work], stdin=archive.stdout, check=True)
+                if archive.wait():
+                    raise RuntimeError("git archive receiver failed")
         fake = work / "orca"
         fake.write_text(FAKE)
         fake.chmod(0o700)
@@ -105,7 +118,7 @@ pub(crate) fn benchmark() -> Result<()> {
         home = work / "home"
         home.mkdir(mode=0o700)
         env = dict(os.environ, HOME=str(home), ORCA_BIN=str(fake), ORCA_CLI_COMMAND=str(fake),
-                   BENCH_PAYLOAD=str(payload))
+                   BENCH_PAYLOAD=str(payload), ORCA_OFFLOAD_NO_DIRECT="1" if args.path == "orca" else "0")
         if args.fsync_stats:
             env["BENCH_FSYNC"] = "1"
         (work / "server.mjs").write_text(SERVER)
@@ -131,6 +144,9 @@ def measure(args, work, payload, home, env):
             subprocess.run([work / "target/release/orca-offload"], cwd=work,
                            env=dict(env, BENCH_DELAY=str(delay)), check=True)
             elapsed = time.monotonic() - start
+            counts = json.loads((work / "operations.json").read_text())
+            if args.path == "direct" and counts != {"begin": 1, "environment": 1, "pull": 1, "seal": 1}:
+                raise RuntimeError(f"expected a complete direct transfer, got {counts}")
             print(f"{args.ref},{size},{delay},{elapsed:.3f},{size * 1024 / elapsed:.1f}", flush=True)
             shutil.rmtree(home / ".orca-offload")
 

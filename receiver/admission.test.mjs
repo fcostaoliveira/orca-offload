@@ -152,7 +152,7 @@ test('dead contenders recover before and after ticket publication without steali
 test('exceptions release admission so another receiver can proceed', t => {
   const home = fixture(t), dispatch = createReceiver({ home, quota: 100000 })
   assert.throws(() => dispatch({ protocol: 1, op: 'unknown' }), /Unknown/)
-  assert.deepEqual(dispatch({ protocol: 1, op: 'begin', id: id(1), size: 0, sha256: '0'.repeat(64) }), { accepted: true, base64Block: 45 * 1024 })
+  assert.deepEqual(dispatch({ protocol: 1, op: 'begin', id: id(1), size: 0, sha256: '0'.repeat(64) }), { accepted: true, base64Block: 45 * 1024, directPull: 1 })
 })
 
 // A ticket that a process of this fixture never held, left as if its owner died.
@@ -181,7 +181,7 @@ test('a ticket whose PID now belongs to another account does not block requests'
   for (const dir of stale) assert.equal(fs.existsSync(dir), false)
   const dispatch = createReceiver({ home })
   strand(path.join(home, '.orca-offload/paired'), `1-${randomUUID()}`)
-  assert.deepEqual(dispatch({ protocol: 1, op: 'begin', id: id(1), size: 0, sha256: '0'.repeat(64) }), { accepted: true, base64Block: 45 * 1024 })
+  assert.deepEqual(dispatch({ protocol: 1, op: 'begin', id: id(1), size: 0, sha256: '0'.repeat(64) }), { accepted: true, base64Block: 45 * 1024, directPull: 1 })
 })
 
 test('a ticket whose PID was reused by a live process of this account is recognized as stale', identified, t => {
@@ -222,7 +222,7 @@ test('names that are not tickets neither block requests nor get removed', t => {
   const locks = path.join(home, '.orca-offload/paired/.admission')
   fs.writeFileSync(path.join(locks, '.DS_Store'), '')
   fs.mkdirSync(path.join(locks, 'notes'))
-  assert.deepEqual(dispatch({ protocol: 1, op: 'begin', id: id(2), size: 0, sha256: '0'.repeat(64) }), { accepted: true, base64Block: 45 * 1024 })
+  assert.deepEqual(dispatch({ protocol: 1, op: 'begin', id: id(2), size: 0, sha256: '0'.repeat(64) }), { accepted: true, base64Block: 45 * 1024, directPull: 1 })
   assert.deepEqual(fs.readdirSync(locks).sort(), ['.DS_Store', 'notes'])
 })
 

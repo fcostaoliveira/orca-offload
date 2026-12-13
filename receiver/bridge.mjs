@@ -2,10 +2,17 @@
 // network listener of our own. No caller-supplied executable or shell commands.
 import * as fs from 'node:fs'
 import path from 'node:path'
+import { isIP } from 'node:net'
+import { startPull } from './pull.mjs'
 import os from 'node:os'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+
+// A second plugin process can fence a writer through meta.json, while its
+// owner can also close the socket immediately.
+const activeSockets = new Map()
+const livePull = meta => meta.pull?.phase === 'running' && processGone(meta.pull.pid, meta.pull.start) !== true
 
 export const MAX_UPLOAD = 512 * 1024 * 1024
 export const CHUNK = 32 * 1024
@@ -191,7 +198,7 @@ export const READY_UPLOAD = 64 * 1024 * 1024
 // Read once at module load: later edits to the directory do not change it.
 export function sourceDigest(dir = path.dirname(fileURLToPath(import.meta.url))) {
   const hash = createHash('sha256')
-  for (const name of ['bridge.mjs', 'runner.mjs', 'worker.ts']) {
+  for (const name of ['bridge.mjs', 'pull.mjs', 'runner.mjs', 'worker.ts']) {
     const data = fs.readFileSync(path.join(dir, name)), size = Buffer.alloc(8)
     size.writeBigUInt64LE(BigInt(data.length))
     hash.update(size).update(data)
@@ -384,6 +391,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
         catch (error) { if (error.code !== 'ENOENT') throw error }
       }
       if (now() - newest < uploadIdleMs) continue
+      if (fs.existsSync(path.join(dir, 'meta.json')) && livePull(uploadMeta(name))) continue
       fs.rmSync(dir, { recursive: true, force: true })
       removed = true
     }
@@ -429,6 +437,85 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
     syncDirectory(path.dirname(dir))
     syncDirectory(directory(path.join(root(), 'uploads')))
   }
+  // Every frame and cancellation takes the same admission lock as chunk and
+  // seal, including across Orca profiles. A process losing its lease cannot
+  // write through an old descriptor after another process returns from cancel.
+  function withPull(id, lease, operation) {
+    const release = acquireAdmission(root())
+    try {
+      const meta = uploadMeta(id)
+      assert(meta.pull?.lease === lease && meta.pull.phase === 'running', 'Direct pull was stopped')
+      operation(meta, uploadDir(id))
+    } finally { release() }
+  }
+  function pull(request) {
+    const { id, attempt, host, port } = request
+    assert(typeof attempt === 'string' && validId.test(attempt) && typeof host === 'string' &&
+      isIP(host) !== 0 && !host.includes('%') && Number.isInteger(port) && port > 1023 && port <= 65535, 'Invalid pull endpoint or attempt')
+    const dir = uploadDir(id), meta = uploadMeta(id)
+    assert(!meta.pull && meta.received !== undefined && !fs.existsSync(path.join(dir, 'blocks')) &&
+      !fs.existsSync(path.join(dir, 'blob')), 'Upload already has a writer or is sealed')
+    const part = path.join(dir, 'part'), stat = fs.lstatSync(part)
+    assert(stat.isFile() && stat.size === 0, 'Pull requires a new regular upload')
+    const key = randomBytes(32), lease = randomUUID()
+    meta.pull = { attempt, lease, pid: process.pid, start: processIdentity(), phase: 'running', confirmed: 0 }
+    write(path.join(dir, 'meta.json'), meta)
+    const persist = (current, phase) => {
+      current.pull.phase = phase
+      write(path.join(dir, 'meta.json'), current)
+    }
+    const stop = startPull({ id, attempt, host, port, size: meta.size }, key,
+      (offset, bytes) => withPull(id, lease, current => {
+        assert(offset === current.pull.confirmed && offset + bytes.length <= current.size, 'Invalid direct frame position')
+        const fd = fs.openSync(part, fs.constants.O_RDWR | fs.constants.O_NOFOLLOW)
+        try {
+          const stat = fs.fstatSync(fd)
+          assert(stat.isFile() && stat.size === offset, 'Direct upload changed')
+          let written = 0
+          while (written < bytes.length) written += fs.writeSync(fd, bytes, written, bytes.length - written, offset + written)
+          fs.fsyncSync(fd)
+        } finally { fs.closeSync(fd) }
+        const end = offset + bytes.length, map = Buffer.from(current.received, 'hex')
+        for (let block = offset / BLOCK; block < Math.ceil(end / BLOCK); block++) map[block >> 3] |= 1 << (block % 8)
+        current.received = map.toString('hex')
+        current.pull.confirmed = end
+        write(path.join(dir, 'meta.json'), current)
+      }),
+      () => withPull(id, lease, current => persist(current, 'done')),
+      () => {
+        activeSockets.delete(lease)
+        // Cancel or release may already have fenced this attempt.
+        withPull(id, lease, current => persist(current, 'stopped'))
+      })
+    activeSockets.set(lease, stop)
+    return { key: key.toString('hex') }
+  }
+  function cancelPull(id, attempt) {
+    assert(typeof attempt === 'string' && validId.test(attempt), 'Invalid pull attempt')
+    const meta = uploadMeta(id), dir = uploadDir(id)
+    if (!meta.pull) return { confirmed: 0 } // start never arrived
+    assert(meta.pull.attempt === attempt, 'Different direct pull owns the upload')
+    const confirmed = meta.pull.confirmed
+    if (meta.pull.phase === 'chunks') return { confirmed }
+    activeSockets.get(meta.pull.lease)?.()
+    // A worker can die after writing bytes but before committing coverage.
+    // Keep only the durable prefix. Rename before publishing permission to
+    // write chunks; a replay after either rename or metadata commit is safe.
+    const part = path.join(dir, 'part'), blocks = path.join(dir, 'blocks')
+    if (!fs.existsSync(blocks)) {
+      const fd = fs.openSync(part, fs.constants.O_RDWR | fs.constants.O_NOFOLLOW)
+      try {
+        const stat = fs.fstatSync(fd)
+        assert(stat.isFile() && stat.size >= confirmed, 'Missing confirmed direct upload bytes')
+        fs.ftruncateSync(fd, confirmed)
+        fs.fsyncSync(fd)
+      } finally { fs.closeSync(fd) }
+      if (confirmed) fs.renameSync(part, blocks)
+    }
+    meta.pull.phase = 'chunks'
+    write(path.join(dir, 'meta.json'), meta)
+    return { confirmed }
+  }
   function dispatch(request) {
     assert(request && typeof request === 'object' && request.protocol === 1, 'Unsupported pairing protocol')
     const { op, id } = request
@@ -453,7 +540,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
         Number.isSafeInteger(request.size) && request.size >= 0 && request.size <= MAX_UPLOAD &&
         typeof request.sha256 === 'string' && validHash.test(request.sha256), 'Invalid upload size or checksum')
       const dir = uploadDir(id)
-      const accepted = meta => meta.received === undefined ? { accepted: true } : { accepted: true, base64Block: BLOCK }
+      const accepted = meta => meta.received === undefined ? { accepted: true } : { accepted: true, base64Block: BLOCK, directPull: 1 }
       // Released upload identities cannot be reused: a delayed release must
       // never delete a later job's input under the same name.
       const receipts = directory(path.join(root(), 'receipts'))
@@ -491,8 +578,17 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       syncDirectory(uploads)
       return accepted(meta)
     }
+    if (op === 'pull') {
+      assert(fields('id', 'attempt', 'host', 'port'), 'Invalid pull request')
+      return pull(request)
+    }
+    if (op === 'cancelPull') {
+      assert(fields('id', 'attempt'), 'Invalid cancel request')
+      return cancelPull(id, request.attempt)
+    }
     if (op === 'chunk') {
       const dir = uploadDir(id), meta = uploadMeta(id)
+      assert(!meta.pull || meta.pull.phase === 'chunks', 'Direct pull owns upload; cancel it before sending chunks')
       const indexed = Object.hasOwn(request, 'base64'), field = indexed ? 'base64' : 'hex'
       assert(fields('id', 'offset', field) &&
         Number.isSafeInteger(request.offset) && request.offset >= 0 && typeof request[field] === 'string', 'Invalid upload chunk')
@@ -556,6 +652,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
     if (op === 'seal') {
       assert(fields('id'), 'Invalid seal request')
       const dir = uploadDir(id), meta = uploadMeta(id)
+      assert(!meta.pull || ['done', 'chunks'].includes(meta.pull.phase), 'Direct pull is unfinished')
       const part = path.join(dir, 'part'), blob = path.join(dir, 'blob')
       const blocks = path.join(dir, 'blocks')
       const file = fs.existsSync(blob) ? blob : fs.existsSync(blocks) ? blocks : part
@@ -569,6 +666,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       // The source gave up on an upload. Only one that no job names can go:
       // a job's input is released with that job.
       const dir = uploadDir(id), jobs = directory(path.join(root(), 'jobs'))
+      if (fs.existsSync(path.join(dir, 'meta.json'))) assert(!livePull(uploadMeta(id)), 'Cancel the direct pull before discard')
       for (const other of fs.readdirSync(jobs)) {
         const spec = path.join(jobs, other, 'request.json')
         if (fs.existsSync(spec)) assert(read(spec).upload !== id, 'Upload belongs to a job; release that job instead')
