@@ -4,8 +4,9 @@ use super::*;
 use aes_gcm::{aead::AeadInPlace, Aes256Gcm, KeyInit, Nonce, Tag};
 use std::io::Write;
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::os::fd::AsRawFd;
 
-const FRAME: usize = BLOCK * 32;
+const FRAME: usize = BLOCK * 8;
 const CONNECT: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -129,10 +130,37 @@ struct Session<'a> {
     size: u64,
     challenge: [u8; 32],
 }
+struct Candidate {
+    stream: TcpStream,
+    challenge: [u8; 32],
+    proof: [u8; 16],
+    filled: usize,
+    expires: Instant,
+}
+
+impl Candidate {
+    fn new(mut stream: TcpStream, random: &mut File) -> io::Result<Self> {
+        // BSD sockets can inherit O_NONBLOCK from the listening descriptor.
+        // The authenticated transfer uses blocking reads and socket timeouts.
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+        stream.set_write_timeout(Some(Duration::from_millis(250)))?;
+        let mut challenge = [0; 32];
+        random.read_exact(&mut challenge)?;
+        stream.write_all(&challenge)?;
+        Ok(Self {
+            stream,
+            challenge,
+            proof: [0; 16],
+            filled: 0,
+            expires: Instant::now() + Duration::from_millis(500),
+        })
+    }
+}
 impl Session<'_> {
     fn aad(&self, kind: &str, offset: u64) -> Vec<u8> {
         let mut aad = format!(
-            "orca-offload-pull/1:{}:{}:{}:{kind}:{offset}:",
+            "orca-offload-pull/2:{}:{}:{}:{kind}:{offset}:",
             self.uid, self.attempt, self.size
         )
         .into_bytes();
@@ -174,39 +202,64 @@ impl Session<'_> {
     fn accept(&mut self, listener: &TcpListener) -> Result<TcpStream> {
         let deadline = Instant::now() + CONNECT;
         let mut random = File::open("/dev/urandom")?;
+        let mut peers: Vec<Candidate> = Vec::new();
+        let readable = |fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
         while Instant::now() < deadline {
-            let (mut stream, _) = match listener.accept() {
-                Ok(pair) => pair,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
+            peers.retain(|p| p.expires > Instant::now());
+            let mut fds = Vec::with_capacity(peers.len() + 1);
+            fds.push(readable(if peers.len() < 16 {
+                listener.as_raw_fd()
+            } else {
+                -1
+            }));
+            fds.extend(peers.iter().map(|p| readable(p.stream.as_raw_fd())));
+            let until = peers.iter().fold(deadline, |end, p| end.min(p.expires));
+            let ms = until.saturating_duration_since(Instant::now()).as_millis() as i32;
+            // All descriptors stay owned and open throughout poll.
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, ms.max(1)) } < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                Err(e) => return Err(e.into()),
-            };
-            random.read_exact(&mut self.challenge)?;
-            stream.set_write_timeout(Some(Duration::from_millis(250)))?;
-            if stream.write_all(&self.challenge).is_err() {
-                continue;
+                return Err(error.into());
             }
-            let candidate = deadline.min(Instant::now() + Duration::from_millis(500));
-            let mut proof = [0; 16];
-            let mut filled = 0;
-            while filled < proof.len() && Instant::now() < candidate {
-                stream.set_read_timeout(Some(
-                    candidate
-                        .saturating_duration_since(Instant::now())
-                        .max(Duration::from_millis(1)),
-                ))?;
-                match stream.read(&mut proof[filled..]) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => filled += n,
+            for i in (0..peers.len()).rev() {
+                if fds[i + 1].revents == 0 {
+                    continue;
                 }
+                let p = &mut peers[i];
+                if let Ok(n) = p.stream.read(&mut p.proof[p.filled..]) {
+                    if n > 0 {
+                        p.filled += n;
+                        if p.filled < p.proof.len() {
+                            continue;
+                        }
+                        self.challenge = p.challenge;
+                        if self.verify("proof", 0, 0, &p.proof).is_ok() {
+                            let stream = peers.swap_remove(i).stream;
+                            stream.set_read_timeout(Some(IO_TIMEOUT))?;
+                            stream.set_write_timeout(Some(IO_TIMEOUT))?;
+                            stream.set_nodelay(true)?;
+                            return Ok(stream);
+                        }
+                    }
+                }
+                peers.swap_remove(i);
             }
-            if filled == proof.len() && self.verify("proof", 0, 0, &proof).is_ok() {
-                stream.set_read_timeout(Some(IO_TIMEOUT))?;
-                stream.set_write_timeout(Some(IO_TIMEOUT))?;
-                stream.set_nodelay(true)?;
-                return Ok(stream);
+            if fds[0].revents != 0 {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if let Ok(peer) = Candidate::new(stream, &mut random) {
+                            peers.push(peer);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
         bail!("destination did not authenticate on the routed address")
@@ -315,6 +368,19 @@ mod tests {
         }
     }
     #[test]
+    fn accepted_socket_inheriting_nonblocking_mode_is_reset() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        // Force BSD inheritance on every runner, including Linux.
+        stream.set_nonblocking(true).unwrap();
+        let peer = Candidate::new(stream, &mut File::open("/dev/urandom").unwrap()).unwrap();
+        let flags = unsafe { libc::fcntl(peer.stream.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+    }
+
+    #[test]
     fn only_a_peer_proving_the_current_challenge_receives_data() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -326,19 +392,23 @@ mod tests {
             size: 1,
             challenge: [0; 32],
         };
+        // Queue silent connections before the valid peer. Their independent
+        // timeouts together would exceed the authentication deadline.
+        let _silent: Vec<_> = (0..7).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        let mut first = TcpStream::connect(addr).unwrap();
+        let mut second = TcpStream::connect(addr).unwrap();
         let server = std::thread::spawn(move || {
             let mut socket = session().accept(&listener).unwrap();
             socket.write_all(b"X").unwrap();
         });
-        let mut first = TcpStream::connect(addr).unwrap();
         let mut challenge = [0; 32];
         first.read_exact(&mut challenge).unwrap();
         first.write_all(&[0; 16]).unwrap();
         assert_eq!(first.read(&mut [0; 1]).unwrap(), 0);
 
-        let mut second = TcpStream::connect(addr).unwrap();
         let mut peer = session();
         second.read_exact(&mut peer.challenge).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
         assert_ne!(peer.challenge, challenge);
         let tag = peer
             .cipher

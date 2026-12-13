@@ -185,12 +185,18 @@ carries the address, port and job controls. The receiver generates a fresh
 256-bit key and returns it in the authenticated Orca reply. The receiver proves
 possession before the source sends file bytes. AES-256-GCM protects each frame
 and acknowledgement. The receiver acknowledges a frame after committing its
-bytes and coverage to disk. The source closes its listener once the peer
-authenticates, or after a three-second authentication window.
+bytes and coverage to disk. The listener stays open during the Orca pull request
+(normally about half a second). When the reply arrives, the source waits up to
+three more seconds for authentication and closes the listener as soon as the
+receiver authenticates.
+
+When the saved endpoint is a public address or relay, the route often selects
+the source's LAN address. If the destination cannot reach that address, each
+upload spends about three seconds waiting before falling back. Set
+`ORCA_OFFLOAD_NO_DIRECT=1` to skip this wait and use Orca from the start.
 
 If the endpoint is unavailable or the stream breaks, the source reports the
-fallback and resumes over Orca from the receiver's confirmed offset. To force
-that path for a command, set `ORCA_OFFLOAD_NO_DIRECT=1`. The Orca upload path
+fallback and resumes over Orca from the receiver's confirmed offset. The Orca upload path
 uses 45 KiB base64 blocks where supported. A source can send four at once. The receiver records
 which offsets reached disk before acknowledging them, and checks every block
 and the whole-file SHA-256 before sealing. Identical retries succeed and

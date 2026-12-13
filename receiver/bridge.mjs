@@ -2,7 +2,7 @@
 // network listener of our own. No caller-supplied executable or shell commands.
 import * as fs from 'node:fs'
 import path from 'node:path'
-import { isIP } from 'node:net'
+import { BlockList, isIP } from 'node:net'
 import { startPull } from './pull.mjs'
 import os from 'node:os'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
@@ -12,6 +12,26 @@ import { fileURLToPath } from 'node:url'
 // A second plugin process can fence a writer through meta.json, while its
 // owner can also close the socket immediately.
 const activeSockets = new Map()
+const loopback = new BlockList()
+loopback.addSubnet('127.0.0.0', 8, 'ipv4')
+loopback.addAddress('::1', 'ipv6')
+const blocked = new BlockList()
+blocked.addSubnet('0.0.0.0', 8, 'ipv4')
+blocked.addSubnet('169.254.0.0', 16, 'ipv4')
+blocked.addSubnet('224.0.0.0', 4, 'ipv4')
+blocked.addAddress('255.255.255.255', 'ipv4')
+blocked.addAddress('::', 'ipv6')
+blocked.addSubnet('fe80::', 10, 'ipv6')
+blocked.addSubnet('ff00::', 8, 'ipv6')
+
+function allowedPullHost(host, allowLoopback) {
+  if (typeof host !== 'string' || host.includes('%')) return false
+  const version = isIP(host)
+  if (!version) return false
+  const family = version === 4 ? 'ipv4' : 'ipv6'
+  // BlockList also matches IPv4 subnets against IPv4-mapped IPv6 literals.
+  return !blocked.check(host, family) && (allowLoopback || !loopback.check(host, family))
+}
 function livePull({ pull }) {
   if (pull?.phase !== 'running') return false
   return pull.pid === process.pid ? activeSockets.has(pull.lease) : processGone(pull.pid, pull.start) !== true
@@ -293,7 +313,7 @@ export function acquireAdmission(root, timeoutMs = ADMISSION_TIMEOUT_MS) {
 // fields or inherited environment variables.
 export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 1024,
   uploadLimit = 1024, maxResult = MAX_RESULT, launch = spawn, env = process.env,
-  startGraceMs = START_GRACE_MS, uploadIdleMs = UPLOAD_IDLE_MS, now = Date.now } = {}) {
+  startGraceMs = START_GRACE_MS, uploadIdleMs = UPLOAD_IDLE_MS, now = Date.now, allowLoopback = false } = {}) {
   function root() {
     return directory(path.join(directory(path.join(home, '.orca-offload')), 'paired'))
   }
@@ -453,8 +473,8 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
   }
   function pull(request) {
     const { id, attempt, host, port } = request
-    assert(typeof attempt === 'string' && validId.test(attempt) && typeof host === 'string' &&
-      isIP(host) !== 0 && !host.includes('%') && Number.isInteger(port) && port > 1023 && port <= 65535, 'Invalid pull endpoint or attempt')
+    assert(typeof attempt === 'string' && validId.test(attempt) && allowedPullHost(host, allowLoopback) &&
+      Number.isInteger(port) && port > 1023 && port <= 65535, 'Invalid pull endpoint or attempt')
     const dir = uploadDir(id), meta = uploadMeta(id)
     assert(!meta.pull && meta.received !== undefined && !fs.existsSync(path.join(dir, 'blocks')) &&
       !fs.existsSync(path.join(dir, 'blob')), 'Upload already has a writer or is sealed')
@@ -498,13 +518,14 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
   function cancelPull(id, attempt) {
     assert(typeof attempt === 'string' && validId.test(attempt), 'Invalid pull attempt')
     const meta = uploadMeta(id), dir = uploadDir(id)
+    if (meta.pull) assert(meta.pull.attempt === attempt, 'Different direct pull owns the upload')
+    if (fs.existsSync(path.join(dir, 'blob'))) return { confirmed: meta.size }
     if (!meta.pull) {
       // The cancelled start request can arrive late, even after this reply.
       meta.pull = { attempt, phase: 'chunks', confirmed: 0 }
       write(path.join(dir, 'meta.json'), meta)
       return { confirmed: 0 }
     }
-    assert(meta.pull.attempt === attempt, 'Different direct pull owns the upload')
     const confirmed = meta.pull.confirmed
     if (meta.pull.phase === 'chunks') return { confirmed }
     activeSockets.get(meta.pull.lease)?.()
@@ -550,7 +571,7 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
         Number.isSafeInteger(request.size) && request.size >= 0 && request.size <= MAX_UPLOAD &&
         typeof request.sha256 === 'string' && validHash.test(request.sha256), 'Invalid upload size or checksum')
       const dir = uploadDir(id)
-      const accepted = meta => meta.received === undefined ? { accepted: true } : { accepted: true, base64Block: BLOCK, directPull: 1 }
+      const accepted = meta => meta.received === undefined ? { accepted: true } : { accepted: true, base64Block: BLOCK, directPull: 2 }
       // Released upload identities cannot be reused: a delayed release must
       // never delete a later job's input under the same name.
       const receipts = directory(path.join(root(), 'receipts'))
@@ -676,11 +697,13 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
       // The source gave up on an upload. Only one that no job names can go:
       // a job's input is released with that job.
       const dir = uploadDir(id), jobs = directory(path.join(root(), 'jobs'))
-      if (fs.existsSync(path.join(dir, 'meta.json'))) assert(!livePull(uploadMeta(id)), 'Cancel the direct pull before discard')
       for (const other of fs.readdirSync(jobs)) {
         const spec = path.join(jobs, other, 'request.json')
         if (fs.existsSync(spec)) assert(read(spec).upload !== id, 'Upload belongs to a job; release that job instead')
       }
+      // Releasing this directory under admission fences every frame callback,
+      // including a writer owned by another process. Close our own socket now.
+      if (fs.existsSync(path.join(dir, 'meta.json'))) activeSockets.get(uploadMeta(id).pull?.lease)?.()
       fs.rmSync(dir, { recursive: true, force: true })
       syncDirectory(path.dirname(dir))
       return { discarded: true }

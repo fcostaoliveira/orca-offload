@@ -25,7 +25,7 @@ exec curl -q --silent --show-error --noproxy '*' --unix-socket bench.sock \
 SERVER = """import http from 'node:http'
 import fs from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
-import { dispatch } from './receiver/bridge.mjs'
+import { createReceiver } from './receiver/bridge.mjs'
 let syncCalls = 0, syncMs = 0, counts = {}
 if (process.env.BENCH_FSYNC) {
   const sync = fs.fsyncSync
@@ -50,7 +50,7 @@ http.createServer(async (req, res) => {
         {kind:'websocket',endpoint:'ws://127.0.0.1:12345'}]}]}}))
       return
     }
-    const result = dispatch(input)
+    const result = createReceiver({ allowLoopback: true })(input)
     if (input.op === 'seal') fs.writeFileSync('operations.json', JSON.stringify(counts))
     if (process.env.BENCH_FSYNC && input.op === 'seal')
       console.error(`${syncCalls} fsyncs, ${syncMs.toFixed(1)} ms total`)

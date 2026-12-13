@@ -1,10 +1,10 @@
 // Process boundary double only: actual receiver code, jobs and helper run.
-import { dispatch } from '../receiver/bridge.mjs'
+import { createReceiver } from '../receiver/bridge.mjs'
 import fs from 'node:fs'
 import http from 'node:http'
 function answer(data) {
   try {
-    const result = dispatch(JSON.parse(data))
+    const result = createReceiver({ allowLoopback: true })(JSON.parse(data))
     return { ok: true, result: { name: 'offload.rpc', result } }
   } catch (e) { return { ok: false, error: { message: e.message } } }
 }

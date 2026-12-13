@@ -304,7 +304,7 @@ class PairingTests(unittest.TestCase):
 
     def test_receiver_restart_resumes_after_durable_frame_with_lost_ack(self):
         restart = self.direct_worker()
-        frame = 32 * 45 * 1024
+        frame = 8 * 45 * 1024
         def exact(sock, count):
             data = bytearray()
             while len(data) < count:
@@ -351,6 +351,48 @@ class PairingTests(unittest.TestCase):
         self.assertNotIn("pull", ops)
         self.assertIn("chunk", ops)
         self.assertIn(b"Upload path: Orca", reply.stdout)
+
+    def test_slow_stream_stays_direct_across_multiple_acknowledgements(self):
+        self.direct_worker()
+        size = 1440 * 1024
+        with socket.socket() as proxy, ThreadPoolExecutor(max_workers=2) as pool:
+            proxy.bind(("127.0.0.1", 0))
+            proxy.listen()
+            proxy.settimeout(15)
+            self.before_request(f'''        if data["op"] == "pull":
+            (fixture / "real-port").write_text(str(data["port"]))
+            data["port"] = {proxy.getsockname()[1]}
+''')
+            def forward(source, destination, rate=None):
+                total = 0
+                while True:
+                    fragment = source.recv(8192)
+                    if not fragment:
+                        destination.shutdown(socket.SHUT_WR)
+                        return total
+                    if rate:
+                        time.sleep(len(fragment) / rate)
+                    destination.sendall(fragment)
+                    total += len(fragment)
+
+            def relay():
+                dest, _ = proxy.accept()
+                addr = ("127.0.0.1", int((self.root / "real-port").read_text()))
+                with dest, socket.create_connection(addr, 10) as source:
+                    dest.settimeout(40)
+                    source.settimeout(40)
+                    replies = pool.submit(forward, dest, source)
+                    forward(source, dest, rate=80 * 1024)
+                    return replies.result(timeout=10)
+
+            exchange = pool.submit(relay)
+            result = subprocess.run([*self.program, "probe", str(size)], env=self.env,
+                                    capture_output=True, timeout=60)
+            reply_bytes = exchange.result(timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"Upload path: direct TCP", result.stdout.splitlines())
+        self.assertEqual(reply_bytes, 16 * (1 + 4 + 1))  # proof, four durable ACKs, finish
+        self.assertNotIn("chunk", (self.root / "direct-ops").read_text().splitlines())
 
     def test_probe_only_reports_speed_after_release(self):
         self.save_probe_destination()
@@ -593,6 +635,31 @@ class PairingTests(unittest.TestCase):
         self.cli("pair", "Mac mini", RECEIVER)
         checks = self.checks("doctor", "--paired", "--fix", "--json", success=True)
         self.assertEqual(checks["destination_online"]["status"], "pass")
+
+    def test_unapproved_receiver_reports_approval_without_submitting_a_job(self):
+        self.save_probe_destination()
+        self.before_request('''        append("approval-ops", data["op"])
+        fail("local.offload-receiver is not approved and enabled, so its worker cannot run")
+''')
+        marker = '    if command == ("host", "list"):'
+        text = self.orca.read_text()
+        self.orca.write_text(text.replace(marker, '''    if arguments[:3] == ["plugin","dev","load"]:
+        assert "--approve" not in arguments
+        print(json.dumps({"ok": False, "error": {"code": "approval_required",
+              "message": "review access", "data": {"fingerprint": "ap1-fixture"}}}))
+        sys.exit(1)
+''' + marker))
+        for flags, code in [([], 1), (["--fix"], 3)]:
+            result = self.cli("doctor", "--paired", *flags, "--json", success=False)
+            self.assertEqual(result.returncode, code, result.stderr)
+            rows = {r["check"]: r for r in json.loads(result.stdout)["checks"]}
+            self.assertEqual(rows["receiver_plugin"]["code"], "plugin_unapproved")
+            self.assertIn("--approve FINGERPRINT", rows["receiver_plugin"]["next_step"])
+            self.assertEqual(rows["paired_helper_revision"]["status"], "skipped")
+            self.assertNotIn(b"may have started", result.stdout + result.stderr)
+            if flags:
+                self.assertIn(b"--approve 'ap1-fixture'", result.stderr)
+        self.assertEqual((self.root / "approval-ops").read_text().splitlines(), ["status", "status"])
 
     def test_fix_refuses_what_it_cannot_reinstall(self):
         self.cli("pair", "Mac mini", RECEIVER)

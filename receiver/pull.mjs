@@ -4,7 +4,7 @@ import { createCipheriv, createDecipheriv } from 'node:crypto'
 import { once } from 'node:events'
 import net from 'node:net'
 
-export const FRAME_BYTES = 32 * 45 * 1024
+export const FRAME_BYTES = 8 * 45 * 1024
 const TAG = 16
 
 function nonce(direction, sequence) {
@@ -14,7 +14,7 @@ function nonce(direction, sequence) {
   return value
 }
 function aad({ id, attempt, size }, challenge, kind, offset) {
-  return Buffer.concat([Buffer.from(`orca-offload-pull/1:${id}:${attempt}:${size}:${kind}:${offset}:`), challenge])
+  return Buffer.concat([Buffer.from(`orca-offload-pull/2:${id}:${attempt}:${size}:${kind}:${offset}:`), challenge])
 }
 
 // One buffered TCP fragment plus one bounded record. TCP packet boundaries
@@ -81,7 +81,10 @@ async function receive(socket, spec, key, commit, completed) {
 
 export function startPull(spec, key, commit, completed, stopped) {
   const socket = new net.Socket({ allowHalfOpen: true })
-  const deadline = setTimeout(() => socket.destroy(new Error('Direct pull deadline exceeded')), 30 * 60 * 1000)
+  // Retain a wall-clock bound even for a peer that trickles bytes forever.
+  // A large upload on a relay can legitimately take longer than half an hour.
+  const maxMs = 30 * 60 * 1000 + Math.ceil(spec.size / FRAME_BYTES) * 15000
+  const deadline = setTimeout(() => socket.destroy(new Error('Direct pull deadline exceeded')), maxMs)
   socket.setNoDelay(true)
   socket.setTimeout(1500, () => socket.destroy(new Error('Direct connection timed out')))
   async function run() {

@@ -16,7 +16,7 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
 function fixture(t, payload, options = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'offload-stream-'))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
-  const receive = createReceiver({ home, ...options })
+  const receive = createReceiver({ home, allowLoopback: true, ...options })
   const rpc = (op, extra = {}) => receive({ protocol: 1, id, op, ...extra })
   rpc('begin', { size: payload.length, sha256: digest(payload) })
   const dir = path.join(home, '.orca-offload/paired/uploads', id)
@@ -47,7 +47,7 @@ async function connect(t, f, size) {
     const nonce = Buffer.alloc(12)
     nonce.writeUInt32BE(direction)
     nonce.writeBigUInt64BE(BigInt(seq), 4)
-    const aad = Buffer.concat([Buffer.from(`orca-offload-pull/1:${id}:${attempt}:${size}:${kind}:${offset}:`), challenge])
+    const aad = Buffer.concat([Buffer.from(`orca-offload-pull/2:${id}:${attempt}:${size}:${kind}:${offset}:`), challenge])
     return { nonce, aad }
   }
   function record(seq, kind, offset, data, secret = key) {
@@ -80,6 +80,7 @@ test('loopback pull authenticates each durable acknowledgement and finishes with
   await response(3, 'done', payload.length)
   assert.equal(f.rpc('seal').sha256, digest(payload))
   assert.deepEqual(fs.readFileSync(path.join(f.dir, 'blob')), payload)
+  assert.deepEqual(f.rpc('cancelPull', { attempt }), { confirmed: payload.length })
 })
 
 for (const failure of ['wrong key', 'tampered', 'truncated', 'oversize', 'replay']) {
@@ -127,6 +128,27 @@ test('cancellation before a delayed start fences that attempt', t => {
   assert.throws(() => f.rpc('pull', { attempt, host: '127.0.0.1', port: 43210 }), /writer/)
   f.rpc('chunk', { offset: 0, base64: 'AQ==' })
   assert.equal(f.rpc('seal').sha256, digest(Buffer.of(1)))
+})
+
+test('production pull rejects special addresses before opening a socket', t => {
+  const f = fixture(t, Buffer.of(1), { allowLoopback: false })
+  for (const host of ['127.1.2.3', '0.0.0.0', '169.254.1.2', '224.0.0.1', '::', '::1',
+    '0:0:0:0:0:0:0:1', '::ffff:127.0.0.1', '::ffff:a9fe:102', '::ffff:224.1.2.3',
+    'fe80::1', 'febf::1', 'ff02::1']) {
+    assert.throws(() => f.rpc('pull', { attempt, host, port: 43210 }), /Invalid pull/, host)
+  }
+  assert.throws(() => f.rpc('pull', { attempt, host: '127.0.0.1', port: 43210, allowLoopback: true }), /Invalid pull/)
+  assert.equal(f.meta().pull, undefined)
+})
+
+test('discard fences an active writer and immediately releases its reservation', async t => {
+  const f = fixture(t, Buffer.alloc(FRAME_BYTES))
+  const { socket } = await connect(t, f, FRAME_BYTES)
+  const closed = once(socket, 'end')
+  assert.deepEqual(f.rpc('discard'), { discarded: true })
+  await closed
+  assert.ok(!fs.existsSync(f.dir))
+  assert.deepEqual(f.rpc('discard'), { discarded: true })
 })
 
 test('an active pull survives the idle sweep and a disconnected source expires', async t => {
