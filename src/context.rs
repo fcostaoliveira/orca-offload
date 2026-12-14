@@ -74,9 +74,12 @@ fn describe() -> Result<Option<String>> {
         config["orca_environment"].as_str(),
         config["ssh_host"].as_str(),
     ) {
-        (Some(id), _) => {
-            environment_name(id).unwrap_or_else(|| format!("Orca environment {}", clean(id)))
-        }
+        // A queued batch records the destination's display name, so a session
+        // start never pays an `orca host list` call just to print it.
+        (Some(id), _) => config["destination_name"]
+            .as_str()
+            .and_then(quoted_destination_name)
+            .unwrap_or_else(|| format!("Orca environment {}", clean(id))),
         (None, Some(host)) => clean(host),
         (None, None) => "the destination".to_owned(),
     };
@@ -105,13 +108,12 @@ fn describe() -> Result<Option<String>> {
     })
 }
 
-/// Batches record the environment id; people know it by its name.
-fn environment_name(id: &str) -> Option<String> {
-    let hosts = orca(&["host", "list"]).ok()?;
-    hosts["hosts"]
-        .as_array()?
-        .iter()
-        .find(|host| host["kind"] == "environment" && host["id"] == id)
-        .and_then(|host| host["name"].as_str())
-        .map(clean)
+fn quoted_destination_name(name: &str) -> Option<String> {
+    let name: String = name
+        .chars()
+        .filter(|&ch| !review::hidden_character(ch))
+        .take(64)
+        .collect();
+    let name = name.trim();
+    (!name.is_empty()).then(|| json!(name).to_string())
 }

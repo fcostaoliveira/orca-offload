@@ -1283,15 +1283,75 @@ fn workspace_agent(item: &Value) -> Result<&str> {
     Ok(agent)
 }
 
-fn check_destination_agent(config: &Value, item: &Value) -> Result<()> {
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// A passed destination agent check is remembered in the batch's state for a
+/// minute, and per process while the batch is being prepared. The check that
+/// runs last before the source terminal is closed — the awaiting-review pass —
+/// always runs, because the checkpoint wait and the review can take minutes and
+/// its answer can go stale; only an earlier pass drops a repeat, and only when
+/// the same check for the same agent and destination passed less than this long
+/// ago in this batch.
+const AGENT_DOCTOR_REMEMBER_SECS: u64 = 60;
+
+/// Passes paid for by this process, keyed by destination and agent, so a batch
+/// queued seconds after its Preview can record the pass it already ran.
+fn agent_doctor_passes(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), u64>> {
+    static PASSES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), u64>>,
+    > = std::sync::OnceLock::new();
+    PASSES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn remember_agent_doctor_pass(destination: &str, agent: &str) {
+    agent_doctor_passes()
+        .lock()
+        .unwrap()
+        .insert((destination.to_owned(), agent.to_owned()), now_secs());
+}
+
+fn agent_doctor_pass_at(destination: &str, agent: &str) -> Option<u64> {
+    agent_doctor_passes()
+        .lock()
+        .unwrap()
+        .get(&(destination.to_owned(), agent.to_owned()))
+        .copied()
+}
+
+fn fresh_agent_doctor_pass(timestamp: &Value, now: u64) -> bool {
+    timestamp
+        .as_u64()
+        .is_some_and(|at| at != 0 && at <= now && now - at < AGENT_DOCTOR_REMEMBER_SECS)
+}
+
+fn check_destination_agent(c: &Value, item: &Value, s: &mut Value) -> Result<()> {
     let agent = workspace_agent(item)?;
-    let check: Value = serde_json::from_slice(&remote(config, &["_agent-doctor", agent], None)?)?;
+    let destination = destination(c)?;
+    // The awaiting-review pass is the one that runs last before the source
+    // terminal is closed, so it never drops its check.
+    let pass = &s["agent_doctor_pass"];
+    if s["phase"] != "awaiting-review"
+        && pass["agent"] == agent
+        && pass["destination"] == destination
+        && fresh_agent_doctor_pass(&pass["at"], now_secs())
+    {
+        return Ok(());
+    }
+    let check: Value = serde_json::from_slice(&remote(c, &["_agent-doctor", agent], None)?)?;
     ensure!(
         check["agent"] == agent && check["status"] == "pass",
         "Destination {agent} is not ready: {}. {}",
         check["detail"],
         check["next_step"]
     );
+    s["agent_doctor_pass"] = json!({"agent": agent, "destination": destination, "at": now_secs()});
+    remember_agent_doctor_pass(destination, agent);
     Ok(())
 }
 
@@ -1815,7 +1875,7 @@ fn work(batch: &Path, queued: bool) -> Result<()> {
                 validate_source(item)?;
                 // The source is open and its tree can still change: check every pass.
                 destination_preflight(&c, item, &mut s)?;
-                check_destination_agent(&c, item)?;
+                check_destination_agent(&c, item, &mut s)?;
                 let mut warning = None;
                 let closed = checkpoint(&c, item, &dir, string(&s, "base")?, &mut warning)?;
                 if let Some(warning) = warning {
@@ -1990,7 +2050,9 @@ fn preview(c: &Value) -> Result<()> {
     let mut total = 0;
     for item in list(c, "workspaces")? {
         source_agent(item, &source_terminals(item)?)?;
-        check_destination_agent(c, item)?;
+        // A successful Preview records the check in this process. If the user
+        // queues the batch, queue_or_preview copies it into the workspace state.
+        check_destination_agent(c, item, &mut json!({}))?;
         println!("Agent: {}", workspace_agent(item)?);
         println!(
             "Registered server repository: {}",
@@ -2198,6 +2260,11 @@ fn validate_config(c: &Value) -> Result<()> {
 fn queue_or_preview(mut c: Value, dry_run: bool) -> Result<Option<String>> {
     let state = state()?;
     let batches = state.join("batches");
+    // A user-supplied config may contain metadata from an earlier batch.
+    // Only the name returned by Orca for this destination belongs in the new batch.
+    c.as_object_mut()
+        .context("config must be an object")?
+        .remove("destination_name");
     validate_config(&c)?;
     let mut paths = std::collections::HashSet::new();
     let items = c["workspaces"]
@@ -2209,6 +2276,14 @@ fn queue_or_preview(mut c: Value, dry_run: bool) -> Result<Option<String>> {
         ensure!(paths.insert(src.clone()), "duplicate workspace");
         item["source"] = json!(src);
         item["id"] = json!(id());
+    }
+    // Record the destination's display name in the batch, so `session-context`
+    // at every agent session start reads it here instead of asking `orca host
+    // list`. The cached answer that validated the environment is reused.
+    if let Some(environment) = c.get("orca_environment").and_then(Value::as_str) {
+        if let Some(name) = pairing::environment_name(environment) {
+            c["destination_name"] = json!(name);
+        }
     }
     if dry_run {
         return preview(&c).map(|()| None);
@@ -2245,6 +2320,24 @@ fn queue_or_preview(mut c: Value, dry_run: bool) -> Result<Option<String>> {
     let name = id();
     let batch = batches.join(&name);
     fs::create_dir(&batch)?;
+    // A Preview that ran in this process already paid for the destination agent
+    // check. Record its pass in the workspace's state, like `_base` does, so the
+    // worker's checkpointing pass can drop its repeat; the awaiting-review pass,
+    // which runs last before the source terminal is closed, still runs its own.
+    if let Ok(dest) = destination(&c) {
+        for item in list(&c, "workspaces")? {
+            let agent = workspace_agent(item)?;
+            if let Some(at) = agent_doctor_pass_at(dest, agent) {
+                let transfer = batch.join(valid_id(string(item, "id")?)?);
+                fs::create_dir_all(&transfer)?;
+                save(
+                    &transfer.join("state.json"),
+                    &json!({"phase":"queued", "agent_doctor_pass":
+                        {"agent":agent, "destination":dest, "at":at}}),
+                )?;
+            }
+        }
+    }
     save(&batch.join("config.json"), &c)?;
     File::open(&batches)?.sync_all()?;
     save(&state.join("latest.json"), &json!(name))?;
