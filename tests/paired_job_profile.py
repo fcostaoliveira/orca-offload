@@ -12,8 +12,19 @@ def profile_follow(fixture, rpc_delay_ms=0):
     fixture.direct_worker()
     fixture.settings.update(control=str(fixture.source), extraShell=True, worktrees=[])
     (fixture.root / "orca.json").write_text(json.dumps(fixture.settings))
-    fixture.before_request('''        append("rpc-log", json.dumps([data["op"], data.get("id"), data.get("args", [None])[0], data.get("upload")]))
-''')
+    # Record both the request and its actual reply. A slow helper can use the
+    # whole run or poll wait on a loaded runner and legitimately need another RPC.
+    old = '        return json.loads(result.stdout)["result"]'
+    fixture.assertEqual(fixture.orca.read_text().count(old), 1)
+    fixture.orca.write_text(fixture.orca.read_text().replace(old, '''        reply = json.loads(result.stdout)["result"]
+        outcome = reply["result"]
+        op = data["op"]
+        expired = "waitMs" in data and (
+            op == "run" and "result" not in outcome or op == "poll" and outcome.get("done") is False)
+        # A read-only inline run that times out also needs explicit release.
+        extra = (1 + int(data.get("releaseInline") is True)) if expired else 0
+        append("rpc-log", json.dumps([op, data.get("id"), data.get("args", [None])[0], data.get("upload"), extra]))
+        return reply'''))
     if rpc_delay_ms:
         # Simulate the CLI starting before the request reaches the receiver.
         fixture.before_request(f"        import time\n        time.sleep({rpc_delay_ms / 1000!r})\n")
@@ -22,12 +33,15 @@ def profile_follow(fixture, rpc_delay_ms=0):
     fixture.assertEqual(result.returncode, 0, result.stderr)
     fixture.assertIn(b"Launched on the destination", result.stdout)
     rows = [json.loads(line) for line in (fixture.root / "rpc-log").read_text().splitlines()]
-    owners = {job: kind for op, job, kind, _ in rows if op == "run"}
-    owners.update({upload: kind for op, _, kind, upload in rows if op == "run" and upload})
+    owners = {job: kind for op, job, kind, _, _ in rows if op == "run"}
+    owners.update({upload: kind for op, _, kind, upload, _ in rows if op == "run" and upload})
     counts = defaultdict(Counter)
-    for op, identifier, _, _ in rows:
-        counts["capacity" if op == "status" else owners[identifier]][op] += 1
-    return counts
+    timeout_calls = Counter()
+    for op, identifier, _, _, extra in rows:
+        kind = "capacity" if op == "status" else owners[identifier]
+        counts[kind][op] += 1
+        timeout_calls[kind] += extra
+    return counts, timeout_calls
 
 
 if __name__ == "__main__":
@@ -47,7 +61,7 @@ if __name__ == "__main__":
     fixture = PairingTests()
     try:
         fixture.setUp()
-        counts = profile_follow(fixture, args.rpc_delay_ms)
+        counts, _ = profile_follow(fixture, args.rpc_delay_ms)
         for group, ops in counts.items():
             print(group, sum(ops.values()), dict(ops))
         print("total", sum(sum(ops.values()) for ops in counts.values()))

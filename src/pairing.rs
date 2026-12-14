@@ -84,6 +84,15 @@ impl std::fmt::Display for UnapprovedPlugin {
 }
 impl std::error::Error for UnapprovedPlugin {}
 
+#[derive(Debug)]
+struct InvalidRunRequest;
+impl std::fmt::Display for InvalidRunRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The receiver refused the run request before starting the job.")
+    }
+}
+impl std::error::Error for InvalidRunRequest {}
+
 // Keep negotiation in this process only. The first status, sealed upload or
 // ordinary run acknowledgement identifies what this particular receiver speaks.
 static WAIT_RECEIVER: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
@@ -116,7 +125,17 @@ fn request(c: &Value, mut request: Value) -> Result<Value> {
         string(c, "orca_environment")?,
     ])?
     .map_err(|failure| {
-        if matches!(
+        // Orca wraps the worker's thrown Error in a structured panel failure.
+        // Match the exact rejection before admission, never stderr or a timeout.
+        if request["op"] == "run"
+            && failure.code == "plugin_request_failed"
+            && failure.data["requestCode"] == "action_failed"
+            && failure.reported_message.as_deref() == Some(
+                "local.offload-receiver answered offload.rpc with action_failed: Invalid run request",
+            )
+        {
+            anyhow::Error::new(InvalidRunRequest).context(failure.message)
+        } else if matches!(
             failure.code.as_str(),
             "plugin_unapproved" | "approval_required"
         ) || failure
@@ -436,21 +455,34 @@ fn paired_job(
         progress.uploaded();
         upload = Some(uid);
     }
-    let mut run = json!({"op":"run","id":job,"args":args,"upload":upload});
-    let wait = can_wait(c);
+    let legacy_run = json!({"op":"run","id":job,"args":args,"upload":upload});
+    let mut wait = can_wait(c);
     let release_inline = wait
         && !require_release
         && matches!(
             args.first(),
             Some(&("_paired-doctor" | "_repos" | "_agent-doctor" | "_base" | "_probe"))
         );
-    if wait {
+    let result = if wait {
+        let mut run = legacy_run.clone();
         run["waitMs"] = json!(2500);
         if release_inline {
             run["releaseInline"] = json!(true);
         }
-    }
-    let response = match rpc(c, run) {
+        match rpc(c, run) {
+            Err(error) if error.is::<InvalidRunRequest>() => {
+                // A reload between negotiation and run can restore the old schema.
+                // Its field check precedes every job side effect. Keep the same ID.
+                *WAIT_RECEIVER.lock().unwrap() = None;
+                wait = false;
+                rpc(c, legacy_run)
+            }
+            result => result,
+        }
+    } else {
+        rpc(c, legacy_run)
+    };
+    let response = match result {
         Ok(response) => response,
         Err(error) => {
             // The receiver keeps an upload that a committed job names, so this
@@ -461,7 +493,12 @@ fn paired_job(
             if error.is::<UnapprovedPlugin>() {
                 return Err(error);
             }
-            if release_inline {
+            if error.is::<InvalidRunRequest>() {
+                return Err(error.context(format!(
+                    "The paired receiver refused job {job} before starting it"
+                )));
+            }
+            if wait && release_inline {
                 return Err(error.context(format!("Paired read-only job {job} may have started. Retry this check to obtain a fresh result.")));
             }
             return Err(error.context(format!("Paired job {job} may have started; inspect ~/.orca-offload/paired/jobs/{job} on the destination before retrying")));

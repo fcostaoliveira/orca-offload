@@ -16,13 +16,10 @@ test('mounted SDK worker launches its packaged runner in an isolated home', asyn
     worker = await mountWorker(main, { host: mockHost() })
     const id = '1234567890abcdef1234567890abcdef'
     const request = (op: string, extra = {}) => worker.request('offload.rpc', { protocol: 1, op, id, ...extra })
-    await request('run', { args: ['--revision'] })
-    let result
-    for (let i = 0; i < 200; i++) {
-      result = await request('poll')
-      if (result.done) break
-      await new Promise(resolve => setTimeout(resolve, 25))
-    }
+    const ack = await request('run', { args: ['--revision'], waitMs: 2500 })
+    assert.equal(ack.job, id)
+    let result = ack.result
+    for (let i = 0; !result?.done && i < 3; i++) result = await request('poll', { waitMs: 4000 })
     assert.deepEqual(result, { done: true, ok: true, stdout: 'sdk-fixture' })
     await request('release')
     assert.deepEqual(await request('poll'), { done: true, ok: true, released: true })

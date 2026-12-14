@@ -20,7 +20,8 @@ blocked.addSubnet('0.0.0.0', 8, 'ipv4')
 blocked.addSubnet('169.254.0.0', 16, 'ipv4')
 blocked.addSubnet('224.0.0.0', 4, 'ipv4')
 blocked.addAddress('255.255.255.255', 'ipv4')
-blocked.addAddress('::', 'ipv6')
+// Deprecated IPv4-compatible literals can alias special IPv4 endpoints.
+blocked.addSubnet('::', 96, 'ipv6')
 blocked.addSubnet('fe80::', 10, 'ipv6')
 blocked.addSubnet('ff00::', 8, 'ipv6')
 
@@ -30,7 +31,8 @@ function allowedPullHost(host, allowLoopback) {
   if (!version) return false
   const family = version === 4 ? 'ipv4' : 'ipv6'
   // BlockList also matches IPv4 subnets against IPv4-mapped IPv6 literals.
-  return !blocked.check(host, family) && (allowLoopback || !loopback.check(host, family))
+  if (loopback.check(host, family)) return allowLoopback
+  return !blocked.check(host, family)
 }
 function livePull({ pull }) {
   if (pull?.phase !== 'running') return false
@@ -578,21 +580,25 @@ export function createReceiver({ home = os.homedir(), quota = QUOTA, jobLimit = 
     while (performance.now() < deadline) {
       if (fs.existsSync(result) || fs.existsSync(receipt)) {
         let unlock
-        try { unlock = acquireAdmission(base, Math.max(0, deadline - performance.now())) }
-        catch (error) { if (error.message === ADMISSION_BUSY) return pending; throw error }
-        try {
-          const outcome = poll(id)
-          if (op === 'poll') return outcome
-          if (request.releaseInline && outcome.ok && !outcome.released) {
-            // If cleanup fails, the source still gets stdout and retries the
-            // ordinary idempotent release, including a partially written receipt.
-            try {
-              releaseFinished(id, request, outcome)
-              outcome.released = true
-            } catch { /* Leave explicit release to the source. */ }
-          }
-          return { ...pending, result: outcome }
-        } finally { unlock() }
+        // A waiter with a published result must still yield to other callbacks
+        // while another process owns admission.
+        try { unlock = acquireAdmission(base, 0) }
+        catch (error) { if (error.message !== ADMISSION_BUSY) throw error }
+        if (unlock) {
+          try {
+            const outcome = poll(id)
+            if (op === 'poll') return outcome
+            if (request.releaseInline && outcome.ok && !outcome.released) {
+              // If cleanup fails, the source still gets stdout and retries the
+              // ordinary idempotent release, including a partially written receipt.
+              try {
+                releaseFinished(id, request, outcome)
+                outcome.released = true
+              } catch { /* Leave explicit release to the source. */ }
+            }
+            return { ...pending, result: outcome }
+          } finally { unlock() }
+        }
       }
       await new Promise(resolve => setTimeout(resolve, Math.min(40, deadline - performance.now())))
     }

@@ -133,7 +133,7 @@ test('cancellation before a delayed start fences that attempt', t => {
 test('production pull rejects special addresses before opening a socket', t => {
   const f = fixture(t, Buffer.of(1), { allowLoopback: false })
   for (const host of ['127.1.2.3', '0.0.0.0', '169.254.1.2', '224.0.0.1', '::', '::1',
-    '0:0:0:0:0:0:0:1', '::ffff:127.0.0.1', '::ffff:a9fe:102', '::ffff:224.1.2.3',
+    '0:0:0:0:0:0:0:1', '::127.0.0.1', '0:0:0:0:0:0:7f00:1', '::169.254.1.2', '::ffff:127.0.0.1', '::ffff:a9fe:102', '::ffff:224.1.2.3',
     'fe80::1', 'febf::1', 'ff02::1']) {
     assert.throws(() => f.rpc('pull', { attempt, host, port: 43210 }), /Invalid pull/, host)
   }

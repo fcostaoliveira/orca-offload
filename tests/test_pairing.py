@@ -113,14 +113,20 @@ class PairingTests(unittest.TestCase):
 
     def test_follow_receiver_request_budget_per_job_kind(self):
         from paired_job_profile import profile_follow
-        counts = profile_follow(self)
+        self.before_request('''        if data.get("args", [None])[0] == "_receive":
+            assert "releaseInline" not in data
+''')
+        # Force Preview's probe off the inline path in this test. The benchmark
+        # keeps the actual source wait and always reports the raw call counts.
+        self.expire_run_wait("_probe")
+        counts, timeout_calls = profile_follow(self)
         # Includes both uploads. The detached checkpoint and transfer workers
         # can each start with one ordinary run before discovering jobWait.
         limits = {"capacity": 2, "_paired-doctor": 1, "_repos": 1, "_probe": 4,
-                  "_agent-doctor": 5, "_base": 4, "_receive": 6}
+                  "_agent-doctor": 5, "_base": 4, "_receive": 5}
         self.assertIn("_receive", counts)
         for kind, ops in counts.items():
-            self.assertLessEqual(sum(ops.values()), limits[kind], (kind, ops))
+            self.assertLessEqual(sum(ops.values()), limits[kind] + timeout_calls[kind], (kind, ops, timeout_calls))
         self.assertEqual(counts["_receive"]["release"], 1)
         self.assertEqual(sum(counts[kind]["pull"] for kind in ("_probe", "_receive")), 2)
 
@@ -262,6 +268,42 @@ class PairingTests(unittest.TestCase):
         self.assertEqual((self.root / "chunks").read_text().splitlines(),
                          ["0 32768", "32768 32768", "65536 1"])
         self.assertEqual((self.paired_state("uploads"), self.paired_state("jobs")), ([], []))
+
+    def test_receiver_downgrade_after_seal_submits_the_same_job_once(self):
+        # Simulate the #46/#48 pre-admission field guard in Orca's real error
+        # envelope. Let the legacy fixture handle the successful resubmission.
+        self.run_receiver_copy(lambda _: None)
+        plugin = self.root / "running plugin/receiver/bridge.mjs"
+        old = DRIVER.parent / "fixtures/v0.6.1/bridge.mjs"
+        self.before_request(f'''        if data.get("args") == ["_probe"]:
+            import shutil
+            shutil.copyfile({str(old)!r}, {str(plugin)!r})
+            append("downgrade-runs", json.dumps(data))
+            if set(data) - {{"protocol", "op", "id", "args", "upload"}}:
+                print(json.dumps({{"ok": False, "error": {{"code": "plugin_request_failed",
+                    "data": {{"requestCode": "action_failed"}},
+                    "message": "local.offload-receiver answered offload.rpc with action_failed: Invalid run request"}}}}))
+                sys.exit(1)
+''')
+        self.assertIn(b"Batch:", self.cli("preview", self.config).stdout)
+        waited, legacy = map(json.loads, (self.root / "downgrade-runs").read_text().splitlines())
+        self.assertTrue(waited.pop("releaseInline"))
+        self.assertGreater(waited.pop("waitMs"), 0)
+        self.assertEqual(waited, legacy)
+        self.assertEqual(self.paired_state("uploads"), [])
+        self.assertIn(legacy["id"], self.paired_state("receipts"))
+
+    def test_ambiguous_run_failure_with_validation_text_is_never_resent(self):
+        self.save_probe_destination()
+        self.before_request('''        if data["op"] == "run":
+            append("uncertain-runs", data["id"])
+            print(json.dumps({"ok": False, "error": {"code": "plugin_request_failed",
+                "data": {"requestCode": "timeout"},
+                "message": "local.offload-receiver answered offload.rpc with action_failed: Invalid run request"}}))
+            sys.exit(1)
+''')
+        self.assertIn(b"may have started", self.cli("probe", 1, success=False).stderr)
+        self.assertEqual(len((self.root / "uncertain-runs").read_text().splitlines()), 1)
 
     def direct_worker(self):
         self.save_probe_destination()
@@ -481,7 +523,9 @@ class PairingTests(unittest.TestCase):
 
     def test_probe_only_reports_speed_after_release(self):
         self.save_probe_destination()
-        self.before_request('''        if data["op"] == "release":
+        self.before_request('''        if data["op"] == "run":
+            assert data["args"] == ["_probe"] and "releaseInline" not in data
+        if data["op"] == "release":
             sys.exit("fixture dropped the release")
 ''')
         result = self.cli("probe", 1, success=False)

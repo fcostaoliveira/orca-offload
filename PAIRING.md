@@ -205,7 +205,9 @@ in-order 32 KiB hex requests. Doctor continues to check the installed revisions.
 A request that the receiver treats the same however often it arrives (upload
 begin, chunk and seal, job poll and release) is sent up to four times, with a
 pause of 0.5, 1 and 2 seconds between attempts, before the handoff is given
-up. The request that starts a job is sent once.
+up. An uncertain run is never resubmitted. If a freshly downgraded receiver
+explicitly rejects the new run fields before starting a job, the source sends
+the original request format once using the same job ID and upload.
 Paired Preview uses a 360 KiB probe (eight full base64 blocks). SSH uses 2 MiB.
 To time a larger transfer to the saved paired destination, run this on the source:
 
@@ -249,7 +251,10 @@ A receiver advertises bounded job waits in its status, seal and run replies.
 Once the source has seen this capability for the selected receiver, it asks
 `run` to wait up to 2.5 seconds for the result. A job that finishes later is
 collected through polls that each wait up to 4 seconds on the destination.
-The receiver releases its admission lock while it waits. Older receivers use
+The receiver releases its admission lock while it waits. The detached runner
+can finish without another plugin request. A host that dispatches only one
+handler at a time can queue other requests behind the remaining wait (up to
+2.5 seconds for run or 4 seconds for poll). Older receivers use
 the original run, poll and release sequence.
 
 For a successful read-only check (doctor, repository list, agent readiness,

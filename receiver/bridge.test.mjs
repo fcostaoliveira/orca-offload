@@ -6,7 +6,7 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { createReceiver, cleanEnvironment, validateCall, write, sourceDigest, processIdentity, READY_UPLOAD, MAX_UPLOAD, MAX_RESULT, BLOCK } from './bridge.mjs'
+import { acquireAdmission, createReceiver, cleanEnvironment, validateCall, write, sourceDigest, processIdentity, READY_UPLOAD, MAX_UPLOAD, MAX_RESULT, BLOCK } from './bridge.mjs'
 import { runJob, trustedHelper } from './runner.mjs'
 
 const id = n => n.toString(16).padStart(32, '0')
@@ -611,4 +611,17 @@ test('wait and inline release validate before launch and never apply to mutating
     assert.throws(() => f.request('run', 1, { ...spec, waitMs: 20, releaseInline: true }), /Invalid inline release/)
   assert.throws(() => f.request('poll', 1, { waitMs: 10, releaseInline: true }), /Invalid poll request/)
   assert.equal(f.launches.length, 0)
+})
+
+test('a waiter yields to the event loop while a completed result needs admission', async t => {
+  const f = fixture(t)
+  const pending = f.request('run', 1, { args: ['_repos'], waitMs: 2000 })
+  const release = acquireAdmission(f.root)
+  f.done(1, 'ready')
+  // Only an event-loop callback can release this ticket. Blocking until the
+  // wait deadline would return an acknowledgement without the ready result.
+  const timer = setTimeout(release, 120)
+  try {
+    assert.deepEqual((await pending).result, { done: true, ok: true, stdout: 'ready' })
+  } finally { clearTimeout(timer); release() }
 })
