@@ -208,6 +208,102 @@ class PairingTests(unittest.TestCase):
             self.cli("start", self.config, success=False)
         self.assertFalse((self.root / "closed").exists())
 
+    def save_probe_destination(self):
+        state = self.client_home / ".orca-offload"
+        state.mkdir(exist_ok=True)
+        (state / "paired-destination.json").write_text(json.dumps(self.paired()))
+
+    def test_new_source_probes_exact_v061_receiver_with_ordered_hex(self):
+        # Copied verbatim with git show v0.6.1:receiver/bridge.mjs. Available in
+        # shallow CI checkouts and source archives without fetching an old tag.
+        old = DRIVER.parent / "fixtures/v0.6.1/bridge.mjs"
+        self.run_receiver_copy(lambda receiver: shutil.copyfile(old, receiver / "bridge.mjs"))
+        self.save_probe_destination()
+        self.before_request('''        if data["op"] == "chunk":
+            assert set(data) == {"op", "protocol", "id", "offset", "hex"}
+            with (fixture / "chunks").open("a") as log:
+                print(data["offset"], len(bytes.fromhex(data["hex"])), file=log)
+''')
+        reply = self.cli("probe", 65537)
+        self.assertRegex(reply.stdout, rb"65537 bytes at [1-9][0-9]* bytes/s")
+        self.assertEqual((self.root / "chunks").read_text().splitlines(),
+                         ["0 32768", "32768 32768", "65536 1"])
+        self.assertEqual((self.paired_state("uploads"), self.paired_state("jobs")), ([], []))
+
+    def test_probe_only_reports_speed_after_release(self):
+        self.save_probe_destination()
+        self.before_request('''        if data["op"] == "release":
+            sys.exit("fixture dropped the release")
+''')
+        result = self.cli("probe", 1, success=False)
+        self.assertIn(b"Could not confirm cleanup of probe job", result.stderr)
+        self.assertNotIn(b"bytes/s", result.stdout)
+
+    def test_preview_keeps_estimate_after_probe_release_reply_is_lost(self):
+        self.fail_requests("release", 4, job="_probe")
+        result = self.cli("preview", self.config)
+        self.assertIn(b"upload cleanup needs attention", result.stderr)
+        self.assertIn(b"Batch:", result.stdout)
+
+    def test_retry_after_a_lost_indexed_block_reply_sends_identical_bytes(self):
+        self.save_probe_destination()
+        hook = '        if result.returncode:'
+        text = self.orca.read_text()
+        self.assertEqual(text.count(hook), 1)
+        self.orca.write_text(text.replace(hook, '''        if not result.returncode and data["op"] == "chunk" and data["offset"] == 0:
+            with (fixture / "block-replies").open("a") as log:
+                print(hashlib.sha256(data["base64"].encode()).hexdigest(), file=log)
+            try:
+                (fixture / "drop-once").touch(exist_ok=False)
+            except FileExistsError:
+                pass
+            else:
+                sys.exit("lost committed block acknowledgement")
+''' + hook))
+        reply = self.cli("probe", 4 * 45 * 1024 + 1)
+        hashes = (self.root / "block-replies").read_text().splitlines()
+        self.assertEqual(len(hashes), 2)
+        self.assertEqual(hashes[0], hashes[1])
+        self.assertIn(b"bytes/s", reply.stdout)
+        self.assertEqual((self.paired_state("uploads"), self.paired_state("jobs")), ([], []))
+
+    def test_v061_source_wire_sequence_runs_against_new_receiver(self):
+        # upload() sends the exact v0.6.1 begin, sequential 32 KiB hex and seal.
+        uid = self.upload(bytes(range(251)) * 300)
+        job = uuid.uuid4().hex
+        self.request(dict(op="run", id=job, args=["_probe"], upload=uid))
+        self.assertEqual(self.poll(job)["stdout"].strip(), str(251 * 300))
+        self.request(dict(op="release", id=job))
+        self.assertEqual((self.paired_state("uploads"), self.paired_state("jobs")), ([], []))
+
+    def test_failed_concurrent_probe_drains_inflight_requests_before_discard(self):
+        self.save_probe_destination()
+        self.before_request('''        if data["op"] == "chunk":
+            import time
+            assert "base64" in data
+            if data["offset"] == 0:
+                with (fixture / "attempts").open("a") as log:
+                    print("attempt", file=log)
+                sys.exit((fixture / "refusal").read_text())
+            time.sleep(4.2 if data["offset"] == 46080 else .2)
+        with (fixture / "operations").open("a") as log:
+            print(data["op"], file=log)
+''')
+        for error, attempts in [("start the transfer again", 1), ("Invalid upload chunk", 1),
+                                ("transient relay failure", 4)]:
+            with self.subTest(error=error):
+                (self.root / "refusal").write_text(error)
+                (self.root / "attempts").write_text("")
+                (self.root / "operations").write_text("")
+                result = self.cli("probe", 1024 * 1024, success=False)
+                self.assertIn(error.encode(), result.stderr)
+                ops = (self.root / "operations").read_text().splitlines()
+                self.assertEqual(ops[-1], "discard")
+                self.assertNotIn("seal", ops)
+                self.assertNotIn("run", ops)
+                self.assertEqual(len((self.root / "attempts").read_text().splitlines()), attempts)
+                self.assertEqual(self.paired_state("uploads"), [])
+
     def test_chunks_validate_order_duplicates_and_digest(self):
         uid = uuid.uuid4().hex
         self.request(dict(op="begin", id=uid, size=4, sha256=hashlib.sha256(b"abcd").hexdigest()))
@@ -428,12 +524,17 @@ class PairingTests(unittest.TestCase):
         if "fail-paired-op" not in text:
             self.orca.write_text(text.replace(hook, hook + f"""        fault = fixture / "fail-paired-op"
         if fault.exists():
-            fault_op, fault_left, fault_job = json.loads(fault.read_text())
-            fault_spec = Path({str(self.server_home)!r}) / ".orca-offload/paired/jobs" / str(data.get("id")) / "request.json"
-            if data["op"] == fault_op and fault_left and (
-                    not fault_job or fault_spec.exists() and fault_job in fault_spec.read_text()):
-                fault.write_text(json.dumps([fault_op, fault_left - 1, fault_job]))
-                sys.exit("Simulated transient relay failure")
+            import fcntl
+            with fault.open("r+") as counter:
+                fcntl.flock(counter, fcntl.LOCK_EX)
+                fault_op, fault_left, fault_job = json.load(counter)
+                fault_spec = Path({str(self.server_home)!r}) / ".orca-offload/paired/jobs" / str(data.get("id")) / "request.json"
+                if data["op"] == fault_op and fault_left and (
+                        not fault_job or fault_spec.exists() and fault_job in fault_spec.read_text()):
+                    counter.seek(0)
+                    json.dump([fault_op, fault_left - 1, fault_job], counter)
+                    counter.truncate()
+                    sys.exit("Simulated transient relay failure")
 """))
         (self.root / "fail-paired-op").write_text(json.dumps([op, times, job]))
 

@@ -173,17 +173,29 @@ worktree during the restore, so leave it alone until the batch is launched. The 
 there, without upstream tracking. See the README's operating notes for details.
 
 The receiver offers only fixed Offload helper operations, never a caller-chosen
-executable or shell command. Payloads are uploaded in 32 KiB chunks, bounded to
-512 MiB, then checked against their SHA-256 digest before execution. Duplicate
-identical chunks are accepted; conflicts and out-of-order chunks are rejected.
-This CLI transport favors compatibility over throughput: every chunk makes a
-separate Orca request. The Preview probe includes that overhead.
+executable or shell command. An upload declares its size (up to 512 MiB) and
+SHA-256 before reserving space. The receiver's `begin` reply advertises support
+for 45 KiB base64 blocks. A source can send four at once. The receiver records
+which offsets reached disk before acknowledging them, and checks every block
+and the whole-file SHA-256 before sealing. Identical retries succeed and
+conflicting bytes are refused. A v0.6.1 source or receiver uses the original
+in-order 32 KiB hex requests. Doctor continues to check the installed revisions.
 A request that the receiver treats the same however often it arrives (upload
 begin, chunk and seal, job poll and release) is sent up to four times, with a
 pause of 0.5, 1 and 2 seconds between attempts, before the handoff is given
 up. The request that starts a job is sent once.
-Paired Preview uses a 128 KiB probe (SSH keeps its 2 MiB probe); its estimate is
-approximate and includes helper startup and RPC overhead.
+Paired Preview uses a 360 KiB probe (eight full base64 blocks). SSH uses 2 MiB.
+To time a larger transfer to the saved paired destination, run this on the source:
+
+```sh
+orca-offload probe 8388608
+```
+
+The argument is a byte count from 1 through 536870912. The command uploads
+random bytes to the destination's `_probe` job, checks the count it returns
+and prints bytes per second. Timing includes upload, verification, helper
+startup, polling and release. A successful release removes the temporary
+upload and job. The receiver retains its standard replay-protection receipt.
 
 Each helper invocation has a job ID. A detached runner writes a durable result
 under `~/.orca-offload/paired/jobs/ID`, independently of the plugin worker.

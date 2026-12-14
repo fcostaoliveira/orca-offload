@@ -1956,25 +1956,29 @@ fn spawn(batch: &Path) -> Result<()> {
     cmd.spawn().context("worker request was saved but could not be started; inspect batch status and explicitly retry")?;
     Ok(())
 }
+fn probe_speed(n: u64, send: impl FnOnce(File) -> Result<Vec<u8>>) -> Result<f64> {
+    let mut probe = tempfile::tempfile()?;
+    io::copy(&mut File::open("/dev/urandom")?.take(n), &mut probe)?;
+    ensure!(
+        probe.metadata()?.len() == n,
+        "could not generate full probe"
+    );
+    std::io::Seek::rewind(&mut probe)?;
+    let start = Instant::now();
+    let count = String::from_utf8(send(probe)?)?;
+    ensure!(count.trim() == n.to_string(), "invalid probe reply");
+    Ok(n as f64 / start.elapsed().as_secs_f64())
+}
 fn preview(c: &Value) -> Result<()> {
     println!("Preview does not include the agent's checkpoint. After queuing, choose Review checkpoints on the source to approve the actual note before source close or transfer.");
     let tmp = tempdir()?;
-    let probe = tmp.path().join("probe");
-    // Paired CLI requests pay a per-chunk process/RPC cost. Four chunks are
-    // enough for a conservative estimate without making Preview a long upload.
+    // Two full windows on the paired transport; SSH amortizes startup over 2 MiB.
     let n = if c.get("orca_environment").is_some() {
-        128 * 1024
+        pairing::PREVIEW_BYTES
     } else {
         2 * 1024 * 1024
     };
-    io::copy(
-        &mut File::open("/dev/urandom")?.take(n),
-        &mut File::create(&probe)?,
-    )?;
-    let start = Instant::now();
-    let count = String::from_utf8(remote(c, &["_probe"], Some(File::open(probe)?))?)?;
-    ensure!(count.trim() == n.to_string(), "invalid probe reply");
-    let speed = n as f64 / start.elapsed().as_secs_f64();
+    let speed = probe_speed(n, |probe| remote(c, &["_probe"], Some(probe)))?;
     println!("Destination: {}", clean(destination(c)?));
     let mut total = 0;
     for item in list(c, "workspaces")? {
@@ -2029,6 +2033,12 @@ fn validate_cli(cmd: &str, values: &[String]) -> Result<()> {
         | "doctor"
         | "create-test-workspace"
         | "pair" => true,
+        "probe" => {
+            values.len() == 1
+                && values[0]
+                    .parse::<u64>()
+                    .is_ok_and(|n| (1..=MAX_UPLOAD_BYTES).contains(&n))
+        }
         "pick" => values.len() == 3,
         "install-helpers" => values.len() == 1 || (values.len() == 3 && values[1] == "--revision"),
         "offload-here" => values.is_empty() || values == ["--follow"],
@@ -2278,10 +2288,15 @@ fn main_command() -> Result<()> {
     let batches = state.join("batches");
     match cmd {
         "--help" | "-h" => println!(
-            "orca-offload --version | --revision | pair ENVIRONMENT ABS_RECEIVER_DIRECTORY | pair --clear | setup | offload-here [--follow] | session-context [--vibe] | agents install|remove | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | doctor --paired [--fix] [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] [--agent codex|claude|mistral-vibe] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | review [ID] | status [ID] [--json] | retry [ID] | abandon ID [--force]"
+            "orca-offload --version | --revision | pair ENVIRONMENT ABS_RECEIVER_DIRECTORY | pair --clear | probe BYTES | setup | offload-here [--follow] | session-context [--vibe] | agents install|remove | mobile-actions [--install|--json] | mobile-host SSH_ALIAS PHONE_HOST_ID | hosts [--json|pick|map|add] | doctor SSH_TARGET [--json] | doctor --paired [--fix] [--json] | install-helpers SSH_TARGET [--revision SHA] | create-test-workspace [REPO_ID] [--agent codex|claude|mistral-vibe] | pick SSH_TARGET REMOTE_BINARY CONFIG | start-selected | preview CONFIG | start CONFIG | review [ID] | status [ID] [--json] | retry [ID] | abandon ID [--force]"
         ),
         "--revision" => println!("{}", setup::revision()),
         "pair" => pairing::pair(&args[1..])?,
+        "probe" => {
+            let c = pairing::saved()?.context("choose a paired destination with orca-offload pair first")?;
+            let n = arg()?.parse()?;
+            println!("{n} bytes at {:.0} bytes/s", probe_speed(n, |file| pairing::probe(&c, file))?);
+        }
         "_paired-doctor" => println!("{}", doctor::destination_report()),
         "_agent-doctor" => println!("{}", doctor::agent_report(arg()?)?),
         "mobile-actions" => mobile::run(&args[1..])?,

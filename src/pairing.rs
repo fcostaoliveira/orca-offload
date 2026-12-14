@@ -2,8 +2,38 @@
 //! stay in Orca; batch configurations contain only a stable environment ID.
 use super::*;
 use std::io::{Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 
-const CHUNK: usize = 32 * 1024;
+const LEGACY_CHUNK: usize = 32 * 1024;
+// 45 KiB becomes 60 KiB of base64, leaving room in a 64 KiB bridge envelope.
+const BLOCK: usize = 45 * 1024;
+const IN_FLIGHT: usize = 4;
+pub const PREVIEW_BYTES: u64 = (2 * BLOCK * IN_FLIGHT) as u64;
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        let a = group[0];
+        let b = group.get(1).copied().unwrap_or(0);
+        let c = group.get(2).copied().unwrap_or(0);
+        output.push(ALPHABET[(a >> 2) as usize] as char);
+        output.push(ALPHABET[((a << 4 | b >> 4) & 63) as usize] as char);
+        output.push(if group.len() > 1 {
+            ALPHABET[((b << 2 | c >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        output.push(if group.len() > 2 {
+            ALPHABET[(c & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    output
+}
 
 pub fn validate(c: &Value) -> Result<()> {
     let environment = config_string(c, "orca_environment")?;
@@ -125,13 +155,39 @@ pub fn release_reported(error: &anyhow::Error) {
 // each a separate Orca CLI call, usually after the source terminal is closed,
 // so one that fails in transit is repeated before the handoff is given up.
 // `run` is never sent through here: its outcome may be unknown.
+fn permanent_refusal(op: &str, message: &str) -> bool {
+    // Protocol 1 exposes receiver errors as text through the CLI. Match only
+    // known receiver diagnostics; a relay or process error can be transient.
+    message.contains(UPLOAD_GONE)
+        || message.contains(&format!("Invalid {op} request"))
+        || [
+            "Invalid upload",
+            "Invalid request ID",
+            "Invalid status upload size",
+            "Invalid base64 chunk",
+            "Conflicting repeated chunk",
+            "Cannot mix chunk formats",
+            "Out-of-order upload chunk",
+            "Upload exceeds declared size",
+            "Upload ID collision",
+            "Upload checksum mismatch",
+            "Upload has missing chunks",
+            "Upload was already released",
+            "Upload is not a regular file",
+            "Unsupported pairing protocol",
+            "Unknown receiver operation",
+        ]
+        .iter()
+        .any(|reason| message.contains(reason))
+}
+
 fn rpc_idempotent(c: &Value, body: Value) -> Result<Value> {
     let op = body["op"].as_str().unwrap_or("request").to_owned();
     let mut attempt = 1;
     loop {
         match request(c, body.clone()) {
             Ok(value) => return Ok(value),
-            Err(error) if format!("{error:#}").contains(UPLOAD_GONE) => {
+            Err(error) if permanent_refusal(&op, &format!("{error:#}")) => {
                 return Err(error.context(format!(
                     "Paired receiver refused `{op}`. No SSH fallback was attempted"
                 )))
@@ -162,6 +218,35 @@ fn discard(c: &Value, uid: &str, what: &str) {
     cleanup(request(c, json!({"op":"discard","id":uid})), what);
 }
 
+fn send_chunk(
+    c: &Value,
+    uid: &str,
+    file: &File,
+    offset: u64,
+    size: usize,
+    indexed: bool,
+) -> Result<u64> {
+    let mut bytes = vec![0; size];
+    file.read_exact_at(&mut bytes, offset)
+        .context("input changed during upload")?;
+    let request = if indexed {
+        json!({"op":"chunk","id":uid,"offset":offset,"base64":base64(&bytes)})
+    } else {
+        use std::fmt::Write;
+        let mut hex = String::with_capacity(size * 2);
+        for byte in bytes {
+            write!(&mut hex, "{byte:02x}")?;
+        }
+        json!({"op":"chunk","id":uid,"offset":offset,"hex":hex})
+    };
+    let reply = rpc_idempotent(c, request)?;
+    ensure!(
+        reply["offset"].as_u64() == Some(offset + size as u64),
+        "paired upload acknowledgement mismatch"
+    );
+    Ok(size as u64)
+}
+
 fn send_upload(
     c: &Value,
     mut file: File,
@@ -172,41 +257,72 @@ fn send_upload(
     ensure!(length <= MAX_UPLOAD_BYTES, "paired upload exceeds 512 MiB");
     file.seek(SeekFrom::Start(0))?;
     let checksum = hash(&mut file)?;
-    file.seek(SeekFrom::Start(0))?;
+    let begin = rpc_idempotent(
+        c,
+        json!({"op":"begin","id":uid,"size":length,"sha256":checksum}),
+    )?;
     ensure!(
-        rpc_idempotent(
-            c,
-            json!({"op":"begin","id":uid,"size":length,"sha256":checksum})
-        )?["accepted"]
-            == true,
+        begin["accepted"] == true,
         "paired receiver did not accept upload"
     );
-    let mut offset = 0u64;
-    let mut buffer = vec![0u8; CHUNK];
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
+    let indexed = begin["base64Block"].as_u64() == Some(BLOCK as u64);
+    let (chunk, workers) = if indexed {
+        (BLOCK, IN_FLIGHT)
+    } else {
+        (LEGACY_CHUNK, 1)
+    };
+    let next = AtomicU64::new(0);
+    let failed = AtomicBool::new(false);
+    // Join every caller before returning an error: discard must be the final RPC.
+    std::thread::scope(|scope| -> Result<()> {
+        let (ack, replies) = mpsc::channel();
+        for _ in 0..workers.min(length.div_ceil(chunk as u64) as usize) {
+            let ack = ack.clone();
+            let (next, failed, file) = (&next, &failed, &file);
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                while !failed.load(Ordering::Acquire) {
+                    let offset = next.fetch_add(chunk as u64, Ordering::Relaxed);
+                    if offset >= length {
+                        break;
+                    }
+                    let size = (length - offset).min(chunk as u64) as usize;
+                    let reply = send_chunk(c, uid, file, offset, size, indexed);
+                    if reply.is_err() {
+                        failed.store(true, Ordering::Release);
+                    }
+                    if ack.send(reply).is_err() {
+                        break;
+                    }
+                }
+            })?;
         }
-        let mut hex = String::with_capacity(count * 2);
-        use std::fmt::Write;
-        for byte in &buffer[..count] {
-            write!(&mut hex, "{byte:02x}")?;
+        drop(ack);
+        let mut acknowledged = 0;
+        for reply in replies {
+            acknowledged += reply?;
+            progress.advance(acknowledged, length);
         }
-        let response = rpc_idempotent(c, json!({"op":"chunk","id":uid,"offset":offset,"hex":hex}))?;
-        offset += count as u64;
         ensure!(
-            response["offset"].as_u64() == Some(offset),
-            "paired upload acknowledgement mismatch"
+            acknowledged == length && file.metadata()?.len() == length,
+            "input changed during upload"
         );
-        progress.advance(offset, length);
-    }
-    ensure!(offset == length, "input changed during upload");
+        Ok(())
+    })?;
     ensure!(
         rpc_idempotent(c, json!({"op":"seal","id":uid}))?["sha256"] == checksum,
         "paired upload checksum acknowledgement mismatch"
     );
     Ok(())
+}
+
+pub fn probe(c: &Value, file: File) -> Result<Vec<u8>> {
+    paired_job(
+        c,
+        &["_probe"],
+        Some(file),
+        &mut progress::Recorder::none(),
+        true,
+    )
 }
 
 /// `progress` hears each acknowledged chunk of `input`, then that the upload is
@@ -216,6 +332,16 @@ pub fn remote(
     args: &[&str],
     input: Option<File>,
     progress: &mut progress::Recorder,
+) -> Result<Vec<u8>> {
+    paired_job(c, args, input, progress, false)
+}
+
+fn paired_job(
+    c: &Value,
+    args: &[&str],
+    input: Option<File>,
+    progress: &mut progress::Recorder,
+    require_release: bool,
 ) -> Result<Vec<u8>> {
     validate_saved_host(c)?;
     let job = id();
@@ -277,7 +403,15 @@ pub fn remote(
             let stdout = string(&response, "stdout")?.as_bytes().to_vec();
             // Losing cleanup acknowledgement must not turn a successful receive
             // into a failed handoff. The durable receiver receipt remains.
-            if let Err(error) = rpc_idempotent(c, json!({"op":"release","id":job})) {
+            let release = rpc_idempotent(c, json!({"op":"release","id":job}));
+            if require_release {
+                let reply = release
+                    .with_context(|| format!("Could not confirm cleanup of probe job {job}"))?;
+                ensure!(
+                    reply["released"] == true,
+                    "Missing release acknowledgement for probe job {job}"
+                );
+            } else if let Err(error) = release {
                 eprintln!(
                     "Paired job {job} succeeded; upload cleanup needs attention: {}",
                     clean(&error.to_string())
@@ -576,4 +710,28 @@ pub fn pair(args: &[String]) -> Result<()> {
         "Paired destination selected. Run Preview (orca-offload setup); no SSH key is needed."
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    #[test]
+    fn base64_encodes_tail_groups_and_fits_the_bridge_envelope() {
+        for (input, expected) in [
+            (b"".as_slice(), ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foobar", "Zm9vYmFy"),
+            (&[251, 255, 255], "+///"),
+        ] {
+            assert_eq!(base64(input), expected);
+        }
+        let full = base64(&vec![255; BLOCK]);
+        assert_eq!(full.len(), 60 * 1024);
+        assert!(full.bytes().all(|b| b == b'/'));
+        let body = json!({"protocol":1, "op":"chunk", "id":"a".repeat(32), "offset":MAX_UPLOAD_BYTES, "base64":full});
+        assert!(body.to_string().len() + 1024 < 64 * 1024);
+    }
 }
