@@ -23,7 +23,7 @@ test('installed SDK Promise requests enforce declared upload reservations', asyn
     const winner = results.findIndex(r => r.status === 'fulfilled') + 1
     const repeats = await Promise.all([1, 2, 3].map(() =>
       worker.request('offload.rpc', request('begin', winner, { size: 40000, sha256: '0'.repeat(64) }))))
-    assert.deepEqual(repeats, [{ accepted: true }, { accepted: true }, { accepted: true }])
+    assert.deepEqual(repeats, Array(3).fill({ accepted: true, base64Block: 45 * 1024, directPull: 2 }))
     const uploads = path.join(home, '.orca-offload/paired/uploads')
     assert.deepEqual(fs.readdirSync(uploads), [id(winner)])
     assert.equal(fs.statSync(path.join(uploads, id(winner), 'part')).size, 0)
@@ -57,6 +57,28 @@ test('installed SDK simultaneous runs reserve output and replay after release', 
       { done: true, ok: true, released: true })
     await worker.request('offload.rpc', request('run', 4, { args: ['--revision'] }))
     assert.equal(launches.length, 2)
+  } finally {
+    await worker.deactivate()
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('mounted SDK handler returns the waited run result before any other RPC', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'offload-sdk-wait-'))
+  const dispatch = createReceiver({ home, launch: (_command: string, argv: string[]) => {
+    setImmediate(() => write(path.join(argv[1], 'result.json'), { ok: true, stdout: 'waited' }))
+    return { on() {}, unref() {} }
+  } })
+  const worker = await mountWorker({ default(orca: any) {
+    orca.panels.handle('offload.rpc', (input: any) => dispatch(input))
+  } }, { host: mockHost() })
+  try {
+    assert.deepEqual(await worker.request('offload.rpc', request('run', 1,
+      { args: ['_repos'], waitMs: 4000, releaseInline: true })), {
+      job: id(1), jobWait: 1, result: { done: true, ok: true, stdout: 'waited', released: true }
+    })
+    assert.deepEqual(await worker.request('offload.rpc', request('poll', 1, { waitMs: 4000 })),
+      { done: true, ok: true, released: true })
   } finally {
     await worker.deactivate()
     fs.rmSync(home, { recursive: true, force: true })

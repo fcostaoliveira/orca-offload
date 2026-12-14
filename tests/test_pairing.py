@@ -111,6 +111,25 @@ class PairingTests(unittest.TestCase):
         self.request(dict(op="seal", id=uid))
         return uid
 
+    def test_follow_receiver_request_budget_per_job_kind(self):
+        from paired_job_profile import profile_follow
+        self.before_request('''        if data.get("args", [None])[0] == "_receive":
+            assert "releaseInline" not in data
+''')
+        # Force Preview's probe off the inline path in this test. The benchmark
+        # keeps the actual source wait and always reports the raw call counts.
+        self.expire_run_wait("_probe")
+        counts, timeout_calls = profile_follow(self)
+        # Includes both uploads. The detached checkpoint and transfer workers
+        # can each start with one ordinary run before discovering jobWait.
+        limits = {"capacity": 2, "_paired-doctor": 1, "_repos": 1, "_probe": 4,
+                  "_agent-doctor": 5, "_base": 4, "_receive": 5}
+        self.assertIn("_receive", counts)
+        for kind, ops in counts.items():
+            self.assertLessEqual(sum(ops.values()), limits[kind] + timeout_calls[kind], (kind, ops, timeout_calls))
+        self.assertEqual(counts["_receive"]["release"], 1)
+        self.assertEqual(sum(counts[kind]["pull"] for kind in ("_probe", "_receive")), 2)
+
     def test_only_saved_host_ids_can_be_queued(self):
         config = self.paired(workspaces=[self.item])
         config["orca_environment"] = "fixture-unsaved-value"
@@ -237,11 +256,54 @@ class PairingTests(unittest.TestCase):
             with (fixture / "chunks").open("a") as log:
                 print(data["offset"], len(bytes.fromhex(data["hex"])), file=log)
 ''')
+        self.before_request('''        if data["op"] in ("run", "poll", "release"):
+            assert "waitMs" not in data and "releaseInline" not in data
+            append("old-job-ops", data["op"])
+''')
         reply = self.cli("probe", 65537)
+        old_ops = (self.root / "old-job-ops").read_text().splitlines()
+        self.assertEqual((old_ops[0], old_ops[-1]), ("run", "release"))
+        self.assertTrue(old_ops[1:-1] and set(old_ops[1:-1]) == {"poll"})
         self.assertRegex(reply.stdout, rb"65537 bytes at [1-9][0-9]* bytes/s")
         self.assertEqual((self.root / "chunks").read_text().splitlines(),
                          ["0 32768", "32768 32768", "65536 1"])
         self.assertEqual((self.paired_state("uploads"), self.paired_state("jobs")), ([], []))
+
+    def test_receiver_downgrade_after_seal_submits_the_same_job_once(self):
+        # Simulate the #46/#48 pre-admission field guard in Orca's real error
+        # envelope. Let the legacy fixture handle the successful resubmission.
+        self.run_receiver_copy(lambda _: None)
+        plugin = self.root / "running plugin/receiver/bridge.mjs"
+        old = DRIVER.parent / "fixtures/v0.6.1/bridge.mjs"
+        self.before_request(f'''        if data.get("args") == ["_probe"]:
+            import shutil
+            shutil.copyfile({str(old)!r}, {str(plugin)!r})
+            append("downgrade-runs", json.dumps(data))
+            if set(data) - {{"protocol", "op", "id", "args", "upload"}}:
+                print(json.dumps({{"ok": False, "error": {{"code": "plugin_request_failed",
+                    "data": {{"requestCode": "action_failed"}},
+                    "message": "local.offload-receiver answered offload.rpc with action_failed: Invalid run request"}}}}))
+                sys.exit(1)
+''')
+        self.assertIn(b"Batch:", self.cli("preview", self.config).stdout)
+        waited, legacy = map(json.loads, (self.root / "downgrade-runs").read_text().splitlines())
+        self.assertTrue(waited.pop("releaseInline"))
+        self.assertGreater(waited.pop("waitMs"), 0)
+        self.assertEqual(waited, legacy)
+        self.assertEqual(self.paired_state("uploads"), [])
+        self.assertIn(legacy["id"], self.paired_state("receipts"))
+
+    def test_ambiguous_run_failure_with_validation_text_is_never_resent(self):
+        self.save_probe_destination()
+        self.before_request('''        if data["op"] == "run":
+            append("uncertain-runs", data["id"])
+            print(json.dumps({"ok": False, "error": {"code": "plugin_request_failed",
+                "data": {"requestCode": "timeout"},
+                "message": "local.offload-receiver answered offload.rpc with action_failed: Invalid run request"}}))
+            sys.exit(1)
+''')
+        self.assertIn(b"may have started", self.cli("probe", 1, success=False).stderr)
+        self.assertEqual(len((self.root / "uncertain-runs").read_text().splitlines()), 1)
 
     def direct_worker(self):
         self.save_probe_destination()
@@ -461,7 +523,9 @@ class PairingTests(unittest.TestCase):
 
     def test_probe_only_reports_speed_after_release(self):
         self.save_probe_destination()
-        self.before_request('''        if data["op"] == "release":
+        self.before_request('''        if data["op"] == "run":
+            assert data["args"] == ["_probe"] and "releaseInline" not in data
+        if data["op"] == "release":
             sys.exit("fixture dropped the release")
 ''')
         result = self.cli("probe", 1, success=False)
@@ -469,6 +533,7 @@ class PairingTests(unittest.TestCase):
         self.assertNotIn(b"bytes/s", result.stdout)
 
     def test_preview_keeps_estimate_after_probe_release_reply_is_lost(self):
+        self.expire_run_wait("_probe")
         self.fail_requests("release", 4, job="_probe")
         result = self.cli("preview", self.config)
         self.assertIn(b"upload cleanup needs attention", result.stderr)
@@ -588,6 +653,21 @@ class PairingTests(unittest.TestCase):
         jobs = self.server_home / ".orca-offload/paired/jobs"
         self.assertEqual(len(list(jobs.iterdir())), 1)
         self.poll(next(jobs.iterdir()).name)
+
+    def test_lost_inline_preview_result_can_be_requested_again(self):
+        (self.root / "lose-paired-reply").write_text("_probe")
+        self.before_request('''        if data.get("args") == ["_probe"]:
+            assert data["releaseInline"] is True
+            append("probe-jobs", data["id"])
+''')
+        reply = self.cli("preview", self.config, success=False)
+        self.assertIn(b"Retry this check to obtain a fresh result", reply.stderr)
+        first, = (self.root / "probe-jobs").read_text().splitlines()
+        self.assertIn(first, self.paired_state("receipts"))
+        self.assertEqual((self.paired_state("jobs"), self.paired_state("uploads")), ([], []))
+        self.assertIn(b"Batch:", self.cli("preview", self.config).stdout)
+        ids = (self.root / "probe-jobs").read_text().splitlines()
+        self.assertEqual((len(ids), len(set(ids))), (2, 2))
 
     def test_lost_receive_ack_then_retry_does_not_launch_twice(self):
         (self.root / "lose-paired-reply").write_text("_receive")
@@ -825,6 +905,10 @@ class PairingTests(unittest.TestCase):
         self.assertEqual(len((self.root / "launches").read_text().splitlines()), 1)
 
     def test_one_lost_poll_does_not_report_a_finished_handoff_as_failed(self):
+        self.expire_run_wait("_receive")
+        self.before_request('''        if data["op"] == "poll":
+            assert 0 < data["waitMs"] <= 4000
+''')
         self.fail_requests("poll", 1, job="_receive")
         _, record = self.handoff()
         self.assertEqual(record["phase"], "launched", record)
@@ -878,6 +962,12 @@ class PairingTests(unittest.TestCase):
         self.assertEqual(text.count(hook), 1)
         self.orca.write_text(text.replace(hook, hook + code))
 
+    def expire_run_wait(self, kind):
+        # Exercise collection by poll even on a fast local helper.
+        self.before_request(f'''        if data.get("args", [None])[0] == {kind!r} and "waitMs" in data:
+            data["waitMs"] = 1
+''')
+
     def fail_receive(self):
         text = self.server.read_text()
         self.server.write_text(text.replace("import os, runpy, sys", "import os, runpy, sys\n"
@@ -917,6 +1007,7 @@ class PairingTests(unittest.TestCase):
         self.assertEqual(log.read_text().splitlines(), ["chunk"])
 
     def test_result_released_before_it_was_read_asks_for_a_retry_and_does_not_launch_twice(self):
+        self.expire_run_wait("_receive")
         # The receiver releases the finished receive job, as its one-day expiry
         # does, just before the source polls it.
         self.before_request(f"""        released = fixture / "released-early"
@@ -933,7 +1024,7 @@ class PairingTests(unittest.TestCase):
                 and "_receive" in (job_dir / "request.json").read_text()):
             released.touch()
             early = dict(os.environ, HOME={str(self.server_home)!r}, ORCA_CLI_COMMAND={str(self.orca)!r})
-            subprocess.run(["node", {str(DRIVER)!r}], input=json.dumps(dict(data, op="release")),
+            subprocess.run(["node", {str(DRIVER)!r}], input=json.dumps(dict(protocol=1, op="release", id=data["id"])),
                            capture_output=True, text=True, env=early, timeout=10, check=True)
 """)
         batch, record = self.handoff()

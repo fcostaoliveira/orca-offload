@@ -151,6 +151,8 @@ fn g(root: &Path, args: &[&str]) -> Result<String> {
 /// machine-readable error detail, such as the request ID to reissue.
 struct OrcaFailure {
     message: String,
+    /// Original structured diagnostic, before adding context or cleaning terminal text.
+    reported_message: Option<String>,
     /// Orca's machine-readable error code, empty when it reported none.
     code: String,
     data: Value,
@@ -162,17 +164,21 @@ fn orca_reply(args: &[&str]) -> Result<std::result::Result<Value, OrcaFailure>> 
     cmd.args(args).arg("--json").stdin(Stdio::null());
     let reply = rpc_output(&mut cmd, 360)?;
     let parsed = serde_json::from_slice::<Value>(&reply.stdout);
-    let reported = parsed
+    let reported_message = parsed
         .as_ref()
         .ok()
         .and_then(|v| v["error"]["message"].as_str())
+        .map(str::to_owned);
+    let reported = reported_message
+        .as_deref()
         .map(clean)
-        .filter(|message| !message.is_empty());
+        .filter(|s| !s.is_empty());
     if !reply.status.success() {
         let stderr = clean(String::from_utf8_lossy(&reply.stderr).trim());
         let detail = reported.unwrap_or(stderr);
         let mut envelope = parsed.unwrap_or(Value::Null);
         return Ok(Err(OrcaFailure {
+            reported_message,
             message: format!(
                 "Orca {} failed ({}): {}",
                 args[0],
@@ -191,6 +197,7 @@ fn orca_reply(args: &[&str]) -> Result<std::result::Result<Value, OrcaFailure>> 
     let mut envelope = parsed.context("invalid Orca CLI JSON response")?;
     if envelope["ok"] != true {
         return Ok(Err(OrcaFailure {
+            reported_message,
             message: match reported {
                 Some(message) => {
                     format!("Orca CLI returned an unsuccessful response: {message}")
