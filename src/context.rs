@@ -78,7 +78,7 @@ fn describe() -> Result<Option<String>> {
         // start never pays an `orca host list` call just to print it.
         (Some(id), _) => config["destination_name"]
             .as_str()
-            .map(clean)
+            .and_then(quoted_destination_name)
             .unwrap_or_else(|| format!("Orca environment {}", clean(id))),
         (None, Some(host)) => clean(host),
         (None, None) => "the destination".to_owned(),
@@ -106,4 +106,14 @@ fn describe() -> Result<Option<String>> {
             "Orca Offload: a handoff of this workspace to {destination} (batch {batch}) is in progress (phase {phase}). Avoid changing files until it finishes; `orca-offload status {batch}` shows it."
         )),
     })
+}
+
+fn quoted_destination_name(name: &str) -> Option<String> {
+    let name: String = name
+        .chars()
+        .filter(|&ch| !review::hidden_character(ch))
+        .take(64)
+        .collect();
+    let name = name.trim();
+    (!name.is_empty()).then(|| json!(name).to_string())
 }

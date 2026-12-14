@@ -281,3 +281,21 @@ fn manifest_branch_is_optional_and_bounded() {
         assert!(safety::manifest_branch(&json!({"branch": rejected})).is_err());
     }
 }
+
+#[test]
+fn destination_agent_pass_requires_a_recent_valid_timestamp() {
+    assert!(fresh_agent_doctor_pass(&json!(100), 100));
+    assert!(fresh_agent_doctor_pass(&json!(41), 100));
+    for at in [
+        json!(101),
+        json!(40),
+        json!("100"),
+        json!(-1),
+        json!(99.5),
+        Value::Null,
+    ] {
+        assert!(!fresh_agent_doctor_pass(&at, 100), "{at}");
+    }
+    assert!(!fresh_agent_doctor_pass(&json!(100), 0));
+    assert!(!fresh_agent_doctor_pass(&json!(0), 0));
+}

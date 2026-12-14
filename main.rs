@@ -1324,21 +1324,24 @@ fn agent_doctor_pass_at(destination: &str, agent: &str) -> Option<u64> {
         .copied()
 }
 
+fn fresh_agent_doctor_pass(timestamp: &Value, now: u64) -> bool {
+    timestamp
+        .as_u64()
+        .is_some_and(|at| at != 0 && at <= now && now - at < AGENT_DOCTOR_REMEMBER_SECS)
+}
+
 fn check_destination_agent(c: &Value, item: &Value, s: &mut Value) -> Result<()> {
     let agent = workspace_agent(item)?;
     let destination = destination(c)?;
     // The awaiting-review pass is the one that runs last before the source
     // terminal is closed, so it never drops its check.
-    if s["phase"] != "awaiting-review" {
-        if let Some(pass) = s.get("agent_doctor_pass") {
-            if pass["agent"] == agent
-                && pass["destination"] == destination
-                && now_secs().saturating_sub(pass["at"].as_u64().unwrap_or(0))
-                    < AGENT_DOCTOR_REMEMBER_SECS
-            {
-                return Ok(());
-            }
-        }
+    let pass = &s["agent_doctor_pass"];
+    if s["phase"] != "awaiting-review"
+        && pass["agent"] == agent
+        && pass["destination"] == destination
+        && fresh_agent_doctor_pass(&pass["at"], now_secs())
+    {
+        return Ok(());
     }
     let check: Value = serde_json::from_slice(&remote(c, &["_agent-doctor", agent], None)?)?;
     ensure!(
@@ -2033,11 +2036,7 @@ fn probe_speed(n: u64, send: impl FnOnce(File) -> Result<Vec<u8>>) -> Result<f64
     ensure!(count.trim() == n.to_string(), "invalid probe reply");
     Ok(n as f64 / start.elapsed().as_secs_f64())
 }
-// `terminals` is the source terminal inventory the picker already fetched for
-// this selection, passed along so Preview does not ask Orca for it again. It is
-// `Some` only for the single current-workspace selection, whose list was read
-// with the same arguments Preview would use.
-fn preview(c: &Value, terminals: Option<&[Value]>) -> Result<()> {
+fn preview(c: &Value) -> Result<()> {
     println!("Preview does not include the agent's checkpoint. After queuing, choose Review checkpoints on the source to approve the actual note before source close or transfer.");
     let tmp = tempdir()?;
     // Two full windows on the paired transport; SSH amortizes startup over 2 MiB.
@@ -2050,13 +2049,9 @@ fn preview(c: &Value, terminals: Option<&[Value]>) -> Result<()> {
     println!("Destination: {}", clean(destination(c)?));
     let mut total = 0;
     for item in list(c, "workspaces")? {
-        let rows = match terminals {
-            Some(rows) => rows.to_vec(),
-            None => source_terminals(item)?,
-        };
-        source_agent(item, &rows)?;
-        // Preview runs before any batch exists, so its pass is not recorded;
-        // the queued worker checks again in its own pass.
+        source_agent(item, &source_terminals(item)?)?;
+        // A successful Preview records the check in this process. If the user
+        // queues the batch, queue_or_preview copies it into the workspace state.
         check_destination_agent(c, item, &mut json!({}))?;
         println!("Agent: {}", workspace_agent(item)?);
         println!(
@@ -2204,7 +2199,6 @@ fn validate_config(c: &Value) -> Result<()> {
             "remote_binary",
             "orca_environment",
             "orca_receiver",
-            "destination_name",
             "workspaces",
         ],
         "config",
@@ -2266,6 +2260,11 @@ fn validate_config(c: &Value) -> Result<()> {
 fn queue_or_preview(mut c: Value, dry_run: bool) -> Result<Option<String>> {
     let state = state()?;
     let batches = state.join("batches");
+    // A user-supplied config may contain metadata from an earlier batch.
+    // Only the name returned by Orca for this destination belongs in the new batch.
+    c.as_object_mut()
+        .context("config must be an object")?
+        .remove("destination_name");
     validate_config(&c)?;
     let mut paths = std::collections::HashSet::new();
     let items = c["workspaces"]
@@ -2287,7 +2286,7 @@ fn queue_or_preview(mut c: Value, dry_run: bool) -> Result<Option<String>> {
         }
     }
     if dry_run {
-        return preview(&c, None).map(|()| None);
+        return preview(&c).map(|()| None);
     }
     fs::create_dir_all(&batches)?;
     let _lock = lock(&state.join("batches.lock"))?;

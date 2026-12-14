@@ -441,6 +441,13 @@ fn review_item(batch: &Path, config: &Value, item: &Value) -> Result<Decision> {
     Ok(Decision::Pending)
 }
 
+pub(super) fn hidden_character(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                    | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+}
+
 // Keep text readable; escape only what can redraw or reorder a terminal line,
 // or hide in it: control, bidirectional and zero-width characters, and the
 // backslash so an escape shown here is never ambiguous.
@@ -448,13 +455,7 @@ fn visible(line: &str) -> String {
     line.chars()
         .map(|c| match c {
             '\\' => "\\\\".to_owned(),
-            c if c.is_control()
-                || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
-                    | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}') =>
-            {
-                c.escape_default().collect()
-            }
+            c if hidden_character(c) => c.escape_default().collect(),
             c => c.to_string(),
         })
         .collect()
