@@ -26,7 +26,7 @@ MAX_TERMINAL_LIST = 8
 # repeat because Preview's pass was recorded in the batch seconds earlier.
 MAX_AGENT_DOCTOR = 2
 # Every remaining call of the whole handoff, upload chunks and polls excluded.
-MAX_TOTAL = 48
+MAX_TOTAL = 44
 
 LOG = "orca-call-log"
 
@@ -142,7 +142,7 @@ class CallBudgetTests(unittest.TestCase):
         # Old batches and Orca-provided names go through the same bounded quoting.
         batch_config, = (self.client_home / ".orca-offload/batches").glob("*/config.json")
         config = json.loads(batch_config.read_text())
-        prefix = 'Mac "Lab" ' + chr(92)
+        prefix = 'Mac "Lab" \\'
         config["destination_name"] = prefix + "\u001b\n\u202e\u2067\u2028\u2029" + "é" * 374
         batch_config.write_text(json.dumps(config))
         context = subprocess.run(
