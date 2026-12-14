@@ -62,7 +62,7 @@ main() {
         echo 'Install sha256sum or shasum to verify this download.' >&2; exit 1
     fi
     # Accept only the regular files the release publisher packages.
-    printf '%s\n' LICENSE orca-offload receiver/bridge.mjs receiver/orca-plugin.json receiver/runner.mjs receiver/worker.ts > "$offload_tmp/expected"
+    printf '%s\n' LICENSE orca-offload receiver/bridge.mjs receiver/orca-plugin.json receiver/pull.mjs receiver/runner.mjs receiver/worker.ts > "$offload_tmp/expected"
     tar -tzf "$offload_tmp/$offload_asset" | LC_ALL=C sort > "$offload_tmp/members"
     cmp -s "$offload_tmp/expected" "$offload_tmp/members" || { echo 'Unexpected release archive contents' >&2; exit 1; }
     tar -tvzf "$offload_tmp/$offload_asset" > "$offload_tmp/types"

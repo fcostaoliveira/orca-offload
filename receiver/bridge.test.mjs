@@ -160,7 +160,7 @@ test('indexed chunks track coverage across restarts, including zero-filled holes
   f.request('begin', 1, begin)
   const tail = block(2 * BLOCK)
   assert.deepEqual(f.request('chunk', 1, tail), { offset: payload.length })
-  assert.deepEqual(f.request('begin', 1, begin), { accepted: true, base64Block: BLOCK })
+  assert.deepEqual(f.request('begin', 1, begin), { accepted: true, base64Block: BLOCK, directPull: 2 })
   const restart = createReceiver(f.settings)
   const request = (op, extra = {}) => restart({ protocol: 1, op, id: id(1), ...extra })
   assert.deepEqual(request('chunk', tail), { offset: payload.length })
@@ -334,7 +334,7 @@ test('status never reports negative free space when retained state exceeds the q
 test('status identifies the receiver sources loaded at module start, not the files now on disk', t => {
   const here = path.dirname(fileURLToPath(import.meta.url))
   const expected = createHash('sha256')
-  for (const name of ['bridge.mjs', 'runner.mjs', 'worker.ts']) {
+  for (const name of ['bridge.mjs', 'pull.mjs', 'runner.mjs', 'worker.ts']) {
     const data = fs.readFileSync(path.join(here, name)), size = Buffer.alloc(8)
     size.writeBigUInt64LE(BigInt(data.length))
     expected.update(size).update(data)
@@ -347,7 +347,7 @@ test('status identifies the receiver sources loaded at module start, not the fil
   // reporting what it loaded until the plugin is loaded again.
   const copy = path.join(f.home, 'receiver')
   fs.mkdirSync(copy)
-  for (const name of ['bridge.mjs', 'runner.mjs', 'worker.ts']) fs.copyFileSync(path.join(here, name), path.join(copy, name))
+  for (const name of ['bridge.mjs', 'pull.mjs', 'runner.mjs', 'worker.ts']) fs.copyFileSync(path.join(here, name), path.join(copy, name))
   const script = `
     const { createReceiver, sourceDigest } = await import(${JSON.stringify(path.join(copy, 'bridge.mjs'))})
     const fs = await import('node:fs')
@@ -463,7 +463,7 @@ test('an upload nobody ran or wrote to for a day is expired; one that belongs to
   const hour = 3600000
   assert.throws(() => later(f, 23 * hour)({ protocol: 1, op: 'begin', id: id(4), size: 300000, sha256: hash('') }), /quota/)
   assert.equal(fs.existsSync(path.join(f.root, 'uploads', id(1))), true)
-  assert.deepEqual(later(f, 25 * hour)({ protocol: 1, op: 'begin', id: id(4), size: 300000, sha256: hash('') }), { accepted: true, base64Block: 45 * 1024 })
+  assert.deepEqual(later(f, 25 * hour)({ protocol: 1, op: 'begin', id: id(4), size: 300000, sha256: hash('') }), { accepted: true, base64Block: 45 * 1024, directPull: 2 })
   assert.equal(fs.existsSync(path.join(f.root, 'uploads', id(1))), false)
   assert.equal(fs.existsSync(path.join(f.root, 'uploads', owned, 'blob')), true)
 })

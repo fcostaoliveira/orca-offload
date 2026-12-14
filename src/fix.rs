@@ -39,6 +39,15 @@ pub fn run(c: &Value) -> Result<(Value, i32)> {
     }
     let environment = string(c, "orca_environment")?;
     let directory = string(c, "orca_receiver")?;
+    if failing(&report, "receiver_plugin").is_some_and(|check| check["code"] == "plugin_unapproved")
+    {
+        let code = reload(environment, directory)?;
+        return if code == APPROVAL_PENDING {
+            Ok((report, code))
+        } else {
+            Ok((pairing::report(c)?, code))
+        };
+    }
     let tag = option_env!("ORCA_OFFLOAD_RELEASE_TAG")
         .filter(|tag| !tag.is_empty())
         .context("This is a development build, which cannot be downloaded on the destination. Build and install the same source tree on both machines; see PAIRING.md.")?;

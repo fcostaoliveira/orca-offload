@@ -1,9 +1,11 @@
 """Paired transport through actual receiver processes, files and Git; no SSH."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import time
 import unittest
@@ -14,6 +16,15 @@ import test_picker
 
 DRIVER = Path(__file__).with_name("pairing_driver.mjs").resolve()
 RECEIVER = DRIVER.parent.parent / "receiver"
+
+def read_exact(sock, count):
+    data = bytearray()
+    while len(data) < count:
+        fragment = sock.recv(count - len(data))
+        if not fragment:
+            raise EOFError("unexpected socket EOF in fixture")
+        data.extend(fragment)
+    return data
 
 
 @unittest.skipUnless(os.environ.get("OFFLOAD_TEST_BINARY"), "requires native helper")
@@ -27,6 +38,7 @@ class PairingTests(unittest.TestCase):
 
     def setUp(self):
         test_picker.PickerTests.setUp(self)
+        self.env["ORCA_OFFLOAD_NO_DIRECT"] = "1"
         (self.root / "orca.json").write_text(json.dumps(self.settings))
         helper = self.server_home / ".local/bin/orca-offload"
         helper.parent.mkdir(parents=True)
@@ -216,6 +228,7 @@ class PairingTests(unittest.TestCase):
     def test_new_source_probes_exact_v061_receiver_with_ordered_hex(self):
         # Copied verbatim with git show v0.6.1:receiver/bridge.mjs. Available in
         # shallow CI checkouts and source archives without fetching an old tag.
+        self.env.pop("ORCA_OFFLOAD_NO_DIRECT")
         old = DRIVER.parent / "fixtures/v0.6.1/bridge.mjs"
         self.run_receiver_copy(lambda receiver: shutil.copyfile(old, receiver / "bridge.mjs"))
         self.save_probe_destination()
@@ -229,6 +242,222 @@ class PairingTests(unittest.TestCase):
         self.assertEqual((self.root / "chunks").read_text().splitlines(),
                          ["0 32768", "32768 32768", "65536 1"])
         self.assertEqual((self.paired_state("uploads"), self.paired_state("jobs")), ([], []))
+
+    def direct_worker(self):
+        self.save_probe_destination()
+        self.env.pop("ORCA_OFFLOAD_NO_DIRECT")
+        sock = self.root / "paired.sock"
+        def start_worker():
+            server = subprocess.Popen(["node", str(DRIVER), str(sock)], cwd=self.root,
+                                      env=dict(self.env, HOME=str(self.server_home), ORCA_CLI_COMMAND=str(self.orca)),
+                                      text=True, stdout=subprocess.PIPE)
+            def stop():
+                server.terminate()
+                server.wait(timeout=5)
+                server.stdout.close()
+            self.addCleanup(stop)
+            self.assertEqual(server.stdout.readline().strip(), "ready")
+            return server
+        server = start_worker()
+
+        def crash_and_restart():
+            server.kill()
+            server.wait(timeout=5)
+            sock.unlink(missing_ok=True)
+            start_worker()
+
+        text = self.orca.read_text().replace('    if command == ("host", "list"):',
+            '''    if command == ("environment", "list"):
+        return {"environments":[{"id":"env-fixture","preferredEndpointId":"fixture",
+            "endpoints":[{"id":"fixture","kind":"websocket","endpoint":"ws://127.0.0.1:3210"}]}]}
+    if command == ("host", "list"):''')
+        original = f'result = subprocess.run(["node", {str(DRIVER)!r}],'
+        self.assertIn(original, text)
+        self.orca.write_text(text.replace(original, f'result = subprocess.run(["curl", "-q", "--silent", '
+            f'"--noproxy", "*", "--fail-with-body", "--unix-socket", {str(sock)!r}, '
+            '"--data-binary", "@-", "http://localhost/"],'))
+        self.before_request('''        with (fixture / "direct-ops").open("a") as log:
+            print(data["op"], file=log)
+        if data["op"] == "pull":
+            assert set(data) == {"op","protocol","id","attempt","host","port"}
+            assert data["host"] == "127.0.0.1" and data["port"] > 1023
+''')
+
+        return crash_and_restart
+
+    def test_direct_transfer_checks_random_bytes_and_releases(self):
+        self.direct_worker()
+        reply = self.cli("probe", 4 * 1024 * 1024 + 1)
+        self.assertIn(b"Upload path: direct TCP", reply.stdout.splitlines())
+        self.assertIn(b"4194305 bytes at", reply.stdout)
+        ops = (self.root / "direct-ops").read_text().splitlines()
+        self.assertEqual(ops.count("pull"), 1)
+        self.assertNotIn("cancelPull", ops)
+        self.assertNotIn("chunk", ops)
+        self.assertEqual((self.paired_state("uploads"), self.paired_state("jobs")), ([], []))
+
+    def test_unreachable_direct_listener_falls_back_automatically(self):
+        self.direct_worker()
+        # A bound non-listening TCP port returns connection refused.
+        with socket.socket() as refused:
+            refused.bind(("127.0.0.1", 0))
+            self.before_request(f'''        if data["op"] == "pull":
+            data["port"] = {refused.getsockname()[1]}
+''')
+            reply = self.cli("probe", 200000)
+        ops = (self.root / "direct-ops").read_text().splitlines()
+        self.assertLess(ops.index("cancelPull"), ops.index("chunk"))
+        self.assertIn(b"Continuing over Orca from 0 bytes", reply.stderr)
+        self.assertIn(b"Upload path: Orca", reply.stdout)
+        self.assertEqual(self.paired_state("uploads"), [])
+
+    def test_receiver_restart_resumes_after_durable_frame_with_lost_ack(self):
+        restart = self.direct_worker()
+        frame = 8 * 45 * 1024
+        with socket.socket() as proxy, ThreadPoolExecutor(max_workers=1) as pool:
+            proxy.bind(("127.0.0.1", 0))
+            proxy.listen()
+            proxy.settimeout(10)
+            self.before_request(f'''        if data["op"] == "pull":
+            (fixture / "real-port").write_text(str(data["port"]))
+            data["port"] = {proxy.getsockname()[1]}
+        if data["op"] == "chunk":
+            with (fixture / "chunk-offsets").open("a") as log:
+                print(data["offset"], file=log)
+''')
+            def interrupt():
+                dest, _ = proxy.accept()
+                with dest, socket.create_connection(("127.0.0.1", int((self.root / "real-port").read_text())), 5) as source:
+                    dest.settimeout(5)
+                    dest.sendall(read_exact(source, 32))
+                    source.sendall(read_exact(dest, 16))
+                    dest.sendall(read_exact(source, frame + 16))
+                    read_exact(dest, 16)  # discard the ACK and kill its sender
+                    restart()
+            interrupted = pool.submit(interrupt)
+            reply = self.cli("probe", frame + 90001)
+            interrupted.result(timeout=10)
+        self.assertIn(b"Upload path: direct TCP + Orca", reply.stdout.splitlines())
+        self.assertIn(f"Continuing over Orca from {frame} bytes".encode(), reply.stderr)
+        offsets = sorted(map(int, (self.root / "chunk-offsets").read_text().splitlines()))
+        self.assertEqual(offsets, [frame, frame + 45 * 1024])
+        self.assertEqual((self.paired_state("uploads"), self.paired_state("jobs")), ([], []))
+
+    def test_progress_file_advances_on_direct_acks_and_continues_from_the_confirmed_prefix(self):
+        self.direct_worker()
+        frame = 8 * 45 * 1024
+        (self.source / "selected file").write_bytes(os.urandom(3 * frame))
+        first_ack = self.root / "first-direct-ack"
+        fallback = self.root / "fallback-chunk"
+        with socket.socket() as proxy, ThreadPoolExecutor(max_workers=1) as pool:
+            proxy.bind(("127.0.0.1", 0))
+            proxy.listen()
+            proxy.settimeout(20)
+            self.before_request(f'''        if data["op"] == "pull":
+            (fixture / "real-port").write_text(str(data["port"]))
+            data["port"] = {proxy.getsockname()[1]}
+        if data["op"] == "chunk":
+            import time
+            assert data["offset"] >= {2 * frame} and "base64" in data
+            (fixture / "fallback-chunk").touch()
+            for _ in range(200):
+                if (fixture / "resume-chunks").exists():
+                    break
+                time.sleep(.05)
+''')
+            def drop_second_ack():
+                dest, _ = proxy.accept()
+                addr = ("127.0.0.1", int((self.root / "real-port").read_text()))
+                with dest, socket.create_connection(addr, 10) as source:
+                    dest.settimeout(10)
+                    dest.sendall(read_exact(source, 32))
+                    source.sendall(read_exact(dest, 16))
+                    dest.sendall(read_exact(source, frame + 16))
+                    source.sendall(read_exact(dest, 16))
+                    # The next frame is sent only after the source recorded the first ACK.
+                    dest.sendall(read_exact(source, frame + 16))
+                    read_exact(dest, 16)
+                    first_ack.touch()
+                    self.eventually(lambda: (self.root / "drop-ack").exists())
+
+            relay = pool.submit(drop_second_ack)
+            batch = self.start()
+            try:
+                rows = self.wait(batch, lambda rows: first_ack.exists() or any(r.get("error") for r in rows))
+                transfer, state = next(iter(rows.items()))
+                self.assertNotIn("error", state)
+                item = batch / transfer
+                live = item / "upload-progress.json"
+                total = (item / "snapshot.zip").stat().st_size
+                def progress():
+                    data = json.loads(live.read_bytes())
+                    self.assertEqual((data["stage"], data["total"]), ("uploading", total))
+                    return data["sent"]
+                self.assertEqual(progress(), frame)
+                # The recorder coalesces later file updates to once a second.
+                time.sleep(1.05)
+                (self.root / "drop-ack").touch()
+                relay.result(timeout=10)
+                self.eventually(fallback.exists)
+                self.assertEqual(progress(), 2 * frame)
+            finally:
+                (self.root / "drop-ack").touch()
+                (self.root / "resume-chunks").touch()
+            rows = self.wait(batch, lambda rows: any(r.get("error") or r["phase"] == "launched" for r in rows))
+            self.assertEqual(rows[transfer]["phase"], "launched", rows[transfer])
+            self.assertEqual(rows[transfer]["upload_bytes"], total)
+            self.assertFalse(live.exists())
+
+    def test_direct_opt_out_sends_no_pull_request(self):
+        self.direct_worker()
+        self.env["ORCA_OFFLOAD_NO_DIRECT"] = "1"
+        reply = self.cli("probe", 123456)
+        ops = (self.root / "direct-ops").read_text().splitlines()
+        self.assertNotIn("pull", ops)
+        self.assertIn("chunk", ops)
+        self.assertIn(b"Upload path: Orca", reply.stdout)
+
+    def test_slow_stream_stays_direct_across_multiple_acknowledgements(self):
+        self.direct_worker()
+        size = 1440 * 1024
+        with socket.socket() as proxy, ThreadPoolExecutor(max_workers=2) as pool:
+            proxy.bind(("127.0.0.1", 0))
+            proxy.listen()
+            proxy.settimeout(15)
+            self.before_request(f'''        if data["op"] == "pull":
+            (fixture / "real-port").write_text(str(data["port"]))
+            data["port"] = {proxy.getsockname()[1]}
+''')
+            def forward(source, destination, rate=None):
+                total = 0
+                while True:
+                    fragment = source.recv(8192)
+                    if not fragment:
+                        destination.shutdown(socket.SHUT_WR)
+                        return total
+                    if rate:
+                        time.sleep(len(fragment) / rate)
+                    destination.sendall(fragment)
+                    total += len(fragment)
+
+            def relay():
+                dest, _ = proxy.accept()
+                addr = ("127.0.0.1", int((self.root / "real-port").read_text()))
+                with dest, socket.create_connection(addr, 10) as source:
+                    dest.settimeout(40)
+                    source.settimeout(40)
+                    replies = pool.submit(forward, dest, source)
+                    forward(source, dest, rate=80 * 1024)
+                    return replies.result(timeout=10)
+
+            exchange = pool.submit(relay)
+            result = subprocess.run([*self.program, "probe", str(size)], env=self.env,
+                                    capture_output=True, timeout=60)
+            reply_bytes = exchange.result(timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"Upload path: direct TCP", result.stdout.splitlines())
+        self.assertEqual(reply_bytes, 16 * (1 + 4 + 1))  # proof, four durable ACKs, finish
+        self.assertNotIn("chunk", (self.root / "direct-ops").read_text().splitlines())
 
     def test_probe_only_reports_speed_after_release(self):
         self.save_probe_destination()
@@ -471,6 +700,31 @@ class PairingTests(unittest.TestCase):
         self.cli("pair", "Mac mini", RECEIVER)
         checks = self.checks("doctor", "--paired", "--fix", "--json", success=True)
         self.assertEqual(checks["destination_online"]["status"], "pass")
+
+    def test_unapproved_receiver_reports_approval_without_submitting_a_job(self):
+        self.save_probe_destination()
+        self.before_request('''        append("approval-ops", data["op"])
+        fail("local.offload-receiver is not approved and enabled, so its worker cannot run")
+''')
+        marker = '    if command == ("host", "list"):'
+        text = self.orca.read_text()
+        self.orca.write_text(text.replace(marker, '''    if arguments[:3] == ["plugin","dev","load"]:
+        assert "--approve" not in arguments
+        print(json.dumps({"ok": False, "error": {"code": "approval_required",
+              "message": "review access", "data": {"fingerprint": "ap1-fixture"}}}))
+        sys.exit(1)
+''' + marker))
+        for flags, code in [([], 1), (["--fix"], 3)]:
+            result = self.cli("doctor", "--paired", *flags, "--json", success=False)
+            self.assertEqual(result.returncode, code, result.stderr)
+            rows = {r["check"]: r for r in json.loads(result.stdout)["checks"]}
+            self.assertEqual(rows["receiver_plugin"]["code"], "plugin_unapproved")
+            self.assertIn("--approve FINGERPRINT", rows["receiver_plugin"]["next_step"])
+            self.assertEqual(rows["paired_helper_revision"]["status"], "skipped")
+            self.assertNotIn(b"may have started", result.stdout + result.stderr)
+            if flags:
+                self.assertIn(b"--approve 'ap1-fixture'", result.stderr)
+        self.assertEqual((self.root / "approval-ops").read_text().splitlines(), ["status", "status"])
 
     def test_fix_refuses_what_it_cannot_reinstall(self):
         self.cli("pair", "Mac mini", RECEIVER)

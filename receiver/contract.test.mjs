@@ -72,11 +72,11 @@ test('same-process upload reservations and ID collisions fail closed without all
   process.env.HOME = home
   try {
     const begin = { protocol: 1, op: 'begin', id, size: MAX_UPLOAD, sha256: hash }
-    assert.deepEqual(dispatch(begin), { accepted: true, base64Block: 45 * 1024 })
-    assert.deepEqual(dispatch(begin), { accepted: true, base64Block: 45 * 1024 })
+    assert.deepEqual(dispatch(begin), { accepted: true, base64Block: 45 * 1024, directPull: 2 })
+    assert.deepEqual(dispatch(begin), { accepted: true, base64Block: 45 * 1024, directPull: 2 })
     assert.throws(() => dispatch({ ...begin, sha256: 'c'.repeat(64) }), /collision/)
     assert.throws(() => dispatch({ ...begin, size: MAX_UPLOAD - 1 }), /collision/)
-    assert.deepEqual(dispatch({ ...begin, id: 'b'.repeat(32), size: MAX_UPLOAD / 2 }), { accepted: true, base64Block: 45 * 1024 })
+    assert.deepEqual(dispatch({ ...begin, id: 'b'.repeat(32), size: MAX_UPLOAD / 2 }), { accepted: true, base64Block: 45 * 1024, directPull: 2 })
     assert.throws(() => dispatch({ ...begin, id: 'c'.repeat(32), size: MAX_UPLOAD / 2 }), /quota/)
     const uploads = path.join(home, '.orca-offload/paired/uploads')
     for (const name of fs.readdirSync(uploads)) {

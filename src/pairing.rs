@@ -6,6 +6,9 @@ use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 
+#[path = "direct.rs"]
+mod direct;
+
 const LEGACY_CHUNK: usize = 32 * 1024;
 // 45 KiB becomes 60 KiB of base64, leaving room in a 64 KiB bridge envelope.
 const BLOCK: usize = 45 * 1024;
@@ -72,11 +75,20 @@ pub(super) fn validate_saved_host(c: &Value) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+struct UnapprovedPlugin;
+impl std::fmt::Display for UnapprovedPlugin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The destination receiver needs approval before its worker can run.")
+    }
+}
+impl std::error::Error for UnapprovedPlugin {}
+
 fn request(c: &Value, mut request: Value) -> Result<Value> {
     validate(c)?;
     request["protocol"] = json!(1);
     let data = serde_json::to_string(&request)?;
-    let response = orca(&[
+    let response = orca_reply(&[
         "plugin",
         "dev",
         "request",
@@ -88,7 +100,20 @@ fn request(c: &Value, mut request: Value) -> Result<Value> {
         "10000",
         "--environment",
         string(c, "orca_environment")?,
-    ])?;
+    ])?
+    .map_err(|failure| {
+        if matches!(
+            failure.code.as_str(),
+            "plugin_unapproved" | "approval_required"
+        ) || failure
+            .message
+            .contains("is not approved and enabled, so its worker cannot run")
+        {
+            anyhow::Error::new(UnapprovedPlugin).context(failure.message)
+        } else {
+            anyhow::anyhow!(failure.message)
+        }
+    })?;
     ensure!(
         response["name"] == "offload.rpc",
         "unexpected paired receiver response"
@@ -163,6 +188,9 @@ fn permanent_refusal(op: &str, message: &str) -> bool {
         || [
             "Invalid upload",
             "Invalid request ID",
+            "Invalid pull endpoint or attempt",
+            "Different direct pull owns the upload",
+            "Direct pull owns upload",
             "Invalid status upload size",
             "Invalid base64 chunk",
             "Conflicting repeated chunk",
@@ -187,6 +215,7 @@ fn rpc_idempotent(c: &Value, body: Value) -> Result<Value> {
     loop {
         match request(c, body.clone()) {
             Ok(value) => return Ok(value),
+            Err(error) if error.is::<UnapprovedPlugin>() => return Err(error),
             Err(error) if permanent_refusal(&op, &format!("{error:#}")) => {
                 return Err(error.context(format!(
                     "Paired receiver refused `{op}`. No SSH fallback was attempted"
@@ -252,7 +281,7 @@ fn send_upload(
     mut file: File,
     uid: &str,
     progress: &mut progress::Recorder,
-) -> Result<()> {
+) -> Result<&'static str> {
     let length = file.metadata()?.len();
     ensure!(length <= MAX_UPLOAD_BYTES, "paired upload exceeds 512 MiB");
     file.seek(SeekFrom::Start(0))?;
@@ -271,12 +300,29 @@ fn send_upload(
     } else {
         (LEGACY_CHUNK, 1)
     };
-    let next = AtomicU64::new(0);
+    let mut acknowledged = 0;
+    // Both transports feed only receiver-confirmed cumulative bytes here.
+    let mut confirm = |offset| {
+        if offset > acknowledged {
+            acknowledged = offset;
+            progress.advance(acknowledged, length);
+        }
+    };
+    let (prefix, direct_done) = if indexed
+        && begin["directPull"] == 2
+        && length > 0
+        && env::var_os("ORCA_OFFLOAD_NO_DIRECT").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        direct::upload(c, uid, &file, length, &mut confirm)?
+    } else {
+        (0, false)
+    };
+    let next = AtomicU64::new(prefix);
     let failed = AtomicBool::new(false);
     // Join every caller before returning an error: discard must be the final RPC.
     std::thread::scope(|scope| -> Result<()> {
         let (ack, replies) = mpsc::channel();
-        for _ in 0..workers.min(length.div_ceil(chunk as u64) as usize) {
+        for _ in 0..workers.min((length - prefix).div_ceil(chunk as u64) as usize) {
             let ack = ack.clone();
             let (next, failed, file) = (&next, &failed, &file);
             std::thread::Builder::new().spawn_scoped(scope, move || {
@@ -297,22 +343,28 @@ fn send_upload(
             })?;
         }
         drop(ack);
-        let mut acknowledged = 0;
+        let mut offset = prefix;
         for reply in replies {
-            acknowledged += reply?;
-            progress.advance(acknowledged, length);
+            offset += reply?;
+            confirm(offset);
         }
-        ensure!(
-            acknowledged == length && file.metadata()?.len() == length,
-            "input changed during upload"
-        );
         Ok(())
     })?;
+    ensure!(
+        acknowledged == length && file.metadata()?.len() == length,
+        "input changed during upload"
+    );
     ensure!(
         rpc_idempotent(c, json!({"op":"seal","id":uid}))?["sha256"] == checksum,
         "paired upload checksum acknowledgement mismatch"
     );
-    Ok(())
+    Ok(if direct_done {
+        "direct TCP"
+    } else if prefix > 0 {
+        "direct TCP + Orca"
+    } else {
+        "Orca"
+    })
 }
 
 pub fn probe(c: &Value, file: File) -> Result<Vec<u8>> {
@@ -346,13 +398,17 @@ fn paired_job(
     validate_saved_host(c)?;
     let job = id();
     let mut upload = None;
+    let mut upload_path = None;
     if let Some(file) = input {
         let uid = id();
-        if let Err(error) = send_upload(c, file, &uid, progress) {
-            // No job was submitted, so nothing can still need these bytes. Left
-            // in place they would keep their full declared size reserved.
-            discard(c, &uid, "An incomplete upload");
-            return Err(error);
+        match send_upload(c, file, &uid, progress) {
+            Ok(path) => upload_path = Some(path),
+            Err(error) => {
+                // No job was submitted, so nothing can still need these bytes. Left
+                // in place they would keep their full declared size reserved.
+                discard(c, &uid, "An incomplete upload");
+                return Err(error);
+            }
         }
         progress.uploaded();
         upload = Some(uid);
@@ -364,6 +420,9 @@ fn paired_job(
             // only removes the input of a job that was refused.
             if let Some(uid) = &upload {
                 discard(c, uid, "An unused upload");
+            }
+            if error.is::<UnapprovedPlugin>() {
+                return Err(error);
             }
             return Err(error.context(format!("Paired job {job} may have started; inspect ~/.orca-offload/paired/jobs/{job} on the destination before retrying")));
         }
@@ -411,6 +470,9 @@ fn paired_job(
                     reply["released"] == true,
                     "Missing release acknowledgement for probe job {job}"
                 );
+                if let Some(path) = upload_path {
+                    println!("Upload path: {path}");
+                }
             } else if let Err(error) = release {
                 eprintln!(
                     "Paired job {job} succeeded; upload cleanup needs attention: {}",
@@ -594,6 +656,9 @@ pub fn report(c: &Value) -> Result<Value> {
     // Repeated like any read-only request: one relay hiccup must not read as
     // a receiver that lacks this operation.
     let status = rpc_idempotent(c, status_request(None));
+    if status.as_ref().is_err_and(|e| e.is::<UnapprovedPlugin>()) {
+        return Ok(unapproved_report(c, checks));
+    }
     let mut receiver = match &status {
         Ok(status) => vec![plugin_check(c, status), quota_check(c, status)],
         Err(error) => vec![
@@ -632,6 +697,7 @@ pub fn report(c: &Value) -> Result<Value> {
             checks.append(&mut receiver);
             checks.extend(list(&destination, "checks")?.iter().cloned());
         }
+        Err(error) if error.is::<UnapprovedPlugin>() => return Ok(unapproved_report(c, checks)),
         // The receiver answered and already explains why a job cannot run, for
         // example an exhausted quota. Report that instead of only this error.
         Err(error) if status.is_ok() && !healthy => {
@@ -653,6 +719,25 @@ pub fn report(c: &Value) -> Result<Value> {
         json!({"transport":"orca", "orca_environment":c["orca_environment"],
         "ready":checks.iter().all(|c|c["status"]=="pass"), "checks":checks}),
     )
+}
+
+fn unapproved_report(c: &Value, mut checks: Vec<Value>) -> Value {
+    let dir = executables::quote(c["orca_receiver"].as_str().unwrap_or_default());
+    let environment = executables::quote(c["orca_environment"].as_str().unwrap_or_default());
+    let load = format!("orca plugin dev load {dir} --environment {environment}");
+    checks.push(check("receiver_plugin", "fail", "plugin_unapproved",
+        "The receiver is loaded and needs approval before its worker can run.",
+        &format!("Run `{load}` to review the requested access and fingerprint. If you agree, run `{load} --approve FINGERPRINT`.")));
+    for name in ["receiver_quota", "paired_helper_revision"] {
+        checks.push(check(
+            name,
+            "skipped",
+            "receiver_required",
+            "Requires the approved receiver.",
+            "Resolve the receiver_plugin check and retry.",
+        ));
+    }
+    json!({"transport":"orca", "orca_environment":c["orca_environment"], "ready":false, "checks":checks})
 }
 
 fn saved_path() -> Result<PathBuf> {
