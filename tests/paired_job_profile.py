@@ -12,18 +12,22 @@ def profile_follow(fixture, rpc_delay_ms=0):
     fixture.direct_worker()
     fixture.settings.update(control=str(fixture.source), extraShell=True, worktrees=[])
     (fixture.root / "orca.json").write_text(json.dumps(fixture.settings))
-    # Record both the request and its actual reply. A slow helper can use the
-    # whole run or poll wait on a loaded runner and legitimately need another RPC.
+    # Keep every sent RPC in the raw measurement, including a lost or refused
+    # request. Only an observed pending reply earns extra calls in the test.
+    fixture.before_request('''        append("rpc-log", json.dumps([data["op"], data.get("id"), data.get("args", [None])[0], data.get("upload")]))
+''')
+    expirations = fixture.root / "wait-expirations"
+    expirations.touch()
     old = '        return json.loads(result.stdout)["result"]'
-    fixture.assertEqual(fixture.orca.read_text().count(old), 1)
-    fixture.orca.write_text(fixture.orca.read_text().replace(old, '''        reply = json.loads(result.stdout)["result"]
+    transport = fixture.orca.read_text()
+    fixture.assertEqual(transport.count(old), 1)
+    fixture.orca.write_text(transport.replace(old, '''        reply = json.loads(result.stdout)["result"]
         outcome = reply["result"]
         op = data["op"]
-        expired = "waitMs" in data and (
-            op == "run" and "result" not in outcome or op == "poll" and outcome.get("done") is False)
-        # A read-only inline run that times out also needs explicit release.
-        extra = (1 + int(data.get("releaseInline") is True)) if expired else 0
-        append("rpc-log", json.dumps([op, data.get("id"), data.get("args", [None])[0], data.get("upload"), extra]))
+        if "waitMs" in data and (
+                op == "run" and "result" not in outcome or op == "poll" and outcome.get("done") is False):
+            # A read-only inline run that times out also needs explicit release.
+            append("wait-expirations", json.dumps([data["id"], 1 + int(data.get("releaseInline") is True)]))
         return reply'''))
     if rpc_delay_ms:
         # Simulate the CLI starting before the request reaches the receiver.
@@ -33,14 +37,15 @@ def profile_follow(fixture, rpc_delay_ms=0):
     fixture.assertEqual(result.returncode, 0, result.stderr)
     fixture.assertIn(b"Launched on the destination", result.stdout)
     rows = [json.loads(line) for line in (fixture.root / "rpc-log").read_text().splitlines()]
-    owners = {job: kind for op, job, kind, _, _ in rows if op == "run"}
-    owners.update({upload: kind for op, _, kind, upload, _ in rows if op == "run" and upload})
+    owners = {job: kind for op, job, kind, _ in rows if op == "run"}
+    owners.update({upload: kind for op, _, kind, upload in rows if op == "run" and upload})
     counts = defaultdict(Counter)
+    for op, identifier, _, _ in rows:
+        counts["capacity" if op == "status" else owners[identifier]][op] += 1
     timeout_calls = Counter()
-    for op, identifier, _, _, extra in rows:
-        kind = "capacity" if op == "status" else owners[identifier]
-        counts[kind][op] += 1
-        timeout_calls[kind] += extra
+    for line in expirations.read_text().splitlines():
+        identifier, extra = json.loads(line)
+        timeout_calls[owners[identifier]] += extra
     return counts, timeout_calls
 
 
